@@ -352,6 +352,7 @@ fn a_hosted_run_refuses_then_runs_trusted_and_records_what_it_waived() {
             None,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             crate::interp::CapsulePolicy {
                 warm: true,
                 managed: ManagedPolicy { trusted },

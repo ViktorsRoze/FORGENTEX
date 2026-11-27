@@ -128,7 +128,11 @@ fn expr_is_pure(expr: &Expr) -> bool {
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Var(_) => true,
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => expr_is_pure(expr),
         Expr::Binary { left, right, .. } => expr_is_pure(left) && expr_is_pure(right),
+        Expr::Conditional { .. } => false,
         Expr::Call { .. }
+        | Expr::Array(_)
+        | Expr::FormatString { .. }
+        | Expr::Try(_)
         | Expr::Field { .. }
         | Expr::Index { .. }
         | Expr::SliceRange { .. }
@@ -247,11 +251,26 @@ fn inline_stmt(
             start,
             end,
             body,
+            ..
         } => {
             inline_expr(start, candidates, scope, report);
             inline_expr(end, candidates, scope, report);
             let mut loop_scope = scope.clone();
             loop_scope.insert(var.clone());
+            for stmt in body {
+                inline_stmt(stmt, candidates, &mut loop_scope, report);
+            }
+        }
+        Stmt::ForEach {
+            key,
+            var,
+            iterable,
+            body,
+        } => {
+            inline_expr(iterable, candidates, scope, report);
+            let mut loop_scope = scope.clone();
+            loop_scope.insert(var.clone());
+            loop_scope.extend(key.iter().cloned());
             for stmt in body {
                 inline_stmt(stmt, candidates, &mut loop_scope, report);
             }
@@ -263,7 +282,9 @@ fn inline_stmt(
                 inline_stmt(stmt, candidates, &mut loop_scope, report);
             }
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             inline_expr(scrutinee, candidates, scope, report);
             for arm in arms {
                 let mut arm_scope = scope.clone();
@@ -279,7 +300,7 @@ fn inline_stmt(
                 }
             }
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             inline_expr(target, candidates, scope, report);
             inline_expr(expr, candidates, scope, report);
         }
@@ -317,10 +338,15 @@ fn inline_expr(
             inline_expr(end, candidates, scope, report);
         }
         Expr::Lambda { body, .. } => inline_expr(body, candidates, scope, report),
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items.iter_mut() {
+                inline_expr(item, candidates, scope, report);
+            }
+        }
         _ => {}
     }
 
-    let Expr::Call { name, args } = expr else {
+    let Expr::Call { name, args, .. } = expr else {
         return;
     };
     // A local of the same name shadows the program function at runtime.
@@ -382,13 +408,21 @@ fn fold_stmt(stmt: &mut Stmt, report: &mut OptReport) {
                 fold_stmt(stmt, report);
             }
         }
+        Stmt::ForEach { iterable, body, .. } => {
+            fold_expr(iterable, report);
+            for stmt in body {
+                fold_stmt(stmt, report);
+            }
+        }
         Stmt::While { cond, body } => {
             fold_expr(cond, report);
             for stmt in body {
                 fold_stmt(stmt, report);
             }
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             fold_expr(scrutinee, report);
             for arm in arms {
                 for stmt in &mut arm.body {
@@ -396,7 +430,7 @@ fn fold_stmt(stmt: &mut Stmt, report: &mut OptReport) {
                 }
             }
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             fold_expr(target, report);
             fold_expr(expr, report);
         }
@@ -431,6 +465,11 @@ fn fold_expr(expr: &mut Expr, report: &mut OptReport) {
             fold_expr(end, report);
         }
         Expr::Lambda { body, .. } => fold_expr(body, report),
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                fold_expr(item, report);
+            }
+        }
         _ => {}
     }
 
@@ -491,8 +530,8 @@ fn fold_binary(op: &str, left: &Expr, right: &Expr) -> Option<Expr> {
         (Expr::Bool(a), Expr::Bool(b)) => {
             let (a, b) = (*a, *b);
             match op {
-                // The interpreter evaluates both operands eagerly, so folding
-                // introduces no short-circuit difference.
+                // Both operands are literals, so nothing is skipped or added
+                // by folding, though `&&` and `||` stop at their left operand.
                 "&&" => Some(Expr::Bool(a && b)),
                 "||" => Some(Expr::Bool(a || b)),
                 "==" => Some(Expr::Bool(a == b)),
@@ -562,14 +601,29 @@ fn eliminate(body: Vec<Stmt>, report: &mut OptReport) -> Vec<Stmt> {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
             } => {
                 stmt = Stmt::For {
                     var,
+                    var_ty,
                     start,
                     end,
+                    body: eliminate(body, report),
+                };
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                stmt = Stmt::ForEach {
+                    key,
+                    var,
+                    iterable,
                     body: eliminate(body, report),
                 };
             }
@@ -582,11 +636,16 @@ fn eliminate(body: Vec<Stmt>, report: &mut OptReport) -> Vec<Stmt> {
             Stmt::Match {
                 scrutinee,
                 mut arms,
+                if_let,
             } => {
                 for arm in &mut arms {
                     arm.body = eliminate(std::mem::take(&mut arm.body), report);
                 }
-                stmt = Stmt::Match { scrutinee, arms };
+                stmt = Stmt::Match {
+                    scrutinee,
+                    arms,
+                    if_let,
+                };
             }
             _ => {}
         }

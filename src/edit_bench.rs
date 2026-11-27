@@ -101,6 +101,7 @@ fn map_skeleton(program: &Program) -> String {
                 out.push_str(&format!("{} {} {}\n", c.id, c.name, c.language));
             }
             Item::Share(s) => out.push_str(&format!("{} {}\n", s.id, s.name)),
+            Item::Const(c) => out.push_str(&format!("{} {}\n", c.id, c.name)),
             Item::Pipeline(p) => out.push_str(&format!(
                 "{} {} stages={} edges={}\n",
                 p.id,
@@ -122,6 +123,7 @@ fn map_skeleton(program: &Program) -> String {
 ",
                 section.id, section.name, section.media_type, section.bytes
             )),
+            Item::Cell(cell) => out.push_str(&format!("{} cell {}\n", cell.id, cell.kind_name())),
             Item::Note(note) => out.push_str(&format!(
                 "{} on {} by {} {}
 ",

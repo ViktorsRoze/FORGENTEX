@@ -219,6 +219,10 @@ pub struct ProjectModule {
     pub public_symbols: Vec<PublicSymbol>,
     pub program: Program,
     pub source_hash: String,
+    /// The source the module was loaded from. Kept so later stages use exactly
+    /// what was parsed — re-reading `path` could see a file that changed since,
+    /// and an embedded standard module has no file to read at all.
+    pub source: String,
     pub token_cost: usize,
     pub dependency: bool,
     pub standard: bool,
@@ -292,6 +296,7 @@ fn load_module_from_source(
         program,
         source_hash: source_hash(&source),
         token_cost: crate::tokens::estimate(&source),
+        source: source.clone(),
         dependency,
         standard,
     })
@@ -355,18 +360,17 @@ fn include_standard_library_modules(modules: &mut Vec<ProjectModule>) -> Result<
         .collect::<Vec<_>>();
 
     while let Some(name) = queue.pop() {
-        if present.contains(&name) {
+        // A built-in module's functions are interpreter builtins: there is no
+        // source to load, and the import is satisfied by the toolchain itself.
+        if present.contains(&name) || crate::stdlib::is_builtin_standard_module(&name) {
             continue;
         }
         let relative = name.replace('.', "/") + ".fgx";
-        let path = source_root.join(relative);
-        let source = fs::read_to_string(&path).map_err(|err| {
-            format!(
-                "failed to read standard library module '{}': {}: {err}",
-                name,
-                path.display()
-            )
-        })?;
+        let path = source_root.join(&relative);
+        // From the binary, never from disk: see `stdlib::EMBEDDED_SOURCES`.
+        let source = crate::stdlib::standard_module_source(&relative)
+            .ok_or_else(|| format!("standard library module '{name}' is not part of this build"))?
+            .to_string();
         let module =
             load_module_from_source(&source_root, path, source, "forgentex-stdlib", false, true)?;
         for import in &module.imports {
@@ -491,6 +495,12 @@ pub fn generate_project_map_with_options(
 ",
                     section.name, section.id, section.media_type, section.bytes
                 )),
+                Item::Cell(cell) => out.push_str(&format!(
+                    "  CELL {} {} {}\n",
+                    cell.name,
+                    cell.id,
+                    cell.kind_name()
+                )),
                 Item::Note(note) => out.push_str(&format!(
                     "  NOTE {} {} on {} by {} {}
 ",
@@ -587,6 +597,14 @@ pub fn generate_project_map_with_options(
                         share.name,
                         share.id,
                         share.ty.to_agent()
+                    ));
+                }
+                Item::Const(decl) => {
+                    out.push_str(&format!(
+                        "  CONST {} {} type={}\n",
+                        decl.name,
+                        decl.id,
+                        decl.ty.to_agent()
                     ));
                 }
                 Item::Pipeline(pipeline) => {
@@ -1243,7 +1261,7 @@ fn validate_project_graph(project: &Project) -> Vec<Diagnostic> {
 
     for module in &project.modules {
         for import in &module.imports {
-            if !modules.contains(import) {
+            if !modules.contains(import) && !crate::stdlib::is_builtin_standard_module(import) {
                 diagnostics.push(
                     Diagnostic::new(
                         "unresolved_import",
@@ -1335,6 +1353,7 @@ fn duplicate_symbol_diagnostics(project: &Project) -> Vec<Diagnostic> {
                 Item::Data(section) => ("data", section.name.as_str(), section.id.as_str()),
                 Item::Blob(section) => ("blob", section.name.as_str(), section.id.as_str()),
                 Item::Note(note) => ("note", note.name.as_str(), note.id.as_str()),
+                Item::Cell(cell) => ("cell", cell.name.as_str(), cell.id.as_str()),
                 Item::Struct(decl) => ("struct", decl.name.as_str(), decl.id.as_str()),
                 Item::Enum(decl) => ("enum", decl.name.as_str(), decl.id.as_str()),
                 Item::Trait(decl) => ("trait", decl.name.as_str(), decl.id.as_str()),
@@ -1344,6 +1363,7 @@ fn duplicate_symbol_diagnostics(project: &Project) -> Vec<Diagnostic> {
                 }
                 Item::Capsule(capsule) => ("capsule", capsule.name.as_str(), capsule.id.as_str()),
                 Item::Share(share) => ("share", share.name.as_str(), share.id.as_str()),
+                Item::Const(decl) => ("const", decl.name.as_str(), decl.id.as_str()),
                 Item::Pipeline(pipeline) => {
                     ("pipeline", pipeline.name.as_str(), pipeline.id.as_str())
                 }

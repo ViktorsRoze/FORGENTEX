@@ -196,7 +196,13 @@ A minimal agent workflow is:
    fgx context @function.mix_samples --deps types,effects,tests --json
    ```
 
-3. Produce a semantic `.fgp` patch against the stable node ID.
+3. Produce a semantic `.fgp` patch against the stable node ID, or edit the
+   file as text. Re-read a file after editing it with
+   `fgx read <file> --session <state>`: it prints only the items that changed
+   since that session last read the file, exactly as on disk, and names the
+   rest. Start a new state file, or pass `--fresh`, whenever the reader no
+   longer holds what it was shown — a new conversation, a compacted one, or
+   another model.
 4. Preview and explain it:
 
    ```powershell

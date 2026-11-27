@@ -2,11 +2,12 @@ use std::path::Path;
 
 use crate::ast::{
     is_primitive_name, AsmBinding, AsmBlock, Attribute, BlobPayload, BlobSection, Capsule,
-    CapsuleBinding, CapsuleDep, CapsuleFixture, CapsuleShareBinding, CapsuleValue, DataSection,
-    EnumDecl, EnumVariant, Expr, Field, FunctionDecl, Item, MatchArm, NoteNode, Param, Pattern,
-    PipelineDecl, PipelineEdgeDecl, Program, SectionMeta, ShareDecl, ShareMode, Stmt, StructDecl,
-    TestDecl, TestExpectation, TraitConstDecl, TraitConstImpl, TraitDecl, TraitImplDecl,
-    TraitMethodDecl, TraitMethodImpl, TraitTypeDecl, TraitTypeImpl, Type, TypeParamBound,
+    CapsuleBinding, CapsuleDep, CapsuleFixture, CapsuleShareBinding, CapsuleValue, CellBody,
+    CellDecl, ConstDecl, DataSection, EnumDecl, EnumVariant, Expr, Field, FunctionDecl, Item,
+    MatchArm, NoteNode, Param, Pattern, PipelineDecl, PipelineEdgeDecl, Program, SectionMeta,
+    ShareDecl, ShareMode, Stmt, StructDecl, TestDecl, TestExpectation, TraitConstDecl,
+    TraitConstImpl, TraitDecl, TraitImplDecl, TraitMethodDecl, TraitMethodImpl, TraitTypeDecl,
+    TraitTypeImpl, Type, TypeParamBound,
 };
 use crate::lexer::{lex, Comment, Token};
 use crate::span::{ParseDiagnostic, SourceMap, SourceSpan};
@@ -336,6 +337,12 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
                 .push(Item::Test(TestDecl::new(name, xfail, expectations)));
             continue;
         }
+        if item_text.starts_with("cell ") && item_text.ends_with(':') {
+            let mut cell = parse_cell_human(item_text, &lines, &mut index)?;
+            cell.attrs = std::mem::take(&mut pending_attrs);
+            program.items.push(Item::Cell(cell));
+            continue;
+        }
         if item_text.starts_with("data ") && item_text.ends_with(':') {
             let mut section = parse_data_human(item_text, &lines, &mut index)?;
             section.attrs = std::mem::take(&mut pending_attrs);
@@ -358,6 +365,13 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
             let mut capsule = parse_capsule_human(item_text, &lines, &mut index)?;
             capsule.attrs = std::mem::take(&mut pending_attrs);
             program.items.push(Item::Capsule(capsule));
+            continue;
+        }
+        if let Some(rest) = item_text.strip_prefix("const ") {
+            let mut decl = parse_const_decl(rest, false)?;
+            decl.attrs = std::mem::take(&mut pending_attrs);
+            program.items.push(Item::Const(decl));
+            index += 1;
             continue;
         }
         if let Some(rest) = item_text.strip_prefix("share ") {
@@ -446,6 +460,51 @@ fn parse_meta_line(meta: &mut SectionMeta, keyword: &str, rest: &str) -> Result<
         meta.modified_by = by;
     }
     Ok(())
+}
+
+/// `cell <name> markdown:` followed by indented prose kept verbatim, or
+/// `cell <name>:` / `cell <name> effects [...]:` followed by statements.
+fn parse_cell_human(
+    header: &str,
+    lines: &[SourceLine],
+    index: &mut usize,
+) -> Result<CellDecl, String> {
+    let header = header.trim().trim_end_matches(':');
+    let rest = header
+        .strip_prefix("cell ")
+        .ok_or_else(|| format!("cell header must start with 'cell ': {header}"))?;
+    let (name, rest) = take_word(rest)?;
+    let rest = rest.trim();
+    if rest == "markdown" {
+        *index += 1;
+        let mut text = Vec::new();
+        while *index < lines.len() {
+            let line = &lines[*index];
+            if line.raw.trim().is_empty() {
+                text.push(String::new());
+                *index += 1;
+                continue;
+            }
+            if line.indent < 4 {
+                break;
+            }
+            text.push(strip_leading_spaces(&line.raw, 4));
+            *index += 1;
+        }
+        while text.last().is_some_and(|line| line.is_empty()) {
+            text.pop();
+        }
+        return Ok(CellDecl::new(name, CellBody::Markdown(text)));
+    }
+    let (before, effects) = split_effects_clause(rest)?;
+    if !before.trim().is_empty() {
+        return Err(format!(
+            "a cell is 'cell {name}:', 'cell {name} effects [...]:', or 'cell {name} markdown:', not: {header}"
+        ));
+    }
+    *index += 1;
+    let body = parse_human_block(lines, index, 4)?;
+    Ok(CellDecl::new(name, CellBody::Code { effects, body }))
 }
 
 fn parse_data_human(
@@ -776,6 +835,7 @@ enum AgentSection {
     Data(DataSection),
     Blob(BlobSection),
     Note(NoteNode),
+    MarkdownCell(CellDecl),
 }
 
 /// Read a `<LABEL> <count>` block: the count comes first so a reader can skip a
@@ -830,6 +890,8 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
         let trimmed = raw[i].trim();
         let kind = if trimmed.starts_with("DATA ") {
             "DATA"
+        } else if trimmed.starts_with("MDCELL ") {
+            "MDCELL"
         } else if trimmed.starts_with("BLOB ") {
             "BLOB"
         } else if trimmed.starts_with("NOTE ") {
@@ -841,6 +903,30 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
         };
         let header = trimmed[kind.len() + 1..].trim();
         let section = match kind {
+            "MDCELL" => {
+                let (name, _) = take_word(header)?;
+                let mut text = Vec::new();
+                i += 1;
+                loop {
+                    if i >= raw.len() {
+                        return Err("markdown cell is missing 'ENDCELL'".to_string());
+                    }
+                    let line = raw[i].trim();
+                    if line == "ENDCELL" {
+                        i += 1;
+                        break;
+                    }
+                    if let Some(count) = line.strip_prefix("BODY ") {
+                        text = take_counted_block(&raw, &mut i, "BODY", count)?;
+                        continue;
+                    } else if line.is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    return Err(format!("unknown markdown cell line: {line}"));
+                }
+                AgentSection::MarkdownCell(CellDecl::new(name, CellBody::Markdown(text)))
+            }
             "DATA" => {
                 let (name, rest) = take_word(header)?;
                 let mut section = DataSection::new(name, rest.trim().to_string());
@@ -1017,6 +1103,38 @@ fn parse_capsule_binding(content: &str, agent: bool) -> Result<CapsuleBinding, S
         name: name.trim().to_string(),
         ty: Type::parse(ty.trim()),
     })
+}
+
+/// `LIMIT: i64 = 10` after `const`, or `LIMIT i64 = 10` after `CONST`.
+fn parse_const_decl(rest: &str, agent: bool) -> Result<ConstDecl, String> {
+    let spelled = if agent {
+        "CONST NAME TYPE = VALUE"
+    } else {
+        "const NAME: TYPE = VALUE"
+    };
+    let (decl, value) = rest
+        .split_once('=')
+        .ok_or_else(|| format!("a const has a value: `{spelled}`, not `{}`", rest.trim()))?;
+    let (name, ty) = if agent {
+        decl.trim().split_once(char::is_whitespace)
+    } else {
+        decl.split_once(':')
+    }
+    .ok_or_else(|| format!("a const names its type: `{spelled}`, not `{}`", rest.trim()))?;
+    let name = name.trim();
+    let mut chars = name.chars();
+    let is_name = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !is_name {
+        return Err(format!("a const's name is a name, not `{name}`"));
+    }
+    Ok(ConstDecl::new(
+        name.to_string(),
+        Type::parse(ty.trim()),
+        parse_expr(value.trim())?,
+    ))
 }
 
 fn parse_share_decl(rest: &str, agent: bool) -> Result<ShareDecl, String> {
@@ -1373,6 +1491,20 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
             program.items.push(Item::Function(function));
             continue;
         }
+        if let Some(header) = line.strip_prefix("CELL ") {
+            let header = header.trim_end_matches('{').trim();
+            let (name, rest) = take_word(header)?;
+            let (before, effects) = split_effects_clause(rest.trim())?;
+            if !before.trim().is_empty() {
+                return Err(format!("invalid agent cell header: {line}"));
+            }
+            index += 1;
+            let body = parse_agent_block(&lines, &mut index)?;
+            let mut cell = CellDecl::new(name, CellBody::Code { effects, body });
+            cell.attrs = std::mem::take(&mut pending_attrs);
+            program.items.push(Item::Cell(cell));
+            continue;
+        }
         if line.starts_with("TEST ") || line.starts_with("XTEST ") {
             let (name, xfail) = parse_agent_test_header(line)?;
             index += 1;
@@ -1408,6 +1540,11 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
                     note.attrs = attrs;
                     program.items.push(Item::Note(note));
                 }
+                AgentSection::MarkdownCell(cell) => {
+                    let mut cell = cell.clone();
+                    cell.attrs = attrs;
+                    program.items.push(Item::Cell(cell));
+                }
             }
             index += 1;
             continue;
@@ -1423,6 +1560,13 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
                 .ok_or_else(|| format!("capsule reference out of range: {line}"))?;
             capsule.attrs = std::mem::take(&mut pending_attrs);
             program.items.push(Item::Capsule(capsule));
+            index += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("CONST ") {
+            let mut decl = parse_const_decl(rest, true)?;
+            decl.attrs = std::mem::take(&mut pending_attrs);
+            program.items.push(Item::Const(decl));
             index += 1;
             continue;
         }
@@ -1460,6 +1604,12 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
 }
 
 pub fn parse_expr(source: &str) -> Result<Expr, String> {
+    if open_brackets(source) > 0 {
+        return Err(format!(
+            "a bracket is left open in '{}'; close it, or go on in lines indented deeper",
+            source.trim()
+        ));
+    }
     let tokens = tokenize_expr(source)?;
     let mut parser = ExprParser { tokens, pos: 0 };
     let expr = parser.parse_min_prec(0)?;
@@ -1493,6 +1643,14 @@ fn map_human_source(file: &str, source: &str, program: &Program, map: &mut Sourc
     let mut index = 0;
     for item in &program.items {
         match item {
+            Item::Const(decl) => {
+                if let Some(line_idx) = find_line_from(&lines, index, |line| {
+                    line.text.starts_with(&format!("const {}:", decl.name))
+                }) {
+                    index = line_idx + 1;
+                    map.add(&decl.id, line_span(file, &lines[line_idx]));
+                }
+            }
             Item::Struct(decl) => {
                 let Some(header_idx) = find_line_from(&lines, index, |line| {
                     strip_visibility_marker(&line.text) == format!("struct {}:", decl.name)
@@ -1642,6 +1800,20 @@ fn map_human_source(file: &str, source: &str, program: &Program, map: &mut Sourc
                     map.add(&note.id, line_span(file, &lines[header_idx]));
                 }
             }
+            Item::Cell(cell) => {
+                let Some(header_idx) = find_line_from(&lines, index, |line| {
+                    let text = line.text.trim_end_matches(':');
+                    text == format!("cell {}", cell.name)
+                        || text.starts_with(&format!("cell {} ", cell.name))
+                }) else {
+                    continue;
+                };
+                index = header_idx + 1;
+                map.add(&cell.id, line_span(file, &lines[header_idx]));
+                if let CellBody::Code { body, .. } = &cell.body {
+                    map_human_stmt_spans(file, &lines, &mut index, 4, body, &cell.id, map);
+                }
+            }
             Item::Share(share) => {
                 if let Some(line_idx) = find_line_from(&lines, index, |line| {
                     line.text.starts_with(&format!("share {}:", share.name))
@@ -1742,15 +1914,17 @@ fn map_human_child_bodies(
                 );
             }
         }
-        Stmt::For { body, .. } | Stmt::While { body, .. } => map_human_nested_stmt_spans(
-            file,
-            lines,
-            index,
-            indent + 4,
-            body,
-            &format!("{id}.body"),
-            map,
-        ),
+        Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+            map_human_nested_stmt_spans(
+                file,
+                lines,
+                index,
+                indent + 4,
+                body,
+                &format!("{id}.body"),
+                map,
+            )
+        }
         Stmt::Match { arms, .. } => {
             for (arm_idx, arm) in arms.iter().enumerate() {
                 // Each `case ...:` header sits at the match's body indent.
@@ -1829,6 +2003,14 @@ fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut Sourc
     let mut index = 0;
     for item in &program.items {
         match item {
+            Item::Const(decl) => {
+                if let Some(line_idx) = find_line_from(&lines, index, |line| {
+                    line.text.starts_with(&format!("CONST {} ", decl.name))
+                }) {
+                    index = line_idx + 1;
+                    map.add(&decl.id, line_span(file, &lines[line_idx]));
+                }
+            }
             Item::Data(section) => {
                 if let Some(header_idx) = find_line_from(&lines, index, |line| {
                     line.text.starts_with(&format!("DATA {} ", section.name))
@@ -1851,6 +2033,19 @@ fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut Sourc
                 }) {
                     index = header_idx + 1;
                     map.add(&note.id, line_span(file, &lines[header_idx]));
+                }
+            }
+            Item::Cell(cell) => {
+                let Some(header_idx) = find_line_from(&lines, index, |line| {
+                    line.text == format!("MDCELL {}", cell.name)
+                        || line.text.starts_with(&format!("CELL {} ", cell.name))
+                }) else {
+                    continue;
+                };
+                index = header_idx + 1;
+                map.add(&cell.id, line_span(file, &lines[header_idx]));
+                if let CellBody::Code { body, .. } = &cell.body {
+                    map_agent_stmt_spans(file, &lines, &mut index, body, &cell.id, map);
                 }
             }
             Item::Struct(decl) => {
@@ -2003,7 +2198,7 @@ fn map_agent_stmt_spans(
                 &format!("{id}.then"),
                 map,
             ),
-            Stmt::For { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
                 map_agent_nested_stmt_spans(file, lines, index, body, &format!("{id}.body"), map)
             }
             Stmt::Asm(_) => {
@@ -2047,7 +2242,7 @@ fn map_agent_nested_stmt_spans(
                 &format!("{id}.then"),
                 map,
             ),
-            Stmt::For { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
                 map_agent_nested_stmt_spans(file, lines, index, body, &format!("{id}.body"), map)
             }
             _ => {}
@@ -2071,6 +2266,10 @@ fn map_stmt_and_expr_spans(stmt: &Stmt, id: &str, span: SourceSpan, map: &mut So
             map_expr_spans(start, &format!("{id}.start"), span.clone(), map);
             map_expr_spans(end, &format!("{id}.end"), span, map);
         }
+        Stmt::ForEach { iterable, .. } => {
+            map.add(format!("{id}.loop"), span.clone());
+            map_expr_spans(iterable, &format!("{id}.iterable"), span, map);
+        }
         Stmt::While { cond, .. } => {
             map.add(format!("{id}.loop"), span.clone());
             map_expr_spans(cond, &format!("{id}.cond"), span, map);
@@ -2078,7 +2277,7 @@ fn map_stmt_and_expr_spans(stmt: &Stmt, id: &str, span: SourceSpan, map: &mut So
         Stmt::Match { scrutinee, .. } => {
             map_expr_spans(scrutinee, &format!("{id}.scrutinee"), span, map);
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             map_expr_spans(target, &format!("{id}.target"), span.clone(), map);
             map_expr_spans(expr, &format!("{id}.expr"), span, map);
         }
@@ -2092,10 +2291,31 @@ fn map_expr_spans(expr: &Expr, id: &str, span: SourceSpan, map: &mut SourceMap) 
     map.add(id, span.clone());
     match expr {
         Expr::Lambda { body, .. } => map_expr_spans(body, &format!("{id}.body"), span, map),
-        Expr::Unary { expr, .. } => map_expr_spans(expr, &format!("{id}.expr"), span, map),
+        Expr::Unary { expr, .. } | Expr::Try(expr) => {
+            map_expr_spans(expr, &format!("{id}.expr"), span, map)
+        }
         Expr::Binary { left, right, .. } => {
             map_expr_spans(left, &format!("{id}.left"), span.clone(), map);
             map_expr_spans(right, &format!("{id}.right"), span, map);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            map_expr_spans(cond, &format!("{id}.cond"), span.clone(), map);
+            map_expr_spans(then_value, &format!("{id}.then"), span.clone(), map);
+            map_expr_spans(else_value, &format!("{id}.else"), span, map);
+        }
+        Expr::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                map_expr_spans(item, &format!("{id}.item.{idx}"), span.clone(), map);
+            }
+        }
+        Expr::FormatString { values, .. } => {
+            for (idx, value) in values.iter().enumerate() {
+                map_expr_spans(value, &format!("{id}.value.{idx}"), span.clone(), map);
+            }
         }
         Expr::Call { args, .. } => {
             for (idx, arg) in args.iter().enumerate() {
@@ -2241,7 +2461,7 @@ struct SourceLine {
 }
 
 fn source_lines(source: &str) -> Vec<SourceLine> {
-    source
+    let mut lines = source
         .lines()
         .enumerate()
         .map(|(idx, line)| {
@@ -2254,15 +2474,144 @@ fn source_lines(source: &str) -> Vec<SourceLine> {
                 raw: line,
             }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // A line with a bracket still open goes on in the lines that close it:
+    // a long list, map, or call may be written one entry per line. The lines
+    // it takes in are left blank, so every line keeps its number. A region
+    // carried verbatim, a capsule's foreign code or a section's content, is
+    // not Forgentex and is never joined.
+    let mut verbatim = crate::lexer::Verbatim::None;
+    let mut index = 0;
+    while index < lines.len() {
+        let indent = lines[index].raw.len() - lines[index].raw.trim_start().len();
+        if verbatim.carries(lines[index].raw.trim(), indent) {
+            index += 1;
+            continue;
+        }
+        // A text block, `"""` at the end of a line, becomes a string literal
+        // here, so the rest of the parser sees one string.
+        let mut next = index + 1;
+        if crate::lexer::opens_text_block(lines[index].raw.trim()) {
+            verbatim = crate::lexer::Verbatim::None;
+            next = take_text_block(&mut lines, index);
+        }
+        let mut depth = open_brackets(&lines[index].text);
+        // A line that goes on is indented deeper than the one it continues,
+        // or closes it, `]`; any other ends the join, so a bracket left open
+        // is reported on its own line rather than swallowing the next one.
+        let opener = lines[index].indent;
+        while depth > 0
+            && next < lines.len()
+            && (lines[next].text.is_empty()
+                || lines[next].indent > opener
+                || lines[next].text.starts_with([')', ']', '}']))
+        {
+            // A text block inside the brackets is one string before it joins.
+            let after = if crate::lexer::opens_text_block(lines[next].raw.trim()) {
+                take_text_block(&mut lines, next)
+            } else {
+                next + 1
+            };
+            let piece = std::mem::take(&mut lines[next].text);
+            depth += open_brackets(&piece);
+            if !piece.is_empty() {
+                lines[index].text.push(' ');
+                lines[index].text.push_str(&piece);
+            }
+            next = after;
+        }
+        index = next;
+    }
+    lines
 }
 
-fn strip_comment(line: &str) -> &str {
-    if let Some((before, _)) = line.split_once('#') {
-        before
-    } else {
-        line
+/// Fold the text block opened at the end of `lines[open]` into that line as
+/// one string literal, and return the index of the line after the block.
+///
+/// The text is the lines between the opening `"""` and the line that starts
+/// with the closing one, joined by newlines, with as much leading space taken
+/// from each as the closing `"""` is indented; so the block may be indented
+/// with its code and the text keeps only its own indentation. What follows the
+/// closing `"""` on its line goes on after the string, `""")`. The lines the
+/// block took are left blank, so every line keeps its number; the line that
+/// opened it may then go on in brackets as any line may.
+fn take_text_block(lines: &mut [SourceLine], open: usize) -> usize {
+    let close =
+        (open + 1..lines.len()).find(|&index| lines[index].raw.trim_start().starts_with("\"\"\""));
+    let Some(close) = close else {
+        // Unclosed: the line keeps its `"""`, which the parser reports.
+        return open + 1;
+    };
+    let margin = lines[close].raw.len() - lines[close].raw.trim_start().len();
+    let text = (open + 1..close)
+        .map(|index| {
+            let raw = &lines[index].raw;
+            let leading = raw.len() - raw.trim_start().len();
+            raw[leading.min(margin)..].to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut literal = String::from("\"");
+    for ch in text.chars() {
+        crate::ast::push_escaped_char(&mut literal, ch);
     }
+    literal.push('"');
+    let after = lines[close].raw.trim_start()["\"\"\"".len()..]
+        .trim()
+        .to_string();
+    let head = lines[open].text.trim_end_matches("\"\"\"").to_string();
+    lines[open].text = format!("{head}{literal}{after}");
+    for line in &mut lines[open + 1..=close] {
+        line.text.clear();
+    }
+    close + 1
+}
+
+/// How many brackets a line leaves open, outside its string literals.
+fn open_brackets(text: &str) -> i64 {
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+/// A line without its `#` comment. A `#` inside a string literal, `"x#y"` or
+/// `f"{n:#>6}"`, is text, not a comment.
+fn strip_comment(line: &str) -> &str {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '#' {
+            return &line[..index];
+        }
+    }
+    line
 }
 
 fn parse_quoted_name(value: &str) -> Result<String, String> {
@@ -2360,6 +2709,20 @@ fn split_type_and_inline_attrs(text: &str) -> Result<(&str, Vec<Attribute>), Str
     } else {
         Ok((text.trim(), Vec::new()))
     }
+}
+
+/// A function's declaration from its header alone, `fn name[T: Bound](x: T) ->
+/// T effects [alloc]`, with an empty body. This is how a built-in is declared
+/// (see `builtins.rs`): in the language's own syntax, so the passes that read
+/// a function's signature read a built-in's the same way.
+pub(crate) fn parse_function_signature(header: &str) -> Result<FunctionDecl, String> {
+    let (name, type_params, type_bounds, unsafe_fn, params, ret, effects) =
+        parse_human_function_header(&format!("{}:", header.trim()))?;
+    let mut function = FunctionDecl::new(name, unsafe_fn, params, ret, Vec::new());
+    function.type_params = type_params;
+    function.type_bounds = type_bounds;
+    function.effects = effects;
+    Ok(function)
 }
 
 fn parse_human_function_header(text: &str) -> Result<FunctionHeader, String> {
@@ -2656,6 +3019,16 @@ fn parse_human_block(
             return Err(format!("unexpected indentation before '{}'", line.text));
         }
         let text = line.text.as_str();
+        if let Some(binding) = text
+            .strip_prefix("if let ")
+            .and_then(|s| s.strip_suffix(':'))
+        {
+            *index += 1;
+            let then_body = parse_human_block(lines, index, indent + 4)?;
+            let else_body = parse_human_else(lines, index, indent)?;
+            body.push(if_let(binding, then_body, else_body)?);
+            continue;
+        }
         if let Some(cond) = text.strip_prefix("if ").and_then(|s| s.strip_suffix(':')) {
             *index += 1;
             let then_body = parse_human_block(lines, index, indent + 4)?;
@@ -2674,23 +3047,52 @@ fn parse_human_block(
             return Err(format!("'{text}' has no matching 'if'"));
         }
         if let Some(loop_text) = text.strip_prefix("for ").and_then(|s| s.strip_suffix(':')) {
-            let (var, range) =
+            let (names, source) =
                 split_once(loop_text, " in ").ok_or_else(|| format!("invalid for loop: {text}"))?;
-            let (start, end) =
-                split_once(range, "..").ok_or_else(|| format!("invalid range: {text}"))?;
+            let (names, var_ty) = loop_counter_type(names)?;
+            let (key, var) = loop_names(names)?;
             *index += 1;
             let loop_body = parse_human_block(lines, index, indent + 4)?;
-            body.push(Stmt::For {
-                var: var.trim().to_string(),
-                start: parse_expr(start)?,
-                end: parse_expr(end)?,
-                body: loop_body,
+            // A `..` outside brackets makes a range loop; anything else is a
+            // collection, so `for x in xs[1 .. 3]:` walks the slice.
+            body.push(match split_top_level_range(source) {
+                Some((start, end)) => {
+                    if let Some(key) = key {
+                        return Err(format!(
+                            "a range loop binds one name, the count: `for {var} in {} .. {}:`, not `{key}, {var}`",
+                            start.trim(),
+                            end.trim()
+                        ));
+                    }
+                    Stmt::For {
+                        var,
+                        var_ty,
+                        start: parse_expr(start)?,
+                        end: parse_expr(end)?,
+                        body: loop_body,
+                    }
+                }
+                None => {
+                    if let Some(ty) = var_ty {
+                        return Err(format!(
+                            "a for-each takes its element's type from what it walks: `for {var} in {}:`, not `{var}: {}`",
+                            source.trim(),
+                            ty.to_human()
+                        ));
+                    }
+                    Stmt::ForEach {
+                        key,
+                        var,
+                        iterable: parse_expr(source)?,
+                        body: loop_body,
+                    }
+                }
             });
             continue;
         }
         if text.starts_with("for ") {
             return Err(format!(
-                "for loop must end with ':' and use 'for name in start .. end': {text}"
+                "for loop must end with ':' and use 'for name in start .. end' or 'for name in items': {text}"
             ));
         }
         if let Some(cond) = text
@@ -2748,7 +3150,11 @@ fn parse_human_block(
             if arms.is_empty() {
                 return Err(format!("match must have at least one case: {text}"));
             }
-            body.push(Stmt::Match { scrutinee, arms });
+            body.push(Stmt::Match {
+                scrutinee,
+                arms,
+                if_let: false,
+            });
             continue;
         }
         if text.starts_with("match ") {
@@ -2857,11 +3263,8 @@ fn parse_human_simple_stmt(text: &str) -> Result<Stmt, String> {
             expr: parse_expr(expr)?,
         });
     }
-    if let Some((target, expr)) = split_assignment(text) {
-        return Ok(Stmt::Assign {
-            target: parse_expr(target)?,
-            expr: parse_expr(expr)?,
-        });
+    if let Some((target, op, expr)) = split_assignment_op(text) {
+        return assignment(target, op, expr);
     }
     Ok(Stmt::Expr(parse_expr(text)?))
 }
@@ -3063,12 +3466,37 @@ fn parse_enum_variant(text: &str) -> Result<EnumVariant, String> {
     }
 }
 
-/// A match pattern: `_` (wildcard), an enum variant path (`Color::Red`), or a
-/// variant binding its payload (`Shape::Circle(r)`).
-fn parse_pattern(text: &str) -> Result<Pattern, String> {
+/// The variants of `Option` and `Result`, written bare in a pattern.
+pub(crate) const BUILTIN_VARIANTS: [(&str, &str); 4] = [
+    ("Some", "Option"),
+    ("None", "Option"),
+    ("Ok", "Result"),
+    ("Err", "Result"),
+];
+
+/// A match pattern: `_`; a literal (`0`, `-1`, `"add"`, `true`); `Some(x)`,
+/// `None`, `Ok(v)`, or `Err(e)`; or an enum variant, `Color::Red` or
+/// `Shape::Circle(r)`. A binding of `_` binds nothing.
+pub(crate) fn parse_pattern(text: &str) -> Result<Pattern, String> {
     let text = text.trim();
     if text == "_" {
         return Ok(Pattern::Wildcard);
+    }
+    let literal_start = text.starts_with(|ch: char| ch.is_ascii_digit() || ch == '"' || ch == '-')
+        || text == "true"
+        || text == "false";
+    if literal_start {
+        let literal = match parse_expr(text)? {
+            Expr::Unary { op, expr } if op == "-" => match *expr {
+                Expr::Int(value) => Expr::Int(-value),
+                Expr::Float(_) => return Err(float_pattern(text)),
+                _ => return Err(pattern_shape(text)),
+            },
+            Expr::Float(_) => return Err(float_pattern(text)),
+            literal @ (Expr::Int(_) | Expr::String(_) | Expr::Bool(_)) => literal,
+            _ => return Err(pattern_shape(text)),
+        };
+        return Ok(Pattern::Literal(literal));
     }
     let (path, binding) = if let Some(open) = text.find('(') {
         let path = text[..open].trim().to_string();
@@ -3077,16 +3505,32 @@ fn parse_pattern(text: &str) -> Result<Pattern, String> {
             .ok_or_else(|| format!("pattern binding must close with ')': {text}"))?
             .trim()
             .to_string();
-        (path, Some(name))
+        if !is_identifier(&name) {
+            return Err(format!(
+                "a pattern binds its payload to one name, as in `Some(x)`: {text}"
+            ));
+        }
+        (path, (name != "_").then_some(name))
     } else {
         (text.to_string(), None)
     };
-    if !path.contains("::") {
-        return Err(format!(
-            "match pattern must be '_' or an enum variant path (Enum::Variant): {text}"
-        ));
+    let builtin = BUILTIN_VARIANTS.iter().any(|(name, _)| *name == path);
+    if !builtin && !path.contains("::") {
+        return Err(pattern_shape(text));
     }
     Ok(Pattern::Variant { path, binding })
+}
+
+fn pattern_shape(text: &str) -> String {
+    format!(
+        "a pattern is `_`, a literal (`0`, `\"add\"`, `true`), `Some(x)`, `None`, `Ok(v)`, `Err(e)`, or an enum variant (`Color::Red`, `Shape::Circle(r)`), not: {text}"
+    )
+}
+
+fn float_pattern(text: &str) -> String {
+    format!(
+        "a float is not matched exactly, since arithmetic rounds; compare it with `<` or `>` in an `if`: {text}"
+    )
 }
 
 /// Parse the arms of an agent `MT … { … }` block: each arm is `<pat> => { … }`,
@@ -3133,6 +3577,16 @@ fn parse_agent_block(lines: &[String], index: &mut usize) -> Result<Vec<Stmt>, S
                 "agent block is missing closing '}}' before: {line}"
             ));
         }
+        if let Some(binding) = line
+            .strip_prefix("IF LET ")
+            .and_then(|rest| rest.strip_suffix('{'))
+        {
+            *index += 1;
+            let then_body = parse_agent_block(lines, index)?;
+            let else_body = parse_agent_else(lines, index)?;
+            body.push(if_let(binding, then_body, else_body)?);
+            continue;
+        }
         if line.starts_with("IF ") && line.ends_with('{') {
             let cond = line
                 .trim_end_matches('{')
@@ -3157,18 +3611,42 @@ fn parse_agent_block(lines: &[String], index: &mut usize) -> Result<Vec<Stmt>, S
                 .strip_prefix("FOR ")
                 .unwrap()
                 .trim();
-            let parts: Vec<&str> = rest.split_whitespace().collect();
+            // `FOR i 0 n {`; a start with a space in it is parenthesized,
+            // `FOR i (a + 1) n {`, so the words are split outside brackets.
+            let parts = agent_words(rest);
             if parts.len() < 3 {
                 return Err(format!("invalid agent for loop: {line}"));
             }
-            let var = parts[0].to_string();
+            let (var, var_ty) = loop_counter_type(parts[0])?;
+            let var = var.to_string();
             let start = parts[1];
             let end = parts[2..].join(" ");
             *index += 1;
             body.push(Stmt::For {
                 var,
+                var_ty,
                 start: parse_expr(start)?,
                 end: parse_expr(&end)?,
+                body: parse_agent_block(lines, index)?,
+            });
+            continue;
+        }
+        if line.starts_with("FE ") && line.ends_with('{') {
+            let rest = line
+                .trim_end_matches('{')
+                .trim()
+                .strip_prefix("FE ")
+                .unwrap()
+                .trim();
+            let Some((names, iterable)) = rest.split_once(char::is_whitespace) else {
+                return Err(format!("invalid agent for-each loop: {line}"));
+            };
+            let (key, var) = loop_names(names)?;
+            *index += 1;
+            body.push(Stmt::ForEach {
+                key,
+                var,
+                iterable: parse_expr(iterable.trim())?,
                 body: parse_agent_block(lines, index)?,
             });
             continue;
@@ -3199,6 +3677,7 @@ fn parse_agent_block(lines: &[String], index: &mut usize) -> Result<Vec<Stmt>, S
             body.push(Stmt::Match {
                 scrutinee: parse_expr(scrut)?,
                 arms,
+                if_let: false,
             });
             continue;
         }
@@ -3298,18 +3777,12 @@ fn parse_agent_simple_stmt(line: &str) -> Result<Stmt, String> {
         });
     }
     if let Some(rest) = line.strip_prefix("SET ") {
-        let (target, expr) =
-            split_assignment(rest).ok_or_else(|| format!("invalid agent set: {line}"))?;
-        return Ok(Stmt::Assign {
-            target: parse_expr(target)?,
-            expr: parse_expr(expr)?,
-        });
+        let (target, op, expr) =
+            split_assignment_op(rest).ok_or_else(|| format!("invalid agent set: {line}"))?;
+        return assignment(target, op, expr);
     }
-    if let Some((target, expr)) = split_assignment(line) {
-        return Ok(Stmt::Assign {
-            target: parse_expr(target)?,
-            expr: parse_expr(expr)?,
-        });
+    if let Some((target, op, expr)) = split_assignment_op(line) {
+        return assignment(target, op, expr);
     }
     Ok(Stmt::Expr(parse_expr(line)?))
 }
@@ -3322,6 +3795,66 @@ fn tokenize_expr(source: &str) -> Result<Vec<String>, String> {
         let ch = chars[index];
         if ch.is_whitespace() {
             index += 1;
+            continue;
+        }
+        if ch == 'f' && chars.get(index + 1) == Some(&'"') {
+            // A format string is one token, `f"..."`, up to the quote that
+            // closes it — not a quote inside a `{...}` hole, which belongs to
+            // a string in the hole's expression.
+            let start = index;
+            index += 2;
+            let mut in_hole = false;
+            let mut in_hole_string = false;
+            let mut escaped = false;
+            let mut closed = false;
+            while index < chars.len() {
+                let current = chars[index];
+                index += 1;
+                if escaped {
+                    escaped = false;
+                    // `\u{1F600}`: the braces belong to the escape.
+                    if current == 'u' && !in_hole && chars.get(index) == Some(&'{') {
+                        while index < chars.len() && chars[index] != '}' {
+                            index += 1;
+                        }
+                        index = (index + 1).min(chars.len());
+                    }
+                } else if current == '\\' {
+                    escaped = true;
+                } else if in_hole_string {
+                    in_hole_string = current != '"';
+                } else if in_hole {
+                    match current {
+                        '"' => in_hole_string = true,
+                        '}' => in_hole = false,
+                        _ => {}
+                    }
+                } else {
+                    match current {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '{' if chars.get(index) == Some(&'{') => index += 1,
+                        '}' if chars.get(index) == Some(&'}') => index += 1,
+                        '{' => in_hole = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !closed {
+                // A hole left open swallows the closing quote, so say which.
+                let what = if in_hole {
+                    "unclosed '{' in format string"
+                } else {
+                    "unterminated format string"
+                };
+                return Err(format!(
+                    "{what}: {}",
+                    chars[start..].iter().collect::<String>()
+                ));
+            }
+            tokens.push(chars[start..index].iter().collect());
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -3350,19 +3883,14 @@ fn tokenize_expr(source: &str) -> Result<Vec<String>, String> {
         }
         if ch.is_ascii_digit() {
             let start = index;
-            index += 1;
-            while index < chars.len() {
-                let next = chars[index];
-                if next.is_ascii_digit()
-                    || (next == '.' && index + 1 < chars.len() && chars[index + 1] != '.')
-                {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
+            index = crate::lexer::number_end(&chars, index);
             tokens.push(chars[start..index].iter().collect());
             continue;
+        }
+        if ch == '"' && chars[index..].starts_with(&['"', '"', '"']) {
+            return Err(
+                "a text block opens with a `\"\"\"` that ends its line, and closes at a line that starts with `\"\"\"`".to_string(),
+            );
         }
         if ch == '"' {
             let start = index;
@@ -3402,8 +3930,10 @@ fn tokenize_expr(source: &str) -> Result<Vec<String>, String> {
                 continue;
             }
         }
-        // ':' appears only in closure parameter annotations, e.g. `|x: i32| …`.
-        if "()[],.+-*/%<>&|!=:".contains(ch) {
+        // ':' appears only in closure parameter annotations, `|x: i32| …`,
+        // argument labels, `Size(width: 4)`, and map literals, `{k: v}`; '?'
+        // only as the postfix `x?`; braces only around a map literal.
+        if "()[]{},.+-*/%<>&|^!=:?".contains(ch) {
             tokens.push(ch.to_string());
             index += 1;
             continue;
@@ -3438,6 +3968,24 @@ impl ExprParser {
                 right: Box::new(right),
             };
         }
+        // `a if cond else b` binds loosest of all, so only a whole expression
+        // starts one. Its condition holds any binary expression but no bare
+        // conditional; its else side may be another, nesting to the right.
+        if min_prec == 0 && self.consume("if") {
+            let cond = self.parse_min_prec(1)?;
+            if !self.consume("else") {
+                return Err(
+                    "an `if` expression needs an `else`: `value if condition else other`"
+                        .to_string(),
+                );
+            }
+            let else_value = self.parse_min_prec(0)?;
+            return Ok(Expr::Conditional {
+                cond: Box::new(cond),
+                then_value: Box::new(left),
+                else_value: Box::new(else_value),
+            });
+        }
         Ok(left)
     }
 
@@ -3463,23 +4011,59 @@ impl ExprParser {
         } else if token == "-" || token == "!" {
             Expr::Unary {
                 op: token,
-                expr: Box::new(self.parse_min_prec(10)?),
+                expr: Box::new(self.parse_min_prec(PREFIX_OPERAND_PRECEDENCE)?),
             }
         } else if token == "(" {
             let inner = self.parse_min_prec(0)?;
             self.expect(")")?;
             inner
+        } else if token == "[" {
+            // A list literal. In prefix position `[` cannot be indexing, which
+            // only follows an expression. A trailing comma is accepted.
+            let mut items = Vec::new();
+            while !self.consume("]") {
+                items.push(self.parse_min_prec(0)?);
+                if !self.consume(",") {
+                    self.expect("]")?;
+                    break;
+                }
+            }
+            Expr::Array(items)
+        } else if token == "{" {
+            // A map literal, `{"ada": 36, "bob": 41}`: shorthand for the call
+            // `map_of(["ada", "bob"], [36, 41])`, which is its canonical form;
+            // the formatter writes the shorthand back. A trailing comma is
+            // accepted.
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            while !self.consume("}") {
+                keys.push(self.parse_min_prec(0)?);
+                if !self.consume(":") {
+                    return Err(
+                        "a map literal pairs each key with its value, `{key: value, ...}`"
+                            .to_string(),
+                    );
+                }
+                values.push(self.parse_min_prec(0)?);
+                if !self.consume(",") {
+                    self.expect("}")?;
+                    break;
+                }
+            }
+            Expr::Call {
+                name: "map_of".to_string(),
+                args: vec![Expr::Array(keys), Expr::Array(values)],
+                method: false,
+                labels: Vec::new(),
+            }
         } else if token == "true" || token == "false" {
             Expr::Bool(token == "true")
         } else if token.starts_with('"') {
             Expr::String(parse_string_token(&token)?)
-        } else if let Ok(value) = token.parse::<i64>() {
-            Expr::Int(value)
-        } else if token.contains('.') {
-            let value = token
-                .parse::<f64>()
-                .map_err(|_| format!("invalid float literal: {token}"))?;
-            Expr::Float(value)
+        } else if token.starts_with("f\"") {
+            parse_format_string(&token)?
+        } else if token.starts_with(|ch: char| ch.is_ascii_digit()) {
+            parse_number(&token)?
         } else if is_identifier(&token) {
             if token.contains("::") && self.consume("[") {
                 let (trait_name, name) = token.split_once("::").unwrap();
@@ -3488,9 +4072,21 @@ impl ExprParser {
                     name: name.to_string(),
                     for_type: self.parse_trait_const_type()?,
                 }
+            } else if token == "None" && self.peek() != Some("(") {
+                // A bare `None` is the constructor with nothing to hold; it is
+                // the same node as `None()`, so every pass reads it as one.
+                Expr::Call {
+                    name: token,
+                    args: Vec::new(),
+                    method: false,
+                    labels: Vec::new(),
+                }
             } else if self.consume("(") {
-                let args = self.parse_args()?;
+                let (args, labels) = self.parse_args()?;
                 if is_primitive_name(&token) && args.len() == 1 {
+                    if !labels.is_empty() {
+                        return Err(format!("a cast takes no argument label: {token}(...)"));
+                    }
                     Expr::Cast {
                         ty: Type::parse(&token),
                         expr: Box::new(args.into_iter().next().unwrap()),
@@ -3501,7 +4097,12 @@ impl ExprParser {
                     let name = crate::prelude::alias_to_canonical(&token)
                         .map(str::to_string)
                         .unwrap_or(token);
-                    Expr::Call { name, args }
+                    Expr::Call {
+                        name,
+                        args,
+                        method: false,
+                        labels,
+                    }
                 }
             } else {
                 Expr::Var(token)
@@ -3516,16 +4117,66 @@ impl ExprParser {
                     .next()
                     .ok_or_else(|| "expected field after '.'".to_string())?
                     .to_string();
+                if self.consume("(") {
+                    // Method form: `xs.push(x)` is the call `push(xs, x)`.
+                    if !is_identifier(&field) || field.contains("::") {
+                        return Err(format!("invalid method name after '.': {field}"));
+                    }
+                    let (rest, rest_labels) = self.parse_args()?;
+                    // The receiver is never labelled.
+                    let labels = if rest_labels.is_empty() {
+                        Vec::new()
+                    } else {
+                        std::iter::once(None).chain(rest_labels).collect()
+                    };
+                    let mut args = vec![expr];
+                    args.extend(rest);
+                    let name = crate::prelude::alias_to_canonical(&field)
+                        .map(str::to_string)
+                        .unwrap_or(field);
+                    expr = Expr::Call {
+                        name,
+                        args,
+                        method: true,
+                        labels,
+                    };
+                    continue;
+                }
                 expr = Expr::Field {
                     base: Box::new(expr),
                     field,
                 };
                 continue;
             }
+            if self.consume("?") {
+                expr = Expr::Try(Box::new(expr));
+                continue;
+            }
             if self.consume("[") {
-                let first = self.parse_min_prec(0)?;
+                // `xs[.. n]` starts at 0 and `xs[n ..]` runs to `xs.len`. The
+                // bounds are written out in the program, so the formatter
+                // shows them; an open end reads the base twice, so it is only
+                // for a base that is a place.
+                let first = if self.peek() == Some("..") {
+                    Expr::Int(0)
+                } else {
+                    self.parse_min_prec(0)?
+                };
                 if self.consume("..") {
-                    let end = self.parse_min_prec(0)?;
+                    let end = if self.peek() == Some("]") {
+                        if !names_a_place(&expr) {
+                            let base = crate::format::format_expr(&expr);
+                            return Err(format!(
+                                "an open range end is `{base}.len`, which would evaluate `{base}` again; bind it with `let` first, or write the end"
+                            ));
+                        }
+                        Expr::Field {
+                            base: Box::new(expr.clone()),
+                            field: "len".to_string(),
+                        }
+                    } else {
+                        self.parse_min_prec(0)?
+                    };
                     self.expect("]")?;
                     expr = Expr::SliceRange {
                         base: Box::new(expr),
@@ -3617,19 +4268,41 @@ impl ExprParser {
         Ok(params)
     }
 
-    fn parse_args(&mut self) -> Result<Vec<Expr>, String> {
+    /// Parse call arguments up to `)`, each optionally labelled `name: value`.
+    /// A lone `:` is no operator, so an identifier followed by one can only be
+    /// a label. The labels come back empty when none is written.
+    fn parse_args(&mut self) -> Result<(Vec<Expr>, Vec<Option<String>>), String> {
         let mut args = Vec::new();
+        let mut labels = Vec::new();
         if self.consume(")") {
-            return Ok(args);
+            return Ok((args, labels));
         }
         loop {
+            let label = match (self.peek(), self.tokens.get(self.pos + 1)) {
+                (Some(name), Some(colon))
+                    if colon == ":" && is_identifier(name) && !name.contains("::") =>
+                {
+                    let name = name.to_string();
+                    self.pos += 2;
+                    Some(name)
+                }
+                _ => None,
+            };
+            labels.push(label);
             args.push(self.parse_min_prec(0)?);
             if self.consume(")") {
                 break;
             }
             self.expect(",")?;
+            // A trailing comma, as an argument list written one per line has.
+            if self.consume(")") {
+                break;
+            }
         }
-        Ok(args)
+        if labels.iter().all(Option::is_none) {
+            labels.clear();
+        }
+        Ok((args, labels))
     }
 
     fn peek(&self) -> Option<&str> {
@@ -3672,12 +4345,168 @@ fn binary_precedence(op: &str) -> Option<u8> {
         "==" | "!=" => 3,
         "<" | ">" | "<=" | ">=" => 4,
         "|" => 5,
-        "&" => 6,
-        "<<" | ">>" => 7,
-        "+" | "-" => 8,
-        "*" | "/" | "%" => 9,
+        "^" => 6,
+        "&" => 7,
+        "<<" | ">>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
         _ => return None,
     })
+}
+
+/// The precedence a prefix operator's operand is parsed at: tighter than
+/// every binary operator.
+const PREFIX_OPERAND_PRECEDENCE: u8 = 11;
+
+/// A number literal: decimal, or `0x`, `0b`, `0o` with digits in that base;
+/// a fraction or an exponent makes it a float; `_` may separate digits.
+fn parse_number(token: &str) -> Result<Expr, String> {
+    let digits = token.replace('_', "");
+    let based = |prefix: &str, radix: u32| {
+        digits
+            .strip_prefix(prefix)
+            .or_else(|| digits.strip_prefix(&prefix.to_ascii_uppercase()))
+            .map(|rest| {
+                i64::from_str_radix(rest, radix).map_err(|_| {
+                    format!("invalid integer literal: {token} (digits of base {radix}, up to i64's range)")
+                })
+            })
+    };
+    if let Some(value) = based("0x", 16)
+        .or_else(|| based("0b", 2))
+        .or_else(|| based("0o", 8))
+    {
+        return value.map(Expr::Int);
+    }
+    if digits.contains(['.', 'e', 'E']) {
+        return digits
+            .parse::<f64>()
+            .map(Expr::Float)
+            .map_err(|_| format!("invalid float literal: {token}"));
+    }
+    digits.parse::<i64>().map(Expr::Int).map_err(|_| {
+        format!("invalid integer literal: {token} (an integer literal is at most i64's range)")
+    })
+}
+
+/// Whether reading `expr` twice reads the same thing and does nothing else: a
+/// variable, a field, or an element at a literal or a place.
+fn names_a_place(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(_) => true,
+        Expr::Field { base, .. } => names_a_place(base),
+        Expr::Index { base, index } => {
+            names_a_place(base) && (matches!(**index, Expr::Int(_)) || names_a_place(index))
+        }
+        _ => false,
+    }
+}
+
+/// `if let Some(x) = opt:` as the match it is: the pattern's arm, then `_`'s
+/// for the `else`, which may be empty. `binding` is `Some(x) = opt`.
+fn if_let(binding: &str, then_body: Vec<Stmt>, else_body: Vec<Stmt>) -> Result<Stmt, String> {
+    let (pattern, scrutinee) = binding.split_once(" = ").ok_or_else(|| {
+        format!("`if let` takes a pattern and a value, `if let Some(x) = value:`, not `{binding}`")
+    })?;
+    Ok(Stmt::Match {
+        scrutinee: parse_expr(scrutinee.trim())?,
+        arms: vec![
+            MatchArm {
+                pattern: parse_pattern(pattern.trim())?,
+                body: then_body,
+            },
+            MatchArm {
+                pattern: Pattern::Wildcard,
+                body: else_body,
+            },
+        ],
+        if_let: true,
+    })
+}
+
+/// The words of an agent line, split at whitespace outside brackets and string
+/// literals: `i (a + 1) n` is `i`, `(a + 1)`, and `n`.
+fn agent_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_whitespace() && depth == 0 {
+            if let Some(begin) = start.take() {
+                words.push(&text[begin..index]);
+            }
+            continue;
+        }
+        start.get_or_insert(index);
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&text[begin..]);
+    }
+    words
+}
+
+/// A range loop's counter type, written after its name: `i: i64` in `.fgx`,
+/// `i:i64` in `.fgai`. Only an integer type counts.
+fn loop_counter_type(text: &str) -> Result<(&str, Option<Type>), String> {
+    let Some((names, ty)) = split_once(text, ":") else {
+        return Ok((text, None));
+    };
+    let ty = Type::parse(ty.trim());
+    if !ty.is_integer() {
+        return Err(format!(
+            "a range loop counts in an integer type, as `for i: i64 in 0 .. n:`, not {}",
+            ty.to_human()
+        ));
+    }
+    Ok((names, Some(ty)))
+}
+
+/// The names a `for` loop binds: `x`, or `i, x` for a position (or a map's
+/// key) and the element. Written `i, x` in `.fgx` and `i,x` in `.fgai`.
+fn loop_names(text: &str) -> Result<(Option<String>, String), String> {
+    let name = |part: &str| {
+        let part = part.trim();
+        let mut chars = part.chars();
+        let starts = chars
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+        if starts && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            Ok(part.to_string())
+        } else {
+            Err(format!(
+                "a for loop binds a name, or two as `for i, x in xs:` or `for key, value in map:`; `{part}` is not a name"
+            ))
+        }
+    };
+    match text.split_once(',') {
+        Some((key, var)) => {
+            let (key, var) = (name(key)?, name(var)?);
+            if key == var {
+                return Err(format!(
+                    "a for loop's two names must differ: `{key}, {var}`"
+                ));
+            }
+            Ok((Some(key), var))
+        }
+        None => Ok((None, name(text)?)),
+    }
 }
 
 fn is_identifier(token: &str) -> bool {
@@ -3688,31 +4517,192 @@ fn is_identifier(token: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Split `f"text {expr} text"` into its texts and values. `{{` and `}}` are
+/// literal braces, the escapes of a plain string apply to the text, and each
+/// hole holds one expression.
+fn parse_format_string(token: &str) -> Result<Expr, String> {
+    let inner = token
+        .strip_prefix("f\"")
+        .and_then(|value| value.strip_suffix('"'))
+        .ok_or_else(|| format!("invalid format string: {token}"))?;
+    let chars: Vec<char> = inner.chars().collect();
+    let mut texts = Vec::new();
+    let mut values = Vec::new();
+    let mut specs = Vec::new();
+    let mut text = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                let (ch, next) = read_escape(&chars, index, token)?;
+                text.push(ch);
+                index = next;
+            }
+            '{' if chars.get(index + 1) == Some(&'{') => {
+                text.push('{');
+                index += 2;
+            }
+            '}' if chars.get(index + 1) == Some(&'}') => {
+                text.push('}');
+                index += 2;
+            }
+            '{' => {
+                // The hole runs to the `}` that closes it, past any string
+                // inside it.
+                let start = index + 1;
+                let mut end = start;
+                let mut in_string = false;
+                let mut escaped = false;
+                while end < chars.len() {
+                    let current = chars[end];
+                    if escaped {
+                        escaped = false;
+                    } else if current == '\\' {
+                        escaped = true;
+                    } else if in_string {
+                        in_string = current != '"';
+                    } else if current == '"' {
+                        in_string = true;
+                    } else if current == '}' {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end == chars.len() {
+                    return Err(format!("unclosed '{{' in format string: {token}"));
+                }
+                let source = chars[start..end].iter().collect::<String>();
+                if source.trim().is_empty() {
+                    return Err(format!(
+                        "empty '{{}}' in format string; write '{{{{' for a brace: {token}"
+                    ));
+                }
+                // `{price:.2}`: the expression, then its layout after a `:`.
+                let (expr, spec) = match crate::format_spec::split_hole(&source) {
+                    (expr, Some(spec)) => match crate::format_spec::FormatSpec::parse(spec) {
+                        Ok(_) => (expr, spec.to_string()),
+                        Err(error) => return Err(format!("in format string {token}: {error}")),
+                    },
+                    (expr, None) => (expr, String::new()),
+                };
+                let value = parse_expr(expr)
+                    .map_err(|error| format!("in format string {token}: {error}"))?;
+                values.push(value);
+                specs.push(spec);
+                texts.push(std::mem::take(&mut text));
+                index = end + 1;
+            }
+            '}' => {
+                return Err(format!(
+                    "unmatched '}}' in format string; write '}}}}' for a brace: {token}"
+                ))
+            }
+            other => {
+                text.push(other);
+                index += 1;
+            }
+        }
+    }
+    texts.push(text);
+    // A format string without a spec carries no list of empty ones.
+    if specs.iter().all(String::is_empty) {
+        specs.clear();
+    }
+    Ok(Expr::FormatString {
+        texts,
+        values,
+        specs,
+    })
+}
+
 fn parse_string_token(token: &str) -> Result<String, String> {
     let inner = token
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
         .ok_or_else(|| format!("invalid string literal: {token}"))?;
     let mut out = String::new();
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
+    let chars = inner.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '\\' {
+            out.push(chars[index]);
+            index += 1;
             continue;
         }
-        let escaped = chars
-            .next()
-            .ok_or_else(|| format!("invalid string escape in literal: {token}"))?;
-        match escaped {
-            '"' => out.push('"'),
-            '\\' => out.push('\\'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            other => return Err(format!("unsupported string escape '\\{other}' in {token}")),
-        }
+        let (ch, next) = read_escape(&chars, index, token)?;
+        out.push(ch);
+        index = next;
     }
     Ok(out)
+}
+
+/// The character an escape at `chars[at]` (a backslash) stands for, and where
+/// the text goes on. The escapes are `\"`, `\\`, `\n`, `\r`, `\t`, `\0`, and
+/// `\u{…}` with one to six hex digits naming a Unicode scalar value.
+fn read_escape(chars: &[char], at: usize, token: &str) -> Result<(char, usize), String> {
+    let escaped = chars
+        .get(at + 1)
+        .ok_or_else(|| format!("invalid string escape in literal: {token}"))?;
+    let simple = match escaped {
+        '"' => Some('"'),
+        '\\' => Some('\\'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '0' => Some('\0'),
+        _ => None,
+    };
+    if let Some(ch) = simple {
+        return Ok((ch, at + 2));
+    }
+    if *escaped == 'u' && chars.get(at + 2) == Some(&'{') {
+        let close = (at + 3..chars.len()).find(|index| chars[*index] == '}');
+        let hex = close.map(|close| chars[at + 3..close].iter().collect::<String>());
+        let value = hex
+            .as_deref()
+            .filter(|hex| (1..=6).contains(&hex.len()))
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+            .and_then(char::from_u32);
+        return match (value, close) {
+            (Some(ch), Some(close)) => Ok((ch, close + 1)),
+            _ => Err(format!(
+                "invalid unicode escape in {token}: write \\u{{…}} with one to six hex digits naming a Unicode scalar value"
+            )),
+        };
+    }
+    Err(format!(
+        "unsupported string escape '\\{escaped}' in {token}; the escapes are \\\" \\\\ \\n \\r \\t \\0 and \\u{{…}}"
+    ))
+}
+
+/// Split a loop source at a `..` outside brackets, parentheses, and strings:
+/// `0 .. n` is a range, while `xs[1 .. 3]` and `["a..b"]` are collections.
+fn split_top_level_range(value: &str) -> Option<(&str, &str)> {
+    let bytes = value.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'.' if depth == 0 && bytes.get(index + 1) == Some(&b'.') => {
+                return Some((&value[..index], &value[index + 2..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_once<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
@@ -3749,32 +4739,86 @@ fn split_expect_eq(value: &str) -> Result<(&str, &str), String> {
     Ok((left, right))
 }
 
-fn split_assignment(value: &str) -> Option<(&str, &str)> {
-    let chars: Vec<char> = value.chars().collect();
-    let mut paren = 0i32;
-    let mut bracket = 0i32;
-    for (index, ch) in chars.iter().enumerate() {
-        match ch {
-            '(' => paren += 1,
-            ')' => paren -= 1,
-            '[' => bracket += 1,
-            ']' => bracket -= 1,
-            '=' if paren == 0 && bracket == 0 => {
-                let prev = index.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
-                let next = chars.get(index + 1).copied();
-                if prev == Some('=') || prev == Some('<') || prev == Some('>') || prev == Some('!')
-                {
+/// The operators a compound assignment may use, longest first: `x += 1`.
+const COMPOUND_OPERATORS: [&str; 10] = ["<<", ">>", "+", "-", "*", "/", "%", "&", "|", "^"];
+
+/// Split a statement at its assignment: the target, the operator of a
+/// compound assignment (`+` in `x += 1`), and the value. The `=` is the first
+/// one outside parentheses, brackets, and strings that is not part of `==`,
+/// `!=`, `<=`, or `>=`.
+fn split_assignment_op(value: &str) -> Option<(&str, Option<&'static str>, &str)> {
+    let bytes = value.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'=' if depth == 0 => {
+                if bytes.get(index + 1) == Some(&b'=') {
                     continue;
                 }
-                if next == Some('=') {
+                let before = &value[..index];
+                if before.ends_with('=') || before.ends_with('!') {
                     continue;
                 }
-                return Some((value[..index].trim(), value[index + 1..].trim()));
+                let rest = value[index + 1..].trim();
+                if let Some(op) = COMPOUND_OPERATORS.iter().find(|op| before.ends_with(**op)) {
+                    return Some((before[..before.len() - op.len()].trim(), Some(op), rest));
+                }
+                // `<=` and `>=` compare; `<<=` and `>>=` were taken above.
+                if before.ends_with('<') || before.ends_with('>') {
+                    continue;
+                }
+                return Some((before.trim(), None, rest));
             }
             _ => {}
         }
     }
     None
+}
+
+/// Split `left = right` at a plain assignment, as a `let` has.
+fn split_assignment(value: &str) -> Option<(&str, &str)> {
+    match split_assignment_op(value)? {
+        (target, None, expr) => Some((target, expr)),
+        (_, Some(_), _) => None,
+    }
+}
+
+/// An assignment statement from its parts. A compound assignment's value is
+/// the whole `target op value`, so every pass reads it as that; see
+/// `Stmt::Assign`.
+fn assignment(target: &str, op: Option<&str>, expr: &str) -> Result<Stmt, String> {
+    let target = parse_expr(target)?;
+    let expr = parse_expr(expr)?;
+    Ok(match op {
+        None => Stmt::Assign {
+            target,
+            expr,
+            compound: false,
+        },
+        Some(op) => Stmt::Assign {
+            target: target.clone(),
+            expr: Expr::Binary {
+                op: op.to_string(),
+                left: Box::new(target),
+                right: Box::new(expr),
+            },
+            compound: true,
+        },
+    })
 }
 
 pub fn split_top_level(value: &str, delimiter: char) -> Vec<&str> {

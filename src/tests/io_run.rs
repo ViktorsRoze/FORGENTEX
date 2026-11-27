@@ -207,6 +207,7 @@ fn hosted_run_with_ir_executes_fir_body_instead_of_ast_body() {
         None,
         grants(&["fs.read"]),
         Vec::new(),
+        Vec::new(),
         crate::interp::CapsulePolicy {
             warm: false,
             ..Default::default()
@@ -228,6 +229,8 @@ fn core_io_outside_io_run_is_unavailable() {
     let call = Expr::Call {
         name: "core_io_read_file".to_string(),
         args: vec![Expr::String("x".to_string())],
+        method: false,
+        labels: Vec::new(),
     };
     let err = crate::interp::eval_expr_for_test(&program, &call)
         .err()

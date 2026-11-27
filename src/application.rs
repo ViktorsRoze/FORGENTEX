@@ -330,7 +330,11 @@ pub fn run(input: &Path, args: Vec<String>) -> Result<ApplicationRunReport, Appl
     })
 }
 
-fn parse_application_argument(index: usize, param: &Param, source: &str) -> Result<Value, String> {
+pub(crate) fn parse_application_argument(
+    index: usize,
+    param: &Param,
+    source: &str,
+) -> Result<Value, String> {
     let position = index + 1;
     match &param.ty {
         Type::Bool => match source {

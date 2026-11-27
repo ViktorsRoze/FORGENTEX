@@ -474,18 +474,25 @@ fn analyze_body(body: &[Stmt], counts: &mut OperationCounts) {
                 analyze_expr(end, counts);
                 analyze_body(body, counts);
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                counts.loops += 1;
+                analyze_expr(iterable, counts);
+                analyze_body(body, counts);
+            }
             Stmt::While { cond, body } => {
                 counts.loops += 1;
                 analyze_expr(cond, counts);
                 analyze_body(body, counts);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 analyze_expr(scrutinee, counts);
                 for arm in arms {
                     analyze_body(&arm.body, counts);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 counts.stores += 1;
                 analyze_expr(target, counts);
                 analyze_expr(expr, counts);
@@ -502,11 +509,29 @@ fn analyze_expr(expr: &Expr, counts: &mut OperationCounts) {
             analyze_expr(left, counts);
             analyze_expr(right, counts);
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            counts.scalar_ops += 1;
+            analyze_expr(cond, counts);
+            analyze_expr(then_value, counts);
+            analyze_expr(else_value, counts);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             counts.scalar_ops += 1;
             analyze_expr(expr, counts);
         }
-        Expr::Call { name, args } => {
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                analyze_expr(item, counts);
+            }
+        }
+        Expr::Call { name, args, .. } => {
             counts.calls += 1;
             if is_simd_intrinsic(name) {
                 counts.simd_calls += 1;

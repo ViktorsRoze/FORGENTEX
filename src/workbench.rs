@@ -855,10 +855,12 @@ fn item_id(item: &Item) -> &str {
         Item::Test(test) => &test.id,
         Item::Capsule(capsule) => &capsule.id,
         Item::Share(share) => &share.id,
+        Item::Const(decl) => &decl.id,
         Item::Pipeline(pipeline) => &pipeline.id,
         Item::Data(section) => &section.id,
         Item::Blob(section) => &section.id,
         Item::Note(note) => &note.id,
+        Item::Cell(cell) => &cell.id,
     }
 }
 
@@ -872,10 +874,12 @@ fn item_name(item: &Item) -> &str {
         Item::Test(test) => &test.name,
         Item::Capsule(capsule) => &capsule.name,
         Item::Share(share) => &share.name,
+        Item::Const(decl) => &decl.name,
         Item::Pipeline(pipeline) => &pipeline.name,
         Item::Data(section) => &section.name,
         Item::Blob(section) => &section.name,
         Item::Note(note) => &note.name,
+        Item::Cell(cell) => &cell.name,
     }
 }
 
@@ -902,7 +906,7 @@ fn type_slice(project: &Project, item: &Item) -> Vec<Item> {
 fn collect_item_type_names(item: &Item, out: &mut BTreeSet<String>) {
     match item {
         // Carried sections reference no declared types.
-        Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+        Item::Data(_) | Item::Blob(_) | Item::Note(_) | Item::Cell(_) => {}
         Item::Struct(decl) => {
             for field in &decl.fields {
                 collect_type_name(&field.ty, out);
@@ -923,6 +927,7 @@ fn collect_item_type_names(item: &Item, out: &mut BTreeSet<String>) {
             }
         }
         Item::Share(share) => collect_type_name(&share.ty, out),
+        Item::Const(decl) => collect_type_name(&decl.ty, out),
         Item::Pipeline(_) => {}
         Item::Test(_) => {}
     }
@@ -1004,6 +1009,12 @@ fn symbol_map_lines(project: &Project, module: &ProjectModule, item: &Item) -> V
             "  BLOB {} {} {} bytes={}",
             section.name, section.id, section.media_type, section.bytes
         )),
+        Item::Cell(cell) => lines.push(format!(
+            "  CELL {} {} {}",
+            cell.name,
+            cell.id,
+            cell.kind_name()
+        )),
         Item::Note(note) => lines.push(format!(
             "  NOTE {} {} on {} by {} {}",
             note.name, note.id, note.target, note.author, note.status
@@ -1072,6 +1083,12 @@ fn symbol_map_lines(project: &Project, module: &ProjectModule, item: &Item) -> V
             share.name,
             share.id,
             share.ty.to_agent()
+        )),
+        Item::Const(decl) => lines.push(format!(
+            "  CONST {} {} type={}",
+            decl.name,
+            decl.id,
+            decl.ty.to_agent()
         )),
         Item::Pipeline(pipeline) => lines.push(format!(
             "  PIPELINE {} {} stages={} edges={}",

@@ -48,12 +48,12 @@ fn vec_program_type_checks_clean() {
 
 #[test]
 fn push_to_a_non_vec_is_a_runtime_trap() {
-    // push requires an array value; pushing onto a scalar traps.
+    // push requires a list; pushing onto a scalar traps.
     let src = "fn f() -> i32:\n    let x: i32 = 3\n    push(x, 1)\n    return x\n";
     let program = parse_human(src).unwrap();
     let err = run_entry_json(&program, "f", "{ \"args\": {} }").unwrap_err();
     assert!(
-        err.contains("not a vec"),
+        err.contains("push target 'x' is not a list"),
         "expected a type trap, got: {err}"
     );
 }
@@ -2545,8 +2545,12 @@ fn borrowed_string_builtins_check_arguments_and_ordering_statically() {
         "{diagnostics:?}"
     );
 
-    let ordered = parse_human("fn bad(a: str, b: str) -> bool:\n    return a < b\n").unwrap();
+    // Two strings order by code point; a string does not order against a number.
+    let ordered = parse_human("fn before(a: str, b: str) -> bool:\n    return a < b\n").unwrap();
     let diagnostics = crate::typecheck::check(&ordered);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let mixed = parse_human("fn bad(a: str) -> bool:\n    return a < 1\n").unwrap();
+    let diagnostics = crate::typecheck::check(&mixed);
     assert!(
         diagnostics
             .iter()

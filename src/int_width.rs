@@ -59,7 +59,7 @@ fn walk_stmt(stmt: &Stmt, locals: &mut HashMap<String, Type>, out: &mut HashMap<
         }
         Stmt::Return(None) => {}
         Stmt::Require(expr) | Stmt::Expr(expr) => walk_expr(expr, locals, out),
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             let expected = infer(target, locals);
             walk_expr(target, locals, out);
             walk_expr_in(expr, Some(&expected), locals, out);
@@ -77,6 +77,7 @@ fn walk_stmt(stmt: &Stmt, locals: &mut HashMap<String, Type>, out: &mut HashMap<
         }
         Stmt::For {
             var,
+            var_ty,
             start,
             end,
             body,
@@ -84,13 +85,32 @@ fn walk_stmt(stmt: &Stmt, locals: &mut HashMap<String, Type>, out: &mut HashMap<
             walk_expr(start, locals, out);
             walk_expr(end, locals, out);
             let mut scope = locals.clone();
-            // A range bound gives the loop variable its width; two literals
-            // leave it width-less, which is the same answer the checker gives.
-            let element = match (infer(start, locals), infer(end, locals)) {
-                (ty, _) if is_sized_integer(&ty) => ty,
-                (_, ty) if is_sized_integer(&ty) => ty,
+            // A written counter type is the loop variable's width; otherwise a
+            // range bound gives it, and two literals leave it width-less,
+            // which is the same answer the checker gives.
+            let element = match (var_ty, infer(start, locals), infer(end, locals)) {
+                (Some(ty), _, _) => ty.clone(),
+                (None, ty, _) if is_sized_integer(&ty) => ty,
+                (None, _, ty) if is_sized_integer(&ty) => ty,
                 _ => Type::Unknown,
             };
+            scope.insert(var.clone(), element);
+            walk_body(body, &mut scope, out);
+        }
+        Stmt::ForEach {
+            key,
+            var,
+            iterable,
+            body,
+        } => {
+            walk_expr(iterable, locals, out);
+            let mut scope = locals.clone();
+            let (key_ty, element) = infer(iterable, locals)
+                .loop_entry_types()
+                .unwrap_or((Type::Unknown, Type::Unknown));
+            if let Some(key) = key {
+                scope.insert(key.clone(), key_ty);
+            }
             scope.insert(var.clone(), element);
             walk_body(body, &mut scope, out);
         }
@@ -99,7 +119,9 @@ fn walk_stmt(stmt: &Stmt, locals: &mut HashMap<String, Type>, out: &mut HashMap<
             let mut scope = locals.clone();
             walk_body(body, &mut scope, out);
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             walk_expr(scrutinee, locals, out);
             for arm in arms {
                 let mut scope = locals.clone();
@@ -154,8 +176,23 @@ fn walk_expr(expr: &Expr, locals: &HashMap<String, Type>, out: &mut HashMap<usiz
             walk_expr(left, locals, out);
             walk_expr(right, locals, out);
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            walk_expr(expr, locals, out)
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            walk_expr(cond, locals, out);
+            walk_expr(then_value, locals, out);
+            walk_expr(else_value, locals, out);
+        }
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => walk_expr(expr, locals, out),
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                walk_expr(item, locals, out);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {

@@ -171,9 +171,12 @@ fn analyze_body(
                     );
                 }
             }
-            Stmt::For { var, body, .. } => {
+            Stmt::For { var, body, .. } | Stmt::ForEach { var, body, .. } => {
                 let mut loop_env = env.clone();
                 loop_env.insert(var.clone());
+                if let Stmt::ForEach { key: Some(key), .. } = stmt {
+                    loop_env.insert(key.clone());
+                }
                 analyze_body(
                     body,
                     &format!("{stmt_id}.body"),

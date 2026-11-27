@@ -1,0 +1,63 @@
+@copy
+struct Report:
+    severity: i64
+    service: str
+    message: str
+
+
+struct KeywordModel:
+    keywords: Vec[str]
+
+
+@copy
+struct SeverityModel:
+    threshold: i64
+
+
+trait Classifier:
+    requires label(model: Self, report: Report) -> str
+
+
+impl Classifier for KeywordModel:
+    label = keyword_label
+
+
+impl Classifier for SeverityModel:
+    label = severity_label
+
+
+fn keyword_label(model: KeywordModel, report: Report) -> str:
+    let text: str = report.message.to_lower()
+    let matched: bool = model.keywords.any(|word: str| text.contains(word))
+    return "page" if matched else "ticket"
+
+
+fn severity_label(model: SeverityModel, report: Report) -> str:
+    return "page" if report.severity >= model.threshold else "ticket"
+
+
+fn parse_report(line: str) -> Result[Report, str] effects [alloc]:
+    let fields: Vec[str] = line.split("|")
+    if fields.len != 3:
+        return Err(f"expected severity|service|message, got: {line}")
+    let severity: i64 = fields[0].trim().to_int().ok_or(f"bad severity in: {line}")?
+    return Ok(Report(severity: severity, service: fields[1].trim(), message: fields[2].trim()))
+
+
+fn parse_log(log: str) -> Result[Vec[Report], str] effects [alloc]:
+    let reports: Vec[Report] = []
+    for line in log.split("\n"):
+        if line.trim() == "":
+            continue
+        push(reports, parse_report(line)?)
+    return Ok(reports)
+
+
+fn triage(log: str) -> Result[str, str] effects [alloc]:
+    let reports: Vec[Report] = parse_log(log)?
+    let rules: KeywordModel = KeywordModel(keywords: ["outage", "data loss"])
+    let gate: SeverityModel = SeverityModel(threshold: 3)
+    let urgent: Vec[Report] = reports.filter(|r: Report| rules.label(r) == "page" || gate.label(r) == "page")
+    let paged: Vec[str] = urgent.map(|r: Report| f"{r.service} (sev {r.severity})")
+    let worst: i64 = reports.fold(0, |most: i64, r: Report| r.severity if r.severity > most else most)
+    return Ok(f"{reports.len} reports, worst sev {worst}, page: {paged.join(", ")}")

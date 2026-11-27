@@ -85,7 +85,7 @@ Interpreter v1 supports the safe subset already represented by the AST:
 
 Stage 9 uses intrinsic pattern helpers instead of adding full match syntax:
 
-- `Some(value)`, `None()`
+- `Some(value)`, `None` (also written `None()`)
 - `Ok(value)`, `Err(value)`
 - `is_some(value)`, `is_none(value)`
 - `is_ok(value)`, `is_err(value)`

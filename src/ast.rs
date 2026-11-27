@@ -7,6 +7,8 @@ pub struct Program {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
+    /// `const LIMIT: i64 = 10`: a named value known before the program runs.
+    Const(ConstDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
     Trait(TraitDecl),
@@ -25,6 +27,8 @@ pub enum Item {
     /// One node of the annotation graph: a remark attached to another item,
     /// optionally replying to an earlier one.
     Note(NoteNode),
+    /// A notebook cell: prose, or code run in the file's notebook session.
+    Cell(CellDecl),
 }
 
 /// The canonical node id of any item, in one place.
@@ -34,6 +38,7 @@ pub enum Item {
 /// new item kind appears.
 pub fn item_node_id(item: &Item) -> &str {
     match item {
+        Item::Const(decl) => &decl.id,
         Item::Struct(decl) => &decl.id,
         Item::Enum(decl) => &decl.id,
         Item::Trait(decl) => &decl.id,
@@ -46,6 +51,7 @@ pub fn item_node_id(item: &Item) -> &str {
         Item::Data(section) => &section.id,
         Item::Blob(section) => &section.id,
         Item::Note(note) => &note.id,
+        Item::Cell(cell) => &cell.id,
     }
 }
 
@@ -54,6 +60,7 @@ pub fn item_kind_name(item: &Item) -> &'static str {
     match item {
         Item::Struct(_) => "struct",
         Item::Enum(_) => "enum",
+        Item::Const(_) => "const",
         Item::Trait(_) => "trait",
         Item::TraitImpl(_) => "trait impl",
         Item::Function(_) => "function",
@@ -64,6 +71,52 @@ pub fn item_kind_name(item: &Item) -> &'static str {
         Item::Data(_) => "data section",
         Item::Blob(_) => "blob",
         Item::Note(_) => "note",
+        Item::Cell(_) => "cell",
+    }
+}
+
+/// A notebook cell, `cell load effects [alloc]:` or `cell intro markdown:`.
+///
+/// A file's cells form a notebook in file order. Code cells share one
+/// session: a binding a cell's top-level `let` makes is in scope for every cell
+/// after it, as in a Jupyter notebook. Each code cell declares its effects as
+/// a function does, so reading a notebook shows what each step touches.
+/// Definitions stay ordinary items between the cells.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CellDecl {
+    pub id: String,
+    pub name: String,
+    pub body: CellBody,
+    pub attrs: Vec<Attribute>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellBody {
+    /// Markdown, verbatim, for a person to read.
+    Markdown(Vec<String>),
+    /// Statements run in the notebook session.
+    Code {
+        effects: Vec<String>,
+        body: Vec<Stmt>,
+    },
+}
+
+impl CellDecl {
+    /// `markdown` or `code`, as maps and JSON name it.
+    pub fn kind_name(&self) -> &'static str {
+        match self.body {
+            CellBody::Markdown(_) => "markdown",
+            CellBody::Code { .. } => "code",
+        }
+    }
+
+    pub fn new(name: String, body: CellBody) -> Self {
+        Self {
+            id: format!("@cell.{}", node_safe_name(&name)),
+            name,
+            body,
+            attrs: Vec::new(),
+        }
     }
 }
 
@@ -297,6 +350,17 @@ pub struct StructDecl {
     pub fields: Vec<Field>,
 }
 
+impl StructDecl {
+    /// Marked `@copy`: a value of this struct is copied where it is used, as
+    /// a number is, rather than moved. The checker accepts the mark only on a
+    /// struct whose every field is itself copied.
+    pub fn is_copy(&self) -> bool {
+        self.attrs
+            .iter()
+            .any(|attr| attr.name == "copy" && attr.args.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub name: String,
@@ -362,23 +426,54 @@ pub enum Stmt {
         then_body: Vec<Stmt>,
         else_body: Vec<Stmt>,
     },
+    /// `for i in start .. end:` counts in `usize`; `for i: i64 in start ..
+    /// end:` names the counter's integer type, which the bounds then have.
     For {
         var: String,
+        var_ty: Option<Type>,
         start: Expr,
         end: Expr,
+        body: Vec<Stmt>,
+    },
+    /// `for x in xs:` over the elements of a `Vec[T]`, `[T; N]`, or `&[T]`.
+    ///
+    /// The collection is evaluated once, before the first iteration, and each
+    /// element is bound the way `xs[i]` would bind it — so the ownership rules
+    /// for reading an element are the ones indexing already has. A separate
+    /// statement rather than a desugaring to an index loop, because that would
+    /// evaluate `xs` twice and `fgx fmt` would print the loop back rewritten.
+    ///
+    /// `for i, x in xs:` also binds `key`, each element's position as a
+    /// `usize`; `for k, v in m:` walks a `Map[K, V]`, binding each key and its
+    /// value in the order the keys were first set. A map is walked only with
+    /// both names, so the loop says which it reads.
+    ForEach {
+        key: Option<String>,
+        var: String,
+        iterable: Expr,
         body: Vec<Stmt>,
     },
     While {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    /// `if_let` records that it was written `if let Some(x) = opt:`, a match
+    /// of two arms, the pattern's and `_`'s (the `else`, possibly empty), so
+    /// it prints back that way; every pass reads it as the match it is.
     Match {
         scrutinee: Expr,
         arms: Vec<MatchArm>,
+        if_let: bool,
     },
     Assign {
         target: Expr,
         expr: Expr,
+        /// Written as a compound assignment, `target += value`. `expr` is
+        /// then the whole `target + value`, with a copy of the target as its
+        /// left operand, so every pass that reads an assignment reads this
+        /// one correctly without knowing the spelling. The formatter prints
+        /// it as written, and the interpreter evaluates the target once.
+        compound: bool,
     },
     Break,
     Continue,
@@ -398,10 +493,14 @@ pub struct MatchArm {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pattern {
     Wildcard,
+    /// A variant: a program enum's, `Shape::Circle(r)`, or an `Option`'s or a
+    /// `Result`'s, written bare: `Some(x)`, `None`, `Ok(v)`, `Err(e)`.
     Variant {
         path: String,
         binding: Option<String>,
     },
+    /// An integer, string, or bool literal, matching an equal value.
+    Literal(Expr),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,9 +524,24 @@ pub enum Expr {
         left: Box<Expr>,
         right: Box<Expr>,
     },
+    /// A call, `name(args)`. Written `args[0].name(rest)` it is the same call
+    /// in method form: `xs.push(x)` means exactly `push(xs, x)`, resolved by
+    /// the same rules, so a built-in or a free function is reachable both
+    /// ways. A method call whose name reaches nothing else calls the trait
+    /// method it names: `shape.area()` is `Shape::area(shape)`. `method`
+    /// records only how the call was written, so the source prints back as
+    /// it was written.
+    ///
+    /// `labels` names arguments, `Point(x: 1, y: 2)`: each label must be the
+    /// name of the parameter (or field) at its position, and labels never
+    /// reorder arguments, so every pass may read `args` positionally. It is
+    /// empty when no argument is labelled, and otherwise has one entry per
+    /// argument.
     Call {
         name: String,
         args: Vec<Expr>,
+        method: bool,
+        labels: Vec<Option<String>>,
     },
     Cast {
         ty: Type,
@@ -441,8 +555,43 @@ pub enum Expr {
         base: Box<Expr>,
         index: Box<Expr>,
     },
-    /// A half-open slice projection, `base[start .. end]`. V3 initially
-    /// requires both bounds; omitted and inclusive bounds remain future work.
+    /// A list literal, `[a, b, c]`.
+    ///
+    /// Typed by its context: a `Vec[T]` binding makes a growable vector (which
+    /// allocates, so it carries the `alloc` effect like `vec_new`), a `[T; N]`
+    /// binding makes a fixed array whose length must match, and with no
+    /// context it is a `Vec[T]`. Every element must agree on `T`, so an empty
+    /// literal needs its context to say what it holds.
+    Array(Vec<Expr>),
+    /// `then_value if cond else else_value`: one of two values, chosen by a
+    /// `bool`. Only the chosen branch is evaluated. The branches agree on one
+    /// type, as a list's elements do.
+    Conditional {
+        cond: Box<Expr>,
+        then_value: Box<Expr>,
+        else_value: Box<Expr>,
+    },
+    /// `operand?`: the payload of an `Option`'s `Some` or a `Result`'s `Ok`,
+    /// or else an early return of the `None` or the `Err` as it is, from a
+    /// function that returns the same kind (and, for a `Result`, the same
+    /// error type — `?` converts nothing).
+    Try(Box<Expr>),
+    /// An interpolated string, `f"total: {sum} of {count}"`: text with a value
+    /// in each hole, rendered in order. `texts` has one more entry than
+    /// `values` — the text before each value, and the text after the last —
+    /// so `f"{a}{b}"` is `["", "", ""]` around two values. A value is read,
+    /// never moved, and must be an integer, a float, a bool, or a string.
+    FormatString {
+        texts: Vec<String>,
+        values: Vec<Expr>,
+        /// Each value's layout as written after its `:`, `".2"` for
+        /// `{price:.2}`; empty for none, and the list may be shorter than
+        /// `values`. See `format_spec.rs`.
+        specs: Vec<String>,
+    },
+    /// A half-open slice projection, `base[start .. end]`. Source may leave
+    /// out a bound, `xs[2 ..]`; the parser writes it out, `xs[2 .. xs.len]`,
+    /// so both are always here. Inclusive bounds remain future work.
     SliceRange {
         base: Box<Expr>,
         start: Box<Expr>,
@@ -549,6 +698,32 @@ pub struct PipelineEdgeDecl {
     pub from: String,
     pub to: String,
     pub share: String,
+}
+
+/// `const LIMIT: i64 = 10`. The type is written, and is an integer, a float,
+/// a bool, or `str`; the value is made of literals, other consts, operators,
+/// casts, and conditionals, so it is known before the program runs. A
+/// const is read by name in any function, and no local or parameter takes
+/// its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstDecl {
+    pub id: String,
+    pub name: String,
+    pub ty: Type,
+    pub expr: Expr,
+    pub attrs: Vec<Attribute>,
+}
+
+impl ConstDecl {
+    pub fn new(name: String, ty: Type, expr: Expr) -> Self {
+        Self {
+            id: format!("@const.{name}"),
+            name,
+            ty,
+            expr,
+            attrs: Vec::new(),
+        }
+    }
 }
 
 impl ShareDecl {
@@ -878,6 +1053,17 @@ impl Program {
         })
     }
 
+    pub fn consts(&self) -> impl Iterator<Item = &ConstDecl> {
+        self.items.iter().filter_map(|item| match item {
+            Item::Const(decl) => Some(decl),
+            _ => None,
+        })
+    }
+
+    pub fn find_const(&self, name: &str) -> Option<&ConstDecl> {
+        self.consts().find(|decl| decl.name == name)
+    }
+
     pub fn shares(&self) -> impl Iterator<Item = &ShareDecl> {
         self.items.iter().filter_map(|item| match item {
             Item::Share(share) => Some(share),
@@ -924,6 +1110,17 @@ impl Program {
         }
         out.push_str("  ]\n}");
         out
+    }
+
+    /// The traits that require a method named `method`. A method call whose
+    /// name reaches nothing else — no local, built-in, constructor, capsule,
+    /// or function — calls the one trait method it names: `shape.area()` is
+    /// `Shape::area(shape)`. Several traits make it ambiguous.
+    pub fn traits_requiring(&self, method: &str) -> Vec<&str> {
+        self.traits()
+            .filter(|decl| decl.methods.iter().any(|required| required.name == method))
+            .map(|decl| decl.name.as_str())
+            .collect()
     }
 
     pub fn canonical_eq(&self, other: &Program) -> bool {
@@ -1166,6 +1363,58 @@ impl Type {
             Type::Generic { name, args } if name == "Vec" => args.first().cloned(),
             _ => None,
         }
+    }
+
+    /// What `operand?` yields from an `Option[T]` or a `Result[T, E]`: `T`.
+    pub fn try_payload_type(&self) -> Option<Type> {
+        match self {
+            Type::Generic { name, args }
+                if (name == "Option" && args.len() == 1)
+                    || (name == "Result" && args.len() == 2) =>
+            {
+                Some(args[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The element `for x in xs:` binds: `T` for a `Vec[T]`, `[T; N]`, or
+    /// `&[T]`. Unlike indexing, a raw pointer is not iterable — it has no
+    /// length. A context-free list of untyped literals iterates as `i64` or
+    /// `f64`, the widths an untyped literal lowers to.
+    /// The type a range loop counts in: the one written, `for i: i64 in`, or
+    /// `usize`.
+    pub fn loop_counter(written: Option<&Type>) -> Type {
+        written
+            .cloned()
+            .unwrap_or_else(|| Type::Primitive("usize".to_string()))
+    }
+
+    /// What `for k, x in` a value of this type binds: a list's position (a
+    /// `usize`) and element, or a map's key and value.
+    pub fn loop_entry_types(&self) -> Option<(Type, Type)> {
+        match self {
+            Type::Generic { name, args } if name == "Map" && args.len() == 2 => {
+                Some((args[0].clone(), args[1].clone()))
+            }
+            _ => Some((
+                Type::Primitive("usize".to_string()),
+                self.iterable_element_type()?,
+            )),
+        }
+    }
+
+    pub fn iterable_element_type(&self) -> Option<Type> {
+        let element = match self {
+            Type::Array { elem, .. } | Type::Slice { elem, .. } => (**elem).clone(),
+            Type::Generic { name, args } if name == "Vec" && args.len() == 1 => args[0].clone(),
+            _ => return None,
+        };
+        Some(match element {
+            Type::Primitive(name) if name == "$int" => Type::Primitive("i64".to_string()),
+            Type::Primitive(name) if name == "$float" => Type::Primitive("f64".to_string()),
+            other => other,
+        })
     }
 
     /// Decode a first-class callable type. The copyable form is `Fn[P..., R]`
@@ -1417,7 +1666,9 @@ pub fn body_has_asm(body: &[Stmt]) -> bool {
             else_body,
             ..
         } => body_has_asm(then_body) || body_has_asm(else_body),
-        Stmt::For { body, .. } | Stmt::While { body, .. } => body_has_asm(body),
+        Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+            body_has_asm(body)
+        }
         Stmt::Match { arms, .. } => arms.iter().any(|arm| body_has_asm(&arm.body)),
         _ => false,
     })
@@ -1448,7 +1699,7 @@ fn collect_asm_target_metadata(body: &[Stmt], labels: &mut BTreeSet<String>) {
                 collect_asm_target_metadata(then_body, labels);
                 collect_asm_target_metadata(else_body, labels);
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
                 collect_asm_target_metadata(body, labels)
             }
             Stmt::Match { arms, .. } => {
@@ -1470,6 +1721,12 @@ fn collect_asm_target_metadata(body: &[Stmt], labels: &mut BTreeSet<String>) {
 fn item_to_json(item: &Item, indent: usize) -> String {
     let pad = " ".repeat(indent);
     match item {
+        Item::Const(decl) => format!(
+            "{pad}{{\n{pad}  \"kind\": \"const\",\n{pad}  \"id\": \"{}\",\n{pad}  \"name\": \"{}\",\n{pad}  \"type\": \"{}\"\n{pad}}}",
+            escape(&decl.id),
+            escape(&decl.name),
+            escape(&decl.ty.to_agent())
+        ),
         Item::Data(section) => format!(
             "{pad}{{\n{pad}  \"kind\": \"data\",\n{pad}  \"id\": \"{}\",\n{pad}  \"name\": \"{}\",\n{pad}  \"shape\": \"{}\",\n{pad}  \"lines\": {}\n{pad}}}",
             escape(&section.id),
@@ -1483,6 +1740,12 @@ fn item_to_json(item: &Item, indent: usize) -> String {
             escape(&section.name),
             escape(&section.media_type),
             section.bytes
+        ),
+        Item::Cell(cell) => format!(
+            "{pad}{{\n{pad}  \"kind\": \"cell\",\n{pad}  \"id\": \"{}\",\n{pad}  \"name\": \"{}\",\n{pad}  \"cell_kind\": \"{}\"\n{pad}}}",
+            escape(&cell.id),
+            escape(&cell.name),
+            cell.kind_name()
         ),
         Item::Note(note) => format!(
             "{pad}{{\n{pad}  \"kind\": \"note\",\n{pad}  \"id\": \"{}\",\n{pad}  \"target\": \"{}\",\n{pad}  \"author\": \"{}\",\n{pad}  \"status\": \"{}\"\n{pad}}}",
@@ -1702,6 +1965,7 @@ fn item_to_json(item: &Item, indent: usize) -> String {
 
 fn item_to_canonical_json(out: &mut String, item: &Item, indent: usize) {
     match item {
+        Item::Const(decl) => const_to_canonical_json(out, decl, indent),
         Item::Struct(decl) => struct_to_canonical_json(out, decl, indent),
         Item::Enum(decl) => enum_to_canonical_json(out, decl, indent),
         Item::Trait(decl) => trait_to_canonical_json(out, decl, indent),
@@ -1713,6 +1977,7 @@ fn item_to_canonical_json(out: &mut String, item: &Item, indent: usize) {
         Item::Data(section) => data_to_canonical_json(out, section, indent),
         Item::Blob(section) => blob_to_canonical_json(out, section, indent),
         Item::Note(note) => note_to_canonical_json(out, note, indent),
+        Item::Cell(cell) => cell_to_canonical_json(out, cell, indent),
         Item::Capsule(capsule) => capsule_to_canonical_json(out, capsule, indent),
         Item::Share(share) => share_to_canonical_json(out, share, indent),
         Item::Pipeline(pipeline) => pipeline_to_canonical_json(out, pipeline, indent),
@@ -1871,6 +2136,23 @@ fn enum_to_canonical_json(out: &mut String, decl: &EnumDecl, indent: usize) {
     push_line(out, indent, "}");
 }
 
+fn const_to_canonical_json(out: &mut String, decl: &ConstDecl, indent: usize) {
+    push_line(out, indent, "{");
+    push_prop(out, indent + 1, "kind", &quoted("const"), true);
+    push_prop(out, indent + 1, "id", &quoted(&decl.id), true);
+    push_prop(out, indent + 1, "name", &quoted(&decl.name), true);
+    push_prop(out, indent + 1, "type", &quoted(&decl.ty.to_agent()), true);
+    push_expr_prop(
+        out,
+        indent + 1,
+        "expr",
+        &decl.expr,
+        &format!("{}.expr", decl.id),
+        false,
+    );
+    push_line(out, indent, "}");
+}
+
 fn share_to_canonical_json(out: &mut String, share: &ShareDecl, indent: usize) {
     push_line(out, indent, "{");
     push_prop(out, indent + 1, "kind", &quoted("share"), true);
@@ -1937,6 +2219,45 @@ fn section_meta_to_canonical_json(out: &mut String, meta: &SectionMeta, indent: 
         );
     }
     push_line(out, indent, "},");
+}
+
+fn cell_to_canonical_json(out: &mut String, cell: &CellDecl, indent: usize) {
+    push_line(out, indent, "{");
+    push_prop(out, indent + 1, "kind", &quoted("cell"), true);
+    push_prop(out, indent + 1, "id", &quoted(&cell.id), true);
+    push_prop(out, indent + 1, "name", &quoted(&cell.name), true);
+    push_prop(
+        out,
+        indent + 1,
+        "cell_kind",
+        &quoted(cell.kind_name()),
+        true,
+    );
+    match &cell.body {
+        CellBody::Markdown(lines) => {
+            push_prop(out, indent + 1, "text", &quoted(&lines.join("\n")), false);
+        }
+        CellBody::Code { effects, body } => {
+            push_array_start(out, indent + 1, "effects");
+            for (idx, effect) in effects.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&quoted(effect));
+            }
+            out.push_str("],\n");
+            push_array_block_start(out, indent + 1, "body");
+            for (idx, stmt) in body.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                stmt_to_canonical_json(out, stmt, &format!("{}.stmt.{idx}", cell.id), indent + 2);
+            }
+            out.push('\n');
+            push_line(out, indent + 1, "]");
+        }
+    }
+    push_line(out, indent, "}");
 }
 
 fn data_to_canonical_json(out: &mut String, section: &DataSection, indent: usize) {
@@ -2390,6 +2711,7 @@ pub fn variant_repr(variant: &EnumVariant) -> String {
 pub fn pattern_to_string(pattern: &Pattern) -> String {
     match pattern {
         Pattern::Wildcard => "_".to_string(),
+        Pattern::Literal(literal) => crate::format::format_expr(literal),
         Pattern::Variant {
             path,
             binding: Some(name),
@@ -2461,6 +2783,7 @@ fn stmt_to_canonical_json(out: &mut String, stmt: &Stmt, id: &str, indent: usize
         }
         Stmt::For {
             var,
+            var_ty,
             start,
             end,
             body,
@@ -2474,6 +2797,17 @@ fn stmt_to_canonical_json(out: &mut String, stmt: &Stmt, id: &str, indent: usize
                 true,
             );
             push_prop(out, indent + 1, "var", &quoted(var), true);
+            // Present only for `for i: i64 in`, so a loop counting in
+            // `usize` has the canonical form it always had.
+            if let Some(var_ty) = var_ty {
+                push_prop(
+                    out,
+                    indent + 1,
+                    "var_type",
+                    &quoted(&var_ty.to_agent()),
+                    true,
+                );
+            }
             push_expr_prop(
                 out,
                 indent + 1,
@@ -2483,6 +2817,44 @@ fn stmt_to_canonical_json(out: &mut String, stmt: &Stmt, id: &str, indent: usize
                 true,
             );
             push_expr_prop(out, indent + 1, "end", end, &format!("{id}.end"), true);
+            push_array_block_start(out, indent + 1, "body");
+            for (idx, stmt) in body.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                stmt_to_canonical_json(out, stmt, &format!("{id}.body.{idx}"), indent + 2);
+            }
+            out.push('\n');
+            push_line(out, indent + 1, "]");
+        }
+        Stmt::ForEach {
+            key,
+            var,
+            iterable,
+            body,
+        } => {
+            push_prop(out, indent + 1, "kind", &quoted("for_each"), true);
+            push_prop(
+                out,
+                indent + 1,
+                "loop_id",
+                &quoted(&format!("{id}.loop")),
+                true,
+            );
+            // Present only for `for i, x in xs:`, so a loop with one name has
+            // the canonical form it always had.
+            if let Some(key) = key {
+                push_prop(out, indent + 1, "key", &quoted(key), true);
+            }
+            push_prop(out, indent + 1, "var", &quoted(var), true);
+            push_expr_prop(
+                out,
+                indent + 1,
+                "iterable",
+                iterable,
+                &format!("{id}.iterable"),
+                true,
+            );
             push_array_block_start(out, indent + 1, "body");
             for (idx, stmt) in body.iter().enumerate() {
                 if idx > 0 {
@@ -2513,8 +2885,17 @@ fn stmt_to_canonical_json(out: &mut String, stmt: &Stmt, id: &str, indent: usize
             out.push('\n');
             push_line(out, indent + 1, "]");
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee,
+            arms,
+            if_let,
+        } => {
             push_prop(out, indent + 1, "kind", &quoted("match"), true);
+            // Present only for `if let`, so a `match` has the canonical form
+            // it always had.
+            if *if_let {
+                push_prop(out, indent + 1, "if_let", "true", true);
+            }
             push_expr_prop(
                 out,
                 indent + 1,
@@ -2555,8 +2936,15 @@ fn stmt_to_canonical_json(out: &mut String, stmt: &Stmt, id: &str, indent: usize
             out.push('\n');
             push_line(out, indent + 1, "]");
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign {
+            target,
+            expr,
+            compound,
+        } => {
             push_prop(out, indent + 1, "kind", &quoted("assign"), true);
+            if *compound {
+                push_prop(out, indent + 1, "compound", "true", true);
+            }
             push_expr_prop(
                 out,
                 indent + 1,
@@ -2651,6 +3039,10 @@ fn expr_to_canonical_json(out: &mut String, expr: &Expr, id: &str, indent: usize
             push_prop(out, indent + 1, "op", &quoted(op), true);
             push_expr_prop(out, indent + 1, "expr", expr, &format!("{id}.expr"), false);
         }
+        Expr::Try(expr) => {
+            push_prop(out, indent + 1, "kind", &quoted("try"), true);
+            push_expr_prop(out, indent + 1, "expr", expr, &format!("{id}.expr"), false);
+        }
         Expr::Binary { op, left, right } => {
             push_prop(out, indent + 1, "kind", &quoted("binary"), true);
             push_prop(out, indent + 1, "op", &quoted(op), true);
@@ -2664,9 +3056,111 @@ fn expr_to_canonical_json(out: &mut String, expr: &Expr, id: &str, indent: usize
                 false,
             );
         }
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            push_prop(out, indent + 1, "kind", &quoted("conditional"), true);
+            push_expr_prop(out, indent + 1, "cond", cond, &format!("{id}.cond"), true);
+            push_expr_prop(
+                out,
+                indent + 1,
+                "then",
+                then_value,
+                &format!("{id}.then"),
+                true,
+            );
+            push_expr_prop(
+                out,
+                indent + 1,
+                "else",
+                else_value,
+                &format!("{id}.else"),
+                false,
+            );
+        }
+        Expr::Array(items) => {
+            push_prop(out, indent + 1, "kind", &quoted("array"), true);
+            push_array_block_start(out, indent + 1, "items");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                expr_to_canonical_json(out, item, &format!("{id}.item.{idx}"), indent + 2);
+            }
+            out.push('\n');
+            push_line(out, indent + 1, "]");
+        }
+        Expr::FormatString {
+            texts,
+            values,
+            specs,
+        } => {
+            push_prop(out, indent + 1, "kind", &quoted("format_string"), true);
+            let texts = texts.iter().map(|text| quoted(text)).collect::<Vec<_>>();
+            push_prop(
+                out,
+                indent + 1,
+                "texts",
+                &format!("[{}]", texts.join(", ")),
+                true,
+            );
+            // Present only when a value has a spec, so a format string
+            // without one has the canonical form it always had.
+            if specs.iter().any(|spec| !spec.is_empty()) {
+                let specs = specs.iter().map(|spec| quoted(spec)).collect::<Vec<_>>();
+                push_prop(
+                    out,
+                    indent + 1,
+                    "specs",
+                    &format!("[{}]", specs.join(", ")),
+                    true,
+                );
+            }
+            push_array_block_start(out, indent + 1, "values");
+            for (idx, value) in values.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                expr_to_canonical_json(out, value, &format!("{id}.value.{idx}"), indent + 2);
+            }
+            out.push('\n');
+            push_line(out, indent + 1, "]");
+        }
+        Expr::Call {
+            name,
+            args,
+            method,
+            labels,
+        } => {
             push_prop(out, indent + 1, "kind", &quoted("call"), true);
             push_prop(out, indent + 1, "name", &quoted(name), true);
+            // Emitted only for the method form, so every call written the
+            // older way keeps its canonical form.
+            if *method {
+                push_prop(out, indent + 1, "method", "true", true);
+            }
+            // Likewise only when an argument is labelled: one entry per
+            // argument, `null` where there is no label.
+            if !labels.is_empty() {
+                let labels = labels
+                    .iter()
+                    .map(|label| {
+                        label
+                            .as_deref()
+                            .map(quoted)
+                            .unwrap_or_else(|| "null".into())
+                    })
+                    .collect::<Vec<_>>();
+                push_prop(
+                    out,
+                    indent + 1,
+                    "labels",
+                    &format!("[{}]", labels.join(", ")),
+                    true,
+                );
+            }
             push_array_block_start(out, indent + 1, "args");
             for (idx, arg) in args.iter().enumerate() {
                 if idx > 0 {
@@ -2909,6 +3403,71 @@ fn push_indent(out: &mut String, indent: usize) {
     }
 }
 
+/// The arguments of a call as written, `x: 1, y: 2`, given how to spell each
+/// value. `labels` is empty, or has one entry per argument.
+pub fn spell_call_args(
+    args: &[Expr],
+    labels: &[Option<String>],
+    spell: impl Fn(&Expr) -> String,
+) -> String {
+    args.iter()
+        .enumerate()
+        .map(|(idx, arg)| match labels.get(idx) {
+            Some(Some(label)) => format!("{label}: {}", spell(arg)),
+            _ => spell(arg),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The source spelling of an interpolated string, `f"total: {sum}"`, given
+/// how to spell each value. Braces in the text are doubled so they read as
+/// text, and the escapes of a plain string literal apply.
+/// One character of a string literal as source spells it: the quote, the
+/// backslash, and control characters are escaped, so a literal never holds a
+/// raw line break or an invisible character.
+pub fn push_escaped_char(out: &mut String, ch: char) {
+    match ch {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\0' => out.push_str("\\0"),
+        other if other.is_control() => out.push_str(&format!("\\u{{{:x}}}", other as u32)),
+        other => out.push(other),
+    }
+}
+
+pub fn format_string_source(
+    texts: &[String],
+    values: &[Expr],
+    specs: &[String],
+    spell: impl Fn(&Expr) -> String,
+) -> String {
+    let mut out = String::from("f\"");
+    for (idx, text) in texts.iter().enumerate() {
+        for ch in text.chars() {
+            match ch {
+                '{' => out.push_str("{{"),
+                '}' => out.push_str("}}"),
+                other => push_escaped_char(&mut out, other),
+            }
+        }
+        if let Some(value) = values.get(idx) {
+            out.push('{');
+            out.push_str(&spell(value));
+            if let Some(spec) = specs.get(idx).filter(|spec| !spec.is_empty()) {
+                out.push(':');
+                out.push_str(spec);
+            }
+            out.push('}');
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn quoted(value: &str) -> String {
     format!("\"{}\"", escape(value))
 }
@@ -2934,6 +3493,15 @@ fn expr_to_inline_text(expr: &Expr) -> String {
             for_type,
         } => format!("{trait_name}::{name}[{}]", for_type.to_agent()),
         Expr::Unary { op, expr } => format!("{op}{}", expr_to_inline_text(expr)),
+        Expr::Try(expr) => match expr.as_ref() {
+            Expr::Unary { .. }
+            | Expr::Binary { .. }
+            | Expr::Lambda { .. }
+            | Expr::Conditional { .. } => {
+                format!("({})?", expr_to_inline_text(expr))
+            }
+            _ => format!("{}?", expr_to_inline_text(expr)),
+        },
         Expr::Binary { op, left, right } => {
             format!(
                 "{} {op} {}",
@@ -2941,14 +3509,45 @@ fn expr_to_inline_text(expr: &Expr) -> String {
                 expr_to_inline_text(right)
             )
         }
-        Expr::Call { name, args } => {
-            let args = args
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => format!(
+            "({} if {} else {})",
+            expr_to_inline_text(then_value),
+            expr_to_inline_text(cond),
+            expr_to_inline_text(else_value)
+        ),
+        Expr::Array(items) => format!(
+            "[{}]",
+            items
                 .iter()
                 .map(expr_to_inline_text)
                 .collect::<Vec<_>>()
-                .join(", ");
-            format!("{name}({args})")
-        }
+                .join(", ")
+        ),
+        Expr::FormatString {
+            texts,
+            values,
+            specs,
+        } => format_string_source(texts, values, specs, expr_to_inline_text),
+        Expr::Call {
+            name,
+            args,
+            method,
+            labels,
+        } => match args.split_first() {
+            Some((receiver, rest)) if *method => format!(
+                "{}.{name}({})",
+                expr_to_inline_text(receiver),
+                spell_call_args(rest, labels.get(1..).unwrap_or(&[]), expr_to_inline_text)
+            ),
+            _ => format!(
+                "{name}({})",
+                spell_call_args(args, labels, expr_to_inline_text)
+            ),
+        },
         Expr::Cast { ty, expr } => format!("{}({})", ty.to_agent(), expr_to_inline_text(expr)),
         Expr::Field { base, field } => format!("{}.{}", expr_to_inline_text(base), field),
         Expr::Index { base, index } => {

@@ -22,6 +22,27 @@ emitted by `fgx check <file> --json` is:
 `suggested_patches` contains stable repair intents that a semantic patch engine
 or agent can map to concrete `.fgp` operations.
 
+## As lines
+
+Without `--json`, `fgx check` prints one line per diagnostic, and so does every
+command that refuses to run or build a program with diagnostics (`run`,
+`debug`, `notebook run` and `render`, `patch`, and the C, Zig, and IR
+backends):
+
+```text
+if_not_bool @function.label: if condition must be bool (found str)
+return_type_mismatch @function.label: return expression does not match function return type (expected str, found i64)
+local_type_required @function.count: let binding 'n' requires an explicit type (found $int)
+```
+
+A line is `code node: message`, then the expected and found types wherever
+they say something the message does not: a type already named in the message,
+or `unknown`, is left out. The repair intents stay in the JSON. Measured with
+`o200k_base` over fourteen typical mistakes, the lines cost 284 tokens where the
+JSON cost 885. Output an agent reads stays in its context for every later turn,
+so the difference is paid again on each one. `fgx check <file> --json` gives
+every field, for anything that parses the report.
+
 ## Stable Type Codes
 
 | Code | Meaning | Common patch kinds |
@@ -30,9 +51,11 @@ or agent can map to concrete `.fgp` operations.
 | `local_type_required` | Local `let` binding omits an explicit type. | `add_local_type_annotation` |
 | `return_type_mismatch` | Return expression or bare return disagrees with function return type. | `replace_return_type`, `insert_explicit_cast`, `replace_return_expression` |
 | `require_not_bool` | `require` condition is not `bool`. | `replace_require_condition` |
-| `if_not_bool` | `if` condition is not `bool`. | `replace_if_condition` |
-| `for_start_type` | Loop start expression is not assignable to `usize`. | `insert_explicit_cast`, `replace_for_start` |
-| `for_end_type` | Loop end expression is not assignable to `usize`. | `insert_explicit_cast`, `replace_for_end` |
+| `if_not_bool` | The condition of an `if` statement or an `if` expression is not `bool`. | `replace_if_condition` |
+| `for_start_type` | A range loop's start does not have its counter's type, `usize` unless the loop names one (`for i: i64 in`). | `insert_explicit_cast`, `replace_for_start` |
+| `for_end_type` | A range loop's end does not have its counter's type, `usize` unless the loop names one (`for i: i64 in`). | `insert_explicit_cast`, `replace_for_end` |
+| `for_each_not_iterable` | A `for x in items:` loop walks something that is not a `Vec[T]`, `[T; N]`, `&[T]`, or `Map[K, V]`. | `replace_for_each_iterable` |
+| `for_each_map_one_name` | A map is walked with one name; `for key, value in map:` names both, and `for key in map.keys():` walks the keys. | `name_the_key_and_the_value` |
 | `assignment_type_mismatch` | Assignment value does not match target type. | `insert_explicit_cast`, `change_target_type` |
 | `immutable_write` | Indexed write targets an immutable slice or non-mutable target. | `change_parameter_to_mutable_slice` |
 | `unknown_symbol` | Local, parameter, or assignment target is unknown. | `add_local_or_parameter` |
@@ -146,20 +169,46 @@ so this index cannot quietly fall behind the checker.
 | `reserved_trait_name` | A declaration reuses a built-in trait name (`Eq`). |
 | `reserved_prelude_alias` | A function takes the name of a prelude alias. |
 
+### Consts
+
+| Code | Meaning |
+| --- | --- |
+| `const_type` | A const's type is not an integer, a float, a bool, or `str`. |
+| `const_not_constant` | A const's value has a part not known before the program runs: a call, a local, a list. |
+| `const_cycle` | A const's value reads the const itself, through other consts or directly. |
+| `const_type_mismatch` | A const's value does not have its declared type. |
+| `const_name_taken` | A const is declared twice, or has the name of a function or built-in. |
+| `const_shadowed` | A parameter, `let`, loop name, or match payload takes a const's name. |
+| `const_assigned` | An assignment targets a const; a `let` makes a local that can change. |
+
 ### Control flow, enums, and patterns
 
 | Code | Meaning |
 | --- | --- |
 | `while_not_bool` | A `while` condition is not `bool`. |
-| `match_not_enum` | A `match` scrutinee is not an enum value. |
-| `non_exhaustive_match` | A `match` leaves variants uncovered; the message names them. |
-| `pattern_type_mismatch` | A pattern names a variant of a different enum. |
+| `match_not_enum` | A `match` scrutinee is not something a match takes apart: an enum, an `Option`, a `Result`, an integer, a string, or a bool. A float is not, since it is never compared exactly. |
+| `non_exhaustive_match` | A `match` leaves cases uncovered: an enum's variants, `Some`/`None`, `Ok`/`Err`, or `true`/`false`, which the message names, or any value of an integer or a string, which only `case _:` covers. |
+| `pattern_type_mismatch` | A pattern cannot match the scrutinee: a variant of another enum, `Some` against a `Result`, a string literal against an integer. |
 | `unknown_enum` | A pattern or construction names an enum that does not exist. |
 | `unknown_enum_variant` | An enum has no such variant. |
 | `variant_arity` | A variant takes exactly one payload argument, and did not get it. |
 | `variant_payload_type` | A variant payload has the wrong type. |
 | `binding_on_data_less_variant` | A pattern binds a payload from a variant that has none. |
 | `slice_range_type` | A slice range is applied to something that is not an array or slice. |
+| `array_element_type_mismatch` | The elements of a list literal disagree on a type. Reported once, at the first element that disagrees. |
+| `array_literal_length_mismatch` | A list literal initialising a fixed `[T; N]` has a different number of elements. |
+| `argument_label_mismatch` | An argument's label is not the name of the parameter at its position; the message says where that name is, since labels do not reorder. |
+| `argument_label_unsupported` | A labelled argument goes to a callee whose parameters have no names: a built-in, a function value, or an enum variant. |
+| `conditional_branch_mismatch` | The two branches of an `if` expression have types that do not agree. |
+| `conditional_borrow` | An `if` expression chooses between borrows, which cannot be tracked yet; an `if` statement can bind each. |
+| `ambiguous_method` | A method call's name is required by two traits, or is both a function and a trait's method; the message names the qualified calls to choose between. |
+| `try_operand_type` | `?` is applied to something that is not an `Option` or a `Result`. |
+| `try_return_mismatch` | A `?` would return a `None` or an `Err` from a function that does not return that kind, or returns a `Result` with a different error type. |
+| `try_in_closure` | A `?` appears in a closure body, where it would return from the enclosing function. |
+| `copy_struct_field` | A struct marked `@copy` has a field that is not copied: a list, a map, a borrow, or a struct without the mark. |
+| `return_in_cell` | A notebook cell has a `return`, but a cell has no caller to return to; `?` stops a cell instead. |
+| `duplicate_cell` | Two notebook cells share a name, and so would share an id. |
+| `format_value_not_displayable` | A format string hole holds a value that is not an integer, float, bool, or string. |
 | `slice_range_bound_not_integer` | A slice range bound is not an integer. |
 
 ### Function values and generics
@@ -167,6 +216,9 @@ so this index cannot quietly fall behind the checker.
 | Code | Meaning |
 | --- | --- |
 | `not_callable` | The callee is not a function value. |
+| `changed_argument_not_a_place` | A built-in that changes its first argument in place (`sort`, `push`, `insert`, …) was given a temporary value, so the change would be lost. Bind the value with `let` first. |
+| `format_spec_type` | A format spec asks for another kind of value: `x`, `b`, `o`, or `d` an integer, a precision or `e` a float, `0` a number. |
+| `builtin_not_a_value` | A built-in that changes its first argument in place was used as a function value; called through a value it would change a copy. Call it in a closure. |
 | `fn_value_arity` | A function value was called with the wrong number of arguments. |
 | `fn_value_arg_type` | An argument to a function value has the wrong type. |
 | `invalid_fn_type` | An `Fn[...]` type omits its return type before the effects marker. |
@@ -183,7 +235,7 @@ so this index cannot quietly fall behind the checker.
 | `duplicate_trait_bound` | A trait bound is repeated. |
 | `missing_trait_bound` | Equality on a generic type needs an `Eq` bound. |
 | `unknown_bound_param` | A bound references a type parameter that does not exist. |
-| `trait_bound_not_satisfied` | A concrete type does not satisfy a bound the callee requires. |
+| `trait_bound_not_satisfied` | A concrete type does not satisfy a bound the callee requires. For a built-in the bound is a closed set (`Show`, `Ord`, `Num`), and the message says what the built-in takes. |
 | `unresolved_trait_bound` | A bounded type parameter cannot be inferred for a call. |
 
 ### Traits, implementations, and associated items

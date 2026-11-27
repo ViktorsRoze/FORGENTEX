@@ -16,7 +16,8 @@
     "onLanguage:forgentex-fgx",
     "onLanguage:forgentex-fgai",
     "onLanguage:forgentex-fgp",
-    "onLanguage:forgentex-fgmap"
+    "onLanguage:forgentex-fgmap",
+    "onNotebook:forgentex-notebook"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -392,7 +393,19 @@
           "when": "resourceExtname == .fgx || resourceExtname == .fgai"
         }
       ]
-    }
+    },
+    "notebooks": [
+      {
+        "type": "forgentex-notebook",
+        "displayName": "Forgentex Notebook",
+        "selector": [
+          {
+            "filenamePattern": "*.fgx"
+          }
+        ],
+        "priority": "option"
+      }
+    ]
   },
   "capabilities": {
     "untrustedWorkspaces": {

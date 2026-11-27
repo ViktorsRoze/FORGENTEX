@@ -191,10 +191,10 @@ fn media_project_resolves_imported_standard_modules() {
     assert_eq!(diagnostics, Vec::new());
 
     let map = generate_project_map(&manifest_path(".")).unwrap();
-    assert!(map.contains("M core.math stdlib/src/core/math.fgx"));
-    assert!(map.contains("M core.slice stdlib/src/core/slice.fgx"));
-    assert!(map.contains("M core.bits stdlib/src/core/bits.fgx"));
-    assert!(map.contains("M core.music stdlib/src/core/music.fgx"));
+    assert!(map.contains("M core.math embedded:forgentex-stdlib/src/core/math.fgx"));
+    assert!(map.contains("M core.slice embedded:forgentex-stdlib/src/core/slice.fgx"));
+    assert!(map.contains("M core.bits embedded:forgentex-stdlib/src/core/bits.fgx"));
+    assert!(map.contains("M core.music embedded:forgentex-stdlib/src/core/music.fgx"));
     assert!(map.contains("M music.timeline examples/project/music/timeline.fgx"));
     assert!(map.contains("imports=core.music"));
     assert!(map.contains("imports=core.math,core.slice,media.types"));
@@ -570,4 +570,133 @@ fn overflow() -> i32:
 
     let err = run_entry_json(&program, "overflow", r#"{ "args": {} }"#).unwrap_err();
     assert!(err.contains("trap: integer_overflow"));
+}
+
+// The standard library ships inside the binary.
+//
+// A prebuilt `fgx` must import `core.*` on a machine that has never seen this
+// repository. The library used to be read from the checkout the binary was
+// built from, so a downloaded binary looked for it on the build machine — and
+// the release's clean-install check missed it, because it ran beside that
+// checkout and imported nothing from `core`.
+
+#[test]
+fn every_standard_module_on_disk_is_embedded_and_nothing_else() {
+    // A module added to `stdlib/src` but missing from `EMBEDDED_SOURCES` would
+    // pass every test in this checkout and fail for every user.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib/src");
+    let mut on_disk = Vec::new();
+    let mut pending = vec![root.clone()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "fgx") {
+                let relative = path.strip_prefix(&root).unwrap();
+                on_disk.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    on_disk.sort();
+    let mut embedded: Vec<String> = crate::stdlib::embedded_standard_sources()
+        .iter()
+        .map(|(path, _)| path.to_string())
+        .collect();
+    embedded.sort();
+    assert_eq!(embedded, on_disk);
+
+    // Every module the catalog advertises is either carried as source or
+    // provided by the toolchain — and never both, or one would shadow the other.
+    for module in crate::stdlib::standard_library_modules() {
+        let relative = module.name.replace('.', "/") + ".fgx";
+        let embedded = crate::stdlib::standard_module_source(&relative).is_some();
+        let builtin = crate::stdlib::is_builtin_standard_module(module.name);
+        assert!(
+            embedded != builtin,
+            "{} must be exactly one of embedded ({embedded}) or built-in ({builtin})",
+            module.name
+        );
+    }
+}
+
+#[test]
+fn a_project_can_import_a_built_in_standard_module() {
+    // `core.hash` and `core.socket` are advertised by `fgx stdlib` and
+    // implemented in Rust. A project importing either used to fail to load,
+    // because the loader looked for a source file that never existed.
+    let dir = std::env::temp_dir().join(format!("forgentex_{}_builtin_stdlib", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Forgentex.toml"),
+        "[package]\nname = \"uses-hash\"\nversion = \"0.1.0\"\nroot = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.fgx"),
+        "import core.hash\n\nfn digest(text: str) -> str effects [crypto.hash]:\n    return core_hash_sha256(text)\n",
+    )
+    .unwrap();
+    assert!(crate::project::load_project(&dir).is_ok());
+    assert_eq!(check_project(&dir).unwrap(), Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_project_imports_the_standard_library_without_reading_it_from_disk() {
+    // The embedded modules live under a label, not a directory. If loading
+    // read the library from disk, it would have to read that label as a path,
+    // which does not exist — so a successful load proves it did not.
+    let source_root = crate::stdlib::standard_library_source_root();
+    assert!(
+        !source_root.exists(),
+        "{} must not be a real directory",
+        source_root.display()
+    );
+
+    let dir =
+        std::env::temp_dir().join(format!("forgentex_{}_embedded_stdlib", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Forgentex.toml"),
+        "[package]\nname = \"uses-core\"\nversion = \"0.1.0\"\nroot = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.fgx"),
+        "import core.math\n\nfn total(a: i32, b: i32) -> i32:\n    return core_math_checked_add_i32(a, b)\n",
+    )
+    .unwrap();
+
+    let project = crate::project::load_project(&dir).expect("project should load");
+    let core_math = project
+        .modules
+        .iter()
+        .find(|module| module.name == "core.math")
+        .expect("core.math should be loaded");
+    assert!(core_math.standard);
+    assert!(
+        core_math.path.starts_with(&source_root),
+        "{:?}",
+        core_math.path
+    );
+    assert_eq!(
+        core_math.source,
+        crate::stdlib::standard_module_source("core/math.fgx").unwrap()
+    );
+    assert_eq!(check_project(&dir).unwrap(), Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_catalog_names_the_embedded_package_rather_than_a_build_path() {
+    // `fgx stdlib` used to print the build machine's checkout path, which on a
+    // user's machine named a directory that did not exist.
+    let text = standard_library_text();
+    assert!(text.contains(crate::stdlib::EMBEDDED_PACKAGE), "{text}");
+    assert!(!text.contains(env!("CARGO_MANIFEST_DIR")), "{text}");
+    let json = standard_library_json();
+    assert!(json.contains(crate::stdlib::EMBEDDED_PACKAGE), "{json}");
 }

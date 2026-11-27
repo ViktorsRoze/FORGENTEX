@@ -17,19 +17,68 @@ pub struct FunctionEffects {
 }
 
 pub fn analyze(program: &Program) -> Vec<FunctionEffects> {
-    let functions = program
-        .functions()
-        .map(|function| (function.name.clone(), function))
-        .collect::<HashMap<_, _>>();
+    let functions = with_builtins(program);
     let structs = program
         .structs()
         .map(|decl| (decl.name.clone(), decl))
         .collect::<HashMap<_, _>>();
 
+    // A const is read by name in any function, so its type is known in each,
+    // as a method call on one needs.
+    let consts = program
+        .consts()
+        .map(|decl| (decl.name.clone(), decl.ty.clone()))
+        .collect::<Vec<_>>();
     program
         .functions()
-        .map(|function| analyze_function(function, &functions, &structs))
+        .map(|function| analyze_function(function, &functions, &structs, &consts))
         .collect()
+}
+
+/// The functions a call can reach: the program's, and each built-in from the
+/// table whose name the program has not taken. A built-in's declaration
+/// carries its effects, so a call to one is read like a call to any function.
+struct Callables<'a> {
+    functions: HashMap<String, &'a FunctionDecl>,
+    /// The method names the program's traits require. In method form, one of
+    /// these reaches its trait's method before a built-in of the same name.
+    trait_methods: BTreeSet<String>,
+}
+
+impl<'a> std::ops::Deref for Callables<'a> {
+    type Target = HashMap<String, &'a FunctionDecl>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.functions
+    }
+}
+
+fn with_builtins(program: &Program) -> Callables<'_> {
+    let mut functions = program
+        .functions()
+        .map(|function| (function.name.clone(), function))
+        .collect::<HashMap<_, _>>();
+    for builtin in crate::builtins::all() {
+        let name = &builtin.decl.name;
+        if !program.structs().any(|decl| decl.name == *name)
+            && !program.capsules().any(|capsule| capsule.name == *name)
+        {
+            functions.entry(name.clone()).or_insert(&builtin.decl);
+        }
+    }
+    Callables {
+        functions,
+        trait_methods: program
+            .traits()
+            .flat_map(|decl| decl.methods.iter().map(|method| method.name.clone()))
+            .collect(),
+    }
+}
+
+/// Whether this declaration is the program's own, not a built-in's.
+fn is_own(function: &FunctionDecl) -> bool {
+    !crate::builtins::lookup(&function.name)
+        .is_some_and(|builtin| std::ptr::eq(&builtin.decl, function))
 }
 
 pub fn effects_to_json(functions: &[FunctionEffects]) -> String {
@@ -63,6 +112,9 @@ pub fn is_known_effect(effect: &str) -> bool {
         "alloc"
             | "io.read"
             | "io.write"
+            | "clock.read"
+            | "env.read"
+            | "random"
             | "fs.read"
             | "fs.write"
             | "network.read"
@@ -104,10 +156,7 @@ pub fn infer_expression_effects(
     expr: &Expr,
     bindings: &HashMap<String, Type>,
 ) -> Vec<String> {
-    let functions = program
-        .functions()
-        .map(|function| (function.name.clone(), function))
-        .collect::<HashMap<_, _>>();
+    let functions = with_builtins(program);
     let structs = program
         .structs()
         .map(|decl| (decl.name.clone(), decl))
@@ -119,16 +168,22 @@ pub fn infer_expression_effects(
 
 fn analyze_function(
     function: &FunctionDecl,
-    functions: &HashMap<String, &FunctionDecl>,
+    functions: &Callables<'_>,
     structs: &HashMap<String, &StructDecl>,
+    consts: &[(String, Type)],
 ) -> FunctionEffects {
     let declared = sorted_unique(function.effects.iter().cloned());
     let declared_set = declared.iter().cloned().collect::<BTreeSet<_>>();
     let mut inferred = BTreeSet::new();
-    let mut env = function
-        .params
+    let mut env = consts
         .iter()
-        .map(|param| (param.name.clone(), param.ty.clone()))
+        .cloned()
+        .chain(
+            function
+                .params
+                .iter()
+                .map(|param| (param.name.clone(), param.ty.clone())),
+        )
         .collect::<HashMap<_, _>>();
 
     for param in &function.params {
@@ -171,14 +226,24 @@ fn analyze_function(
 fn collect_body_effects(
     body: &[Stmt],
     env: &mut HashMap<String, Type>,
-    functions: &HashMap<String, &FunctionDecl>,
+    functions: &Callables<'_>,
     structs: &HashMap<String, &StructDecl>,
     effects: &mut BTreeSet<String>,
 ) {
     for stmt in body {
         match stmt {
             Stmt::Let { name, ty, expr } => {
-                collect_expr_effects(expr, env, functions, structs, effects);
+                match (ty, expr) {
+                    // A list literal that initialises a fixed `[T; N]` is the
+                    // array itself, built in place: it allocates nothing, so
+                    // only its elements' effects count.
+                    (Some(Type::Array { .. }), Expr::Array(items)) => {
+                        for item in items {
+                            collect_expr_effects(item, env, functions, structs, effects);
+                        }
+                    }
+                    _ => collect_expr_effects(expr, env, functions, structs, effects),
+                }
                 let expr_ty = expr_type(expr, env, functions, structs);
                 env.insert(name.clone(), ty.clone().unwrap_or(expr_ty));
             }
@@ -199,6 +264,7 @@ fn collect_body_effects(
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
@@ -206,7 +272,24 @@ fn collect_body_effects(
                 collect_expr_effects(start, env, functions, structs, effects);
                 collect_expr_effects(end, env, functions, structs, effects);
                 let mut loop_env = env.clone();
-                loop_env.insert(var.clone(), Type::Primitive("usize".to_string()));
+                loop_env.insert(var.clone(), Type::loop_counter(var_ty.as_ref()));
+                collect_body_effects(body, &mut loop_env, functions, structs, effects);
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                collect_expr_effects(iterable, env, functions, structs, effects);
+                let (key_ty, element) = expr_type(iterable, env, functions, structs)
+                    .loop_entry_types()
+                    .unwrap_or((Type::Unknown, Type::Unknown));
+                let mut loop_env = env.clone();
+                if let Some(key) = key {
+                    loop_env.insert(key.clone(), key_ty);
+                }
+                loop_env.insert(var.clone(), element);
                 collect_body_effects(body, &mut loop_env, functions, structs, effects);
             }
             Stmt::While { cond, body } => {
@@ -214,14 +297,16 @@ fn collect_body_effects(
                 let mut loop_env = env.clone();
                 collect_body_effects(body, &mut loop_env, functions, structs, effects);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 collect_expr_effects(scrutinee, env, functions, structs, effects);
                 for arm in arms {
                     let mut arm_env = env.clone();
                     collect_body_effects(&arm.body, &mut arm_env, functions, structs, effects);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 collect_expr_effects(target, env, functions, structs, effects);
                 collect_expr_effects(expr, env, functions, structs, effects);
             }
@@ -240,7 +325,7 @@ fn collect_body_effects(
 fn collect_expr_effects(
     expr: &Expr,
     env: &HashMap<String, Type>,
-    functions: &HashMap<String, &FunctionDecl>,
+    functions: &Callables<'_>,
     structs: &HashMap<String, &StructDecl>,
     effects: &mut BTreeSet<String>,
 ) {
@@ -255,34 +340,88 @@ fn collect_expr_effects(
         | Expr::String(_)
         | Expr::Var(_)
         | Expr::TraitConst { .. } => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             collect_expr_effects(expr, env, functions, structs, effects);
         }
         Expr::Binary { left, right, .. } => {
             collect_expr_effects(left, env, functions, structs, effects);
             collect_expr_effects(right, env, functions, structs, effects);
         }
-        Expr::Call { name, args } => {
-            for effect in builtin_effects(name) {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_effects(cond, env, functions, structs, effects);
+            collect_expr_effects(then_value, env, functions, structs, effects);
+            collect_expr_effects(else_value, env, functions, structs, effects);
+        }
+        // A list literal builds a growable vector, so it allocates, as `vec_new`
+        // does. (A literal that initialises a fixed array is handled at its `let`.)
+        Expr::Array(items) => {
+            effects.insert("alloc".to_string());
+            for item in items {
+                collect_expr_effects(item, env, functions, structs, effects);
+            }
+        }
+        // Rendering text has no effect of its own, as `str_concat` has none.
+        Expr::FormatString { values, .. } => {
+            for value in values {
+                collect_expr_effects(value, env, functions, structs, effects);
+            }
+        }
+        Expr::Call {
+            name, args, method, ..
+        } => {
+            // A method call that reaches a built-in for its receiver's type is
+            // that built-in, here as everywhere else.
+            let own_function = functions.get(name).is_some_and(|function| is_own(function));
+            let local_takes = env
+                .get(name)
+                .is_some_and(|ty| ty.function_parts().is_some());
+            let resolved = if *method && !local_takes && !own_function {
+                args.first()
+                    .and_then(|receiver| {
+                        let receiver_ty = expr_type(receiver, env, functions, structs);
+                        crate::typecheck::builtin_method_name(&receiver_ty, name)
+                    })
+                    .unwrap_or_else(|| name.clone())
+            } else {
+                name.clone()
+            };
+            for effect in builtin_effects(&resolved) {
                 effects.insert(effect.to_string());
             }
-            if matches!(
-                name.as_str(),
-                "task_spawn"
-                    | "task_spawn_parked"
-                    | "task_then"
-                    | "task_group_spawn"
-                    | "task_group_spawn_wait"
-                    | "task_spawn_on"
-            ) {
-                let callable = if matches!(
-                    name.as_str(),
-                    "task_spawn_on" | "task_then" | "task_group_spawn" | "task_group_spawn_wait"
-                ) {
-                    args.get(1)
-                } else {
-                    args.first()
-                };
+            // A clone of something that owns a list or a map makes new ones;
+            // a clone of plain data allocates nothing.
+            if resolved == "clone" {
+                if let Some(value) = args.first() {
+                    let ty = expr_type(value, env, functions, structs);
+                    if owns_heap(&ty, structs, &mut BTreeSet::new()) {
+                        effects.insert("alloc".to_string());
+                    }
+                }
+            }
+            // A built-in that calls the function it is given performs that
+            // function's effects: a spawned task's, or a list function's.
+            let callable = match resolved.as_str() {
+                "task_spawn" | "task_spawn_parked" => args.first(),
+                "task_spawn_on"
+                | "task_then"
+                | "task_group_spawn"
+                | "task_group_spawn_wait"
+                | "vec_map"
+                | "vec_filter"
+                | "vec_any"
+                | "vec_all"
+                | "vec_find" => args.get(1),
+                "vec_fold" => args.get(2),
+                _ => None,
+            };
+            {
                 match callable {
                     Some(Expr::Var(target)) => {
                         if let Some(callable) = env.get(target) {
@@ -305,9 +444,38 @@ fn collect_expr_effects(
                 if let Some(callable_effects) = callable.function_effect_names() {
                     effects.extend(callable_effects);
                 }
-            } else if let Some(function) = functions.get(name) {
+            } else if let Some(function) = functions.get(&resolved).filter(|function| {
+                // In method form a trait's method is found before a built-in
+                // of the same name, as the checker and the interpreter find it.
+                is_own(function)
+                    || !(*method && resolved == *name && functions.trait_methods.contains(name))
+            }) {
                 for effect in &function.effects {
                     effects.insert(effect.clone());
+                }
+                // A built-in that takes a function calls it, and so performs
+                // its effects.
+                if !is_own(function) {
+                    for (param, arg) in function.params.iter().zip(args) {
+                        if param.ty.function_parts().is_none() {
+                            continue;
+                        }
+                        match arg {
+                            Expr::Var(target) => {
+                                if let Some(callable) = env.get(target) {
+                                    if let Some(names) = callable.function_effect_names() {
+                                        effects.extend(names);
+                                    }
+                                } else if let Some(passed) = functions.get(target) {
+                                    effects.extend(passed.effects.iter().cloned());
+                                }
+                            }
+                            Expr::Lambda { body, .. } => {
+                                collect_expr_effects(body, env, functions, structs, effects);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             for arg in args {
@@ -330,10 +498,35 @@ fn collect_expr_effects(
     }
 }
 
+/// Whether a value of this type owns a growable list or map, directly or
+/// through a struct's fields. An unknown type is assumed to, since a clone of
+/// it may well allocate.
+fn owns_heap(
+    ty: &Type,
+    structs: &HashMap<String, &StructDecl>,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    match ty {
+        Type::Generic { name, .. } if name == "Vec" || name == "Map" => true,
+        Type::Generic { args, .. } => args.iter().any(|arg| owns_heap(arg, structs, visiting)),
+        Type::Array { elem, .. } => owns_heap(elem, structs, visiting),
+        Type::Named(name) => match structs.get(name) {
+            Some(decl) if visiting.insert(name.clone()) => decl
+                .fields
+                .iter()
+                .any(|field| owns_heap(&field.ty, structs, visiting)),
+            Some(_) => false,
+            None => false,
+        },
+        Type::Unknown => true,
+        _ => false,
+    }
+}
+
 fn expr_type(
     expr: &Expr,
     env: &HashMap<String, Type>,
-    functions: &HashMap<String, &FunctionDecl>,
+    functions: &Callables<'_>,
     structs: &HashMap<String, &StructDecl>,
 ) -> Type {
     match expr {
@@ -355,6 +548,9 @@ fn expr_type(
                 expr_type(expr, env, functions, structs)
             }
         }
+        Expr::Try(expr) => expr_type(expr, env, functions, structs)
+            .try_payload_type()
+            .unwrap_or(Type::Unknown),
         Expr::Binary { op, left, right } => match op.as_str() {
             "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => Type::Bool,
             _ => {
@@ -366,7 +562,27 @@ fn expr_type(
                 }
             }
         },
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            then_value,
+            else_value,
+            ..
+        } => {
+            let then_ty = expr_type(then_value, env, functions, structs);
+            if then_ty.is_literal() || then_ty == Type::Unknown {
+                expr_type(else_value, env, functions, structs)
+            } else {
+                then_ty
+            }
+        }
+        Expr::Array(items) => Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![items
+                .first()
+                .map(|item| expr_type(item, env, functions, structs))
+                .unwrap_or(Type::Unknown)],
+        },
+        Expr::FormatString { .. } => Type::Primitive("str".to_string()),
+        Expr::Call { name, args, .. } => {
             if is_cpu_feature_probe(name) || name == "aligned" {
                 Type::Bool
             } else if is_simd_intrinsic(name) {
@@ -380,9 +596,22 @@ fn expr_type(
             } else if structs.contains_key(name) {
                 Type::Named(name.clone())
             } else {
+                // A method call that reaches a built-in for its receiver's
+                // type returns what that built-in returns, so the next call
+                // in a chain, `line.split(",").map(f)`, is resolved too.
+                let own = functions.get(name).is_some_and(|function| is_own(function));
+                let resolved = match (expr, args.first()) {
+                    (Expr::Call { method: true, .. }, Some(receiver)) if !own => {
+                        let receiver_ty = expr_type(receiver, env, functions, structs);
+                        crate::typecheck::builtin_method_name(&receiver_ty, name)
+                    }
+                    _ => None,
+                };
+                let name = resolved.as_deref().unwrap_or(name.as_str());
                 functions
                     .get(name)
                     .map(|function| function.ret.clone())
+                    .or_else(|| crate::typecheck::builtin_return_shape(name))
                     .unwrap_or(Type::Unknown)
             }
         }
@@ -511,6 +740,8 @@ fn builtin_effects(name: &str) -> Vec<&'static str> {
         "readiness_arm_file_read" => vec!["fs.read"],
         "readiness_arm_file_create" => vec!["fs.write"],
         "alloc" | "alloc_buffer" | "realloc" | "free" | "push" => vec!["alloc"],
+        // A new list grown element by element, as `push` grows one.
+        "vec_map" | "vec_filter" => vec!["alloc"],
         "read_file" | "file_read" | "io_read" => vec!["io.read"],
         "write_file" | "file_write" | "io_write" => vec!["io.write"],
         "core_fs_scope_read"

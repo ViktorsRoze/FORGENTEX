@@ -38,6 +38,21 @@ jobs:
         # concurrent AppContainer profile access directly.
         run: cargo test -- --test-threads=1
 
+      - name: Install Python for the token ratchet
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Token ratchet
+        # Counts both views of every example with a real BPE encoder; no
+        # example's agent/human ratio may grow against the committed baseline.
+        # See tools/tokenizer/README.md.
+        shell: pwsh
+        run: |
+          python -m venv tools/tokenizer/.venv
+          tools/tokenizer/.venv/Scripts/python -m pip install --disable-pip-version-check -q -r tools/tokenizer/requirements.txt
+          tools/tokenizer/.venv/Scripts/python tools/tokenizer/corpus.py --check tools/tokenizer/baseline.json
+
       - name: Stage 22 scheduled fuzz and differential tests
         if: github.event_name == 'schedule'
         run: |
@@ -118,6 +133,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "clean install evidence check failed" }
           & $fgx forgepack evidence --strict --json | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "clean install forgepack workflow failed" }
+
+          # A clean install must not depend on the checkout it was built from.
+          # The standard library used to be read from the build tree, and these
+          # checks passed anyway because they ran beside it and imported nothing
+          # from `core`. So hide the checkout's library and import from it.
+          Rename-Item stdlib stdlib.hidden
+          try {
+            $project = Join-Path $env:RUNNER_TEMP "fgx-uses-core"
+            New-Item -ItemType Directory -Force (Join-Path $project "src") | Out-Null
+            Set-Content -Encoding ascii (Join-Path $project "Forgentex.toml") "[package]`nname = `"uses-core`"`nversion = `"0.1.0`"`nroot = `"src`""
+            Set-Content -Encoding ascii (Join-Path $project "src/main.fgx") "import core.math`n`nfn total(a: i32, b: i32) -> i32:`n    return core_math_checked_add_i32(a, b)"
+            & $fgx check --project $project --json
+            if ($LASTEXITCODE -ne 0) { throw "clean install could not import the standard library" }
+            & $fgx stdlib | Select-String "embedded:forgentex-stdlib" | Out-Null
+            if (-not $?) { throw "clean install does not report the embedded standard library" }
+          } finally {
+            Rename-Item stdlib.hidden stdlib
+          }
 
       # The public 0.1 distribution gate closes on a recorded run
       # (docs/public_0_1_release_proof.md). Printing the exact lines keeps that

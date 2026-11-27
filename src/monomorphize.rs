@@ -12,6 +12,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::{
     Expr, FunctionDecl, Item, Pattern, Stmt, StructDecl, TraitDecl, TraitImplDecl, Type,
 };
+/// The element type a list literal's context expects: the `T` of a `Vec[T]`,
+/// `[T; N]`, or `&[T]`.
+pub fn list_element_type(expected: Option<&Type>) -> Option<&Type> {
+    match expected? {
+        Type::Generic { name, args } if name == "Vec" && args.len() == 1 => args.first(),
+        Type::Array { elem, .. } | Type::Slice { elem, .. } => Some(elem.as_ref()),
+        _ => None,
+    }
+}
+
 use crate::project::Project;
 
 #[derive(Clone, Debug)]
@@ -135,7 +145,11 @@ impl Engine {
                 .collect::<BTreeSet<_>>();
             for item in &module.program.items {
                 match item {
-                    Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+                    Item::Const(_)
+                    | Item::Data(_)
+                    | Item::Blob(_)
+                    | Item::Note(_)
+                    | Item::Cell(_) => {}
                     Item::Function(function) => {
                         engine.occupied_names.insert(function.name.clone());
                         engine
@@ -218,17 +232,23 @@ impl Engine {
                     self.normalize_expr_types(end);
                     self.normalize_body_types(body);
                 }
+                Stmt::ForEach { iterable, body, .. } => {
+                    self.normalize_expr_types(iterable);
+                    self.normalize_body_types(body);
+                }
                 Stmt::While { cond, body } => {
                     self.normalize_expr_types(cond);
                     self.normalize_body_types(body);
                 }
-                Stmt::Match { scrutinee, arms } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     self.normalize_expr_types(scrutinee);
                     for arm in arms {
                         self.normalize_body_types(&mut arm.body);
                     }
                 }
-                Stmt::Assign { target, expr } => {
+                Stmt::Assign { target, expr, .. } => {
                     self.normalize_expr_types(target);
                     self.normalize_expr_types(expr);
                 }
@@ -242,10 +262,24 @@ impl Engine {
             Expr::TraitConst { for_type, .. } => {
                 *for_type = self.normalize_associated_type_projections(for_type)
             }
-            Expr::Unary { expr, .. } => self.normalize_expr_types(expr),
+            Expr::Unary { expr, .. } | Expr::Try(expr) => self.normalize_expr_types(expr),
             Expr::Binary { left, right, .. } => {
                 self.normalize_expr_types(left);
                 self.normalize_expr_types(right);
+            }
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => {
+                self.normalize_expr_types(cond);
+                self.normalize_expr_types(then_value);
+                self.normalize_expr_types(else_value);
+            }
+            Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+                for item in items {
+                    self.normalize_expr_types(item);
+                }
             }
             Expr::Call { args, .. } => {
                 for arg in args {
@@ -391,22 +425,42 @@ impl Engine {
                 }
                 Stmt::For {
                     var,
+                    var_ty,
                     start,
                     end,
                     body,
                 } => {
-                    let index_type = Type::Primitive("usize".to_string());
+                    let index_type = Type::loop_counter(var_ty.as_ref());
                     self.rewrite_expr(start, locals, Some(&index_type));
                     self.rewrite_expr(end, locals, Some(&index_type));
                     let mut loop_locals = locals.clone();
                     loop_locals.insert(var.clone(), index_type);
                     self.rewrite_body(body, return_type, &mut loop_locals);
                 }
+                Stmt::ForEach {
+                    key,
+                    var,
+                    iterable,
+                    body,
+                } => {
+                    let found = self.rewrite_expr(iterable, locals, None);
+                    let (key_ty, element) = found
+                        .loop_entry_types()
+                        .unwrap_or((Type::Unknown, Type::Unknown));
+                    let mut loop_locals = locals.clone();
+                    if let Some(key) = key {
+                        loop_locals.insert(key.clone(), key_ty);
+                    }
+                    loop_locals.insert(var.clone(), element);
+                    self.rewrite_body(body, return_type, &mut loop_locals);
+                }
                 Stmt::While { cond, body } => {
                     self.rewrite_expr(cond, locals, Some(&Type::Bool));
                     self.rewrite_body(body, return_type, &mut locals.clone());
                 }
-                Stmt::Match { scrutinee, arms } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     self.rewrite_expr(scrutinee, locals, None);
                     for arm in arms {
                         let mut arm_locals = locals.clone();
@@ -420,7 +474,7 @@ impl Engine {
                         self.rewrite_body(&mut arm.body, return_type, &mut arm_locals);
                     }
                 }
-                Stmt::Assign { target, expr } => {
+                Stmt::Assign { target, expr, .. } => {
                     let expected = self.infer_expr_type(target, locals);
                     self.rewrite_expr(expr, locals, Some(&expected));
                     self.rewrite_expr(target, locals, None);
@@ -512,6 +566,10 @@ impl Engine {
                     self.rewrite_expr(expr, locals, expected)
                 }
             }
+            Expr::Try(expr) => self
+                .rewrite_expr(expr, locals, None)
+                .try_payload_type()
+                .unwrap_or(Type::Unknown),
             Expr::Binary { op, left, right } => {
                 let left_ty = self.rewrite_expr(left, locals, expected);
                 let right_ty = self.rewrite_expr(right, locals, Some(&left_ty));
@@ -526,9 +584,85 @@ impl Engine {
                     right_ty
                 }
             }
-            Expr::Call { name, args } => {
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => {
+                self.rewrite_expr(cond, locals, Some(&Type::Bool));
+                let then_ty = self.rewrite_expr(then_value, locals, expected);
+                let else_ty = self.rewrite_expr(else_value, locals, expected.or(Some(&then_ty)));
+                if then_ty.is_literal() || then_ty == Type::Unknown {
+                    else_ty
+                } else {
+                    then_ty
+                }
+            }
+            Expr::Array(items) => {
+                let elem = list_element_type(expected).cloned();
+                let mut found = elem.clone();
+                for item in items.iter_mut() {
+                    let item_ty = self.rewrite_expr(item, locals, elem.as_ref());
+                    found.get_or_insert(item_ty);
+                }
+                Type::Generic {
+                    name: "Vec".to_string(),
+                    args: vec![found.unwrap_or(Type::Unknown)],
+                }
+            }
+            Expr::FormatString { values, .. } => {
+                for value in values.iter_mut() {
+                    self.rewrite_expr(value, locals, None);
+                }
+                Type::Primitive("str".to_string())
+            }
+            Expr::Call {
+                name, args, method, ..
+            } => {
                 if let Some(template) = self.templates.get(name).cloned() {
                     return self.rewrite_generic_call(name, args, locals, expected, &template);
+                }
+                // A method call that reaches nothing else is the built-in for
+                // its receiver's type, if there is one, under its own name.
+                if *method
+                    && locals
+                        .get(name.as_str())
+                        .is_none_or(|ty| ty.function_parts().is_none())
+                    && !crate::typecheck::is_builtin_call(name)
+                    && !self.functions.contains_key(name.as_str())
+                    && !self.structs.contains_key(name.as_str())
+                {
+                    if let Some(receiver) = args.first() {
+                        let receiver_ty = self.infer_expr_type(receiver, locals);
+                        if let Some(builtin) =
+                            crate::typecheck::builtin_method_name(&receiver_ty, name)
+                        {
+                            *name = builtin;
+                            *method = false;
+                        }
+                    }
+                }
+                // A method call that reaches nothing else names a trait's
+                // method; qualified, it is rewritten like any trait call. It is
+                // no longer method-shaped: a qualified name cannot follow a dot.
+                if *method
+                    && locals
+                        .get(name.as_str())
+                        .is_none_or(|ty| ty.function_parts().is_none())
+                    && !crate::typecheck::is_builtin_call(name)
+                    && !self.functions.contains_key(name.as_str())
+                    && !self.structs.contains_key(name.as_str())
+                {
+                    let requiring = self
+                        .traits
+                        .values()
+                        .filter(|decl| decl.methods.iter().any(|required| required.name == *name))
+                        .map(|decl| decl.name.clone())
+                        .collect::<Vec<_>>();
+                    if let [trait_name] = requiring.as_slice() {
+                        *name = format!("{trait_name}::{name}");
+                        *method = false;
+                    }
                 }
                 if let Some(ty) = self.rewrite_trait_call(name, args, locals) {
                     return ty;
@@ -878,17 +1012,23 @@ fn substitute_body_types(
                 substitute_expr_types(end, type_params, bindings);
                 substitute_body_types(body, type_params, bindings);
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                substitute_expr_types(iterable, type_params, bindings);
+                substitute_body_types(body, type_params, bindings);
+            }
             Stmt::While { cond, body } => {
                 substitute_expr_types(cond, type_params, bindings);
                 substitute_body_types(body, type_params, bindings);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 substitute_expr_types(scrutinee, type_params, bindings);
                 for arm in arms {
                     substitute_body_types(&mut arm.body, type_params, bindings);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 substitute_expr_types(target, type_params, bindings);
                 substitute_expr_types(expr, type_params, bindings);
             }
@@ -906,10 +1046,26 @@ fn substitute_expr_types(
         Expr::TraitConst { for_type, .. } => {
             *for_type = substitute_type(for_type, type_params, bindings);
         }
-        Expr::Unary { expr, .. } => substitute_expr_types(expr, type_params, bindings),
+        Expr::Unary { expr, .. } | Expr::Try(expr) => {
+            substitute_expr_types(expr, type_params, bindings)
+        }
         Expr::Binary { left, right, .. } => {
             substitute_expr_types(left, type_params, bindings);
             substitute_expr_types(right, type_params, bindings);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            substitute_expr_types(cond, type_params, bindings);
+            substitute_expr_types(then_value, type_params, bindings);
+            substitute_expr_types(else_value, type_params, bindings);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                substitute_expr_types(item, type_params, bindings);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {

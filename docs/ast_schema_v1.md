@@ -34,7 +34,13 @@ Item
   Data      // a carried text payload
   Blob      // a carried byte payload
   Note      // a remark on any node
+  Cell      // a notebook cell: prose, or code run in the file's session
 ```
+
+A `cell` item has an `id` (`@cell.<name>`), a `name`, and a `cell_kind`. A
+`markdown` cell carries its prose as `text`; a `code` cell carries `effects`
+and a `body` of statements whose ids end in `.stmt.<n>`, as a function's do.
+See [notebooks](notebooks.md).
 
 Every item carries a canonical `id` — `@function.total`, `@data.sales`,
 `@note.n1` — which is the address `fgx context`, `fgx map`, a semantic patch
@@ -196,7 +202,12 @@ return
 require
 if
 for
+for_each
+while
+match
 assign
+break
+continue
 expr
 asm
 ```
@@ -217,6 +228,13 @@ Loops additionally expose:
 ```text
 @function.name.stmt.N.loop
 ```
+
+A `for_each` statement walks a collection, `for x in xs:`, with `var`, an
+`iterable` child expression whose id ends in `.iterable`, and a `body`. The
+iterable is a `Vec[T]`, a fixed `[T; N]`, or a lent `&[T]`; it is evaluated
+once, before the first iteration, and the loop variable is bound to each
+element the way `xs[i]` would bind it. It is a statement of its own rather than
+an index loop, so the canonical form records what was written.
 
 Assembly statements additionally expose:
 
@@ -240,6 +258,11 @@ field
 index
 slice_range
 trait_const
+lambda
+array
+format_string
+try
+conditional
 ```
 
 Every expression has an `id` derived from the containing statement and expression
@@ -250,6 +273,35 @@ role:
 @function.mix_samples.stmt.2.cond.left
 @function.mix_samples.stmt.2.body.0.expr.arg.1
 ```
+
+An `array` expression is a list literal, `[a, b, c]`, with an `items` array of
+child expressions whose ids end in `.item.<n>`. Its type comes from context: a
+`Vec[T]` binding, a fixed `[T; N]` whose length must match, or a lent `&[T]`;
+with no context it is a `Vec[T]`. Adding it is additive under the compatibility
+rules: a reader that does not know the kind still parses the document.
+
+A `conditional` expression, `a if cond else b`, has `cond`, `then`, and `else`
+children whose ids end in `.cond`, `.then`, and `.else`.
+
+A `try` expression, `x?`, has one `expr` child whose id ends in `.expr`: the
+`Option` or `Result` whose payload it yields, or whose `None` or `Err` the
+enclosing function returns.
+
+A `format_string` expression, `f"total: {sum}"`, has a `texts` array of
+strings and a `values` array of child expressions whose ids end in
+`.value.<n>`. `texts` always has one more entry than `values` — the text before
+each value and the text after the last — so `f"{a}{b}"` has three empty texts.
+Braces in a text are the characters themselves; doubling them is only how the
+source spells them.
+
+A `call` expression has a `name` and an `args` array whose ids end in
+`.arg.<n>`. A call written in method form, `xs.push(x)`, is the same call as
+`push(xs, x)`: the receiver is `arg.0`, and the call additionally carries
+`"method": true` so that it prints back as written. A call written the other
+way carries no `method` field, so documents written before the field existed
+are unchanged. A call with a labelled argument carries `labels`, one entry per
+argument — the label, or `null` — and a call without one carries no `labels`
+field. A label names the parameter at its position; it never reorders `args`.
 
 An `index` expression has `base` and `index` children. A `slice_range`
 expression has `base`, `start`, and `end` children and represents a half-open

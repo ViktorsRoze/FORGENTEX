@@ -10,8 +10,12 @@ The run is the `release-artifacts` job in
 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). It builds
 `--release`, computes SHA-256 checksums, copies `fgx.exe` alone into an empty
 directory, and requires `dist-manifest`, `release-evidence --strict`, and
-`forgepack evidence --strict` to succeed there — a binary that needs anything
-from its build tree fails that step.
+`forgepack evidence --strict` to succeed there. It then hides the checkout's
+`stdlib/` and imports `core.math` from a fresh project, so a binary that needs
+anything from its build tree fails that step. Until 2026-10-18 it did not: the
+standard library was read from the build tree, and the checks passed anyway
+because they ran beside the checkout and imported nothing from `core`. The
+library is now compiled into the binary.
 
 0.1 verifies **one** host. Linux and macOS appear in the manifest as
 `source-build-unverified`: the compiler is dependency-free Rust and is expected

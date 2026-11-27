@@ -75,7 +75,7 @@ Background checks do not raise error popups; the explicit
 
 ## Tests
 
-`tools/vscode/forgentex/test` holds three Node suites, run from `cargo test`
+`tools/vscode/forgentex/test` holds four Node suites, run from `cargo test`
 via `vscode_extension_suites_pass` and skipped on hosts without Node:
 
 - `grammar-coverage.js` asserts every parser keyword is highlighted, every
@@ -88,12 +88,27 @@ via `vscode_extension_suites_pass` and skipped on hosts without Node:
   diagnostics, formatting, context-sensitive completion, the disabled mode,
   scratch-file cleanup, and the project filesystem view's tree, lenses, and blob
   previews.
+- `notebook-check.js` checks the notebook editor: every example file opens
+  and saves byte for byte through `fgx notebook cells`, prose cells show
+  without their headers and write back under them, tables become escaped HTML,
+  and, through a stubbed `vscode`, running a cell runs the real notebook and
+  shows its outputs, or the diagnostics that kept it from running.
 
 The suites resolve the newest of the release and debug builds rather than a fixed
 path. They previously used a stale release binary that predated `fgx fs`, which
 emptied the view and made section snippets fail to parse — a failure that looked
 like an extension bug and was not one. `tests/cli.rs` passes
 `CARGO_BIN_EXE_fgx`, so the Rust gate always tests the binary it just built.
+
+## Notebooks
+
+A `.fgx` file opens as a notebook through **Reopen Editor With… → Forgentex
+Notebook** ([notebooks](notebooks.md)). Every top-level item is a cell; prose
+cells render, and code cells and definitions stay editable. The extension asks
+`fgx notebook cells` where items start and only slices text, so it never
+parses the language itself. Running a cell runs `fgx notebook run --through`
+that cell on a scratch copy in a fresh, unpredictable temporary directory,
+which is removed afterwards.
 
 ## Project filesystem view
 

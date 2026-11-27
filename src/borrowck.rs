@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ast::{Expr, FunctionDecl, Item, Program, Stmt, StructDecl, Type};
-use crate::cfg::{build_cfg, liveness, Block, Cfg, Inst};
+use crate::cfg::{build_cfg, liveness, Block, Cfg, Inst, InstKind};
 use crate::diag::Diagnostic;
 use crate::lifetimes::analyze_contracts;
 
@@ -54,7 +54,7 @@ impl<'a> ProgramContext<'a> {
         for item in &program.items {
             match item {
                 // Data, blob, and note sections carry content, not behaviour.
-                Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+                Item::Const(_) | Item::Data(_) | Item::Blob(_) | Item::Note(_) | Item::Cell(_) => {}
                 Item::Function(function) => {
                     functions.insert(function.name.clone(), function);
                 }
@@ -88,6 +88,12 @@ impl<'a> ProgramContext<'a> {
 
     fn callee(&self, name: &str) -> Option<&'a FunctionDecl> {
         self.functions.get(name).copied()
+    }
+
+    /// A built-in from the table reads its arguments; a program's own
+    /// function of the same name is found first, and takes them by value.
+    fn reads_arguments(&self, name: &str) -> bool {
+        self.callee(name).is_none() && crate::builtins::lookup(name).is_some()
     }
 
     fn callee_mutates(&self, function: &FunctionDecl, param_index: usize) -> bool {
@@ -316,6 +322,17 @@ fn apply_inst(
     types: &HashMap<String, Type>,
     context: &ProgramContext,
 ) {
+    // A loop iteration binds its variable afresh, so whatever the previous
+    // pass did with the old value — moved it, aliased it — does not carry
+    // into this one. A for-each that consumes each element is not a move of
+    // the same value twice.
+    if matches!(inst.kind, InstKind::LoopIterate) {
+        for name in &inst.defs {
+            state.moved.remove(name);
+            state.places.remove(name);
+            state.parents.remove(name);
+        }
+    }
     let Some(source) = &inst.source else {
         return;
     };
@@ -327,7 +344,7 @@ fn apply_inst(
             }
             apply_binding(name, expr, state, types);
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             mark_value_moves(expr, state, types, context);
             if matches!(target, Expr::Var(name) if types.get(name).map(is_affine_function).unwrap_or(false))
             {
@@ -398,10 +415,17 @@ fn mark_value_moves(
         return;
     }
     match expr {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             mark_affine_call(name, state, types);
             for arg in args {
-                mark_value_moves(arg, state, types, context);
+                // `clone` reads its argument to copy it, and a built-in reads
+                // what it is given, as the staged checker has it; every other
+                // call takes its arguments by value.
+                if name == "clone" || context.reads_arguments(name) {
+                    mark_call_moves_only(arg, state, types, context);
+                } else {
+                    mark_value_moves(arg, state, types, context);
+                }
             }
         }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
@@ -436,10 +460,17 @@ fn mark_call_moves_only(
     context: &ProgramContext,
 ) {
     match expr {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             mark_affine_call(name, state, types);
             for arg in args {
-                mark_value_moves(arg, state, types, context);
+                // `clone` reads its argument to copy it, and a built-in reads
+                // what it is given, as the staged checker has it; every other
+                // call takes its arguments by value.
+                if name == "clone" || context.reads_arguments(name) {
+                    mark_call_moves_only(arg, state, types, context);
+                } else {
+                    mark_value_moves(arg, state, types, context);
+                }
             }
         }
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
@@ -537,10 +568,26 @@ fn collect_expr_var_names(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Var(name) => {
             out.insert(name.clone());
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_expr_var_names(expr, out),
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
+            collect_expr_var_names(expr, out)
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr_var_names(left, out);
             collect_expr_var_names(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_var_names(cond, out);
+            collect_expr_var_names(then_value, out);
+            collect_expr_var_names(else_value, out);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_expr_var_names(item, out);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {
@@ -590,7 +637,7 @@ impl<'a> FunctionChecker<'a> {
                 );
                 self.check_calls(inst, expr, state, live_after);
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 let affine = matches!(target, Expr::Var(name) if self.types.get(name).map(is_affine_function).unwrap_or(false));
                 self.check_reads(inst, expr, state, affine);
                 self.check_calls(inst, expr, state, live_after);
@@ -630,7 +677,7 @@ impl<'a> FunctionChecker<'a> {
                 self.check_reads(inst, left, state, false);
                 self.check_reads(inst, right, state, false);
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 if state
                     .moved
                     .get(name)
@@ -717,7 +764,7 @@ impl<'a> FunctionChecker<'a> {
         live_after: &BTreeSet<String>,
     ) {
         match expr {
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 for arg in args {
                     self.check_calls(inst, arg, state, live_after);
                 }
@@ -898,8 +945,34 @@ fn collect_body_types(body: &[Stmt], context: &ProgramContext, types: &mut HashM
                 collect_body_types(then_body, context, types);
                 collect_body_types(else_body, context, types);
             }
-            Stmt::For { var, body, .. } => {
-                types.insert(var.clone(), Type::Primitive("usize".to_string()));
+            Stmt::For {
+                var, var_ty, body, ..
+            } => {
+                types.insert(var.clone(), Type::loop_counter(var_ty.as_ref()));
+                collect_body_types(body, context, types);
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                // An element type the walk cannot see must not leave an outer
+                // binding's type behind for the loop variable. A list's key is
+                // its position; a map's key and value are the map's.
+                let entry =
+                    infer_expr_type(iterable, context, types).and_then(|ty| ty.loop_entry_types());
+                let (key_ty, element) = match entry {
+                    Some((key_ty, element)) => (Some(key_ty), Some(element)),
+                    None => (None, None),
+                };
+                let named = key.as_ref().map(|key| (key, key_ty));
+                for (name, ty) in named.into_iter().chain([(var, element)]) {
+                    match ty {
+                        Some(ty) => types.insert(name.clone(), ty),
+                        None => types.remove(name),
+                    };
+                }
                 collect_body_types(body, context, types);
             }
             _ => {}
@@ -946,8 +1019,10 @@ fn is_owned_struct(ty: &Type, context: &ProgramContext<'_>) -> bool {
         || matches!(
         ty,
         Type::Named(name)
-            if !matches!(name.as_str(), "WakeToken" | "AsyncClock" | "IntervalTimer")
-                || context.structs.contains_key(name)
+            if (!matches!(name.as_str(), "WakeToken" | "AsyncClock" | "IntervalTimer")
+                || context.structs.contains_key(name))
+                // A `@copy` struct is copied where it is used, never moved.
+                && !context.structs.get(name).is_some_and(|decl| decl.is_copy())
         )
 }
 

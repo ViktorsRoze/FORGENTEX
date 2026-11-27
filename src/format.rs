@@ -1,16 +1,18 @@
 use crate::ast::{
     AsmBlock, Attribute, BlobPayload, BlobSection, Capsule, CapsuleBinding, CapsuleFixture,
-    DataSection, EnumDecl, Expr, FunctionDecl, Item, NoteNode, PipelineDecl, Program, SectionMeta,
-    ShareDecl, Stmt, StructDecl, TestDecl, TestExpectation, TraitDecl, TraitImplDecl,
+    CellBody, CellDecl, ConstDecl, DataSection, EnumDecl, Expr, FunctionDecl, Item, NoteNode,
+    PipelineDecl, Program, SectionMeta, ShareDecl, Stmt, StructDecl, TestDecl, TestExpectation,
+    TraitDecl, TraitImplDecl,
 };
 
 pub fn format_human(program: &Program) -> String {
     let mut out = String::new();
     for (idx, item) in program.items.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");
         }
         match item {
+            Item::Const(decl) => format_const(&mut out, decl, false),
             Item::Struct(decl) => format_struct_human(&mut out, decl),
             Item::Enum(decl) => format_enum_human(&mut out, decl),
             Item::Trait(decl) => format_trait_human(&mut out, decl),
@@ -23,6 +25,7 @@ pub fn format_human(program: &Program) -> String {
             Item::Data(section) => format_data_human(&mut out, section),
             Item::Blob(section) => format_blob_human(&mut out, section),
             Item::Note(note) => format_note_human(&mut out, note),
+            Item::Cell(cell) => format_cell_human(&mut out, cell),
         }
     }
     finish_document(out)
@@ -31,10 +34,11 @@ pub fn format_human(program: &Program) -> String {
 pub fn format_agent(program: &Program) -> String {
     let mut out = String::new();
     for (idx, item) in program.items.iter().enumerate() {
-        if idx > 0 {
+        if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");
         }
         match item {
+            Item::Const(decl) => format_const(&mut out, decl, true),
             Item::Struct(decl) => format_struct_agent(&mut out, decl),
             Item::Enum(decl) => format_enum_agent(&mut out, decl),
             Item::Trait(decl) => format_trait_agent(&mut out, decl),
@@ -47,6 +51,7 @@ pub fn format_agent(program: &Program) -> String {
             Item::Data(section) => format_data_agent(&mut out, section),
             Item::Blob(section) => format_blob_agent(&mut out, section),
             Item::Note(note) => format_note_agent(&mut out, note),
+            Item::Cell(cell) => format_cell_agent(&mut out, cell),
         }
     }
     // Render high-frequency builtins with their short two-letter aliases.
@@ -300,6 +305,53 @@ fn format_effects_human(effects: &[String]) -> String {
     }
 }
 
+/// The pattern, the body, and the `else` of a match written `if let`: two
+/// arms, the second `_`. A match of any other shape prints as a match.
+fn if_let_parts(stmt: &Stmt) -> Option<(&crate::ast::Pattern, &[Stmt], &[Stmt])> {
+    match stmt {
+        Stmt::Match {
+            arms, if_let: true, ..
+        } => match arms.as_slice() {
+            [first, second] if matches!(second.pattern, crate::ast::Pattern::Wildcard) => {
+                Some((&first.pattern, &first.body, &second.body))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A statement's whole value in `.fgx`: a string of several lines as a text
+/// block, its lines one level deeper than the statement, and anything else as
+/// `format_expr` writes it. Only text a block can hold exactly is written as
+/// one: no `"""`, no tab, no other control character but the newline.
+fn format_value_human(expr: &Expr, level: usize) -> String {
+    let Expr::String(text) = expr else {
+        return format_expr(expr);
+    };
+    let fits = text.contains('\n')
+        && !text.contains("\"\"\"")
+        && !text.chars().any(|ch| ch.is_control() && ch != '\n')
+        && !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("\"\"\""));
+    if !fits {
+        return format_expr(expr);
+    }
+    let pad = "    ".repeat(level + 1);
+    let mut block = String::from("\"\"\"\n");
+    for line in text.split('\n') {
+        if !line.is_empty() {
+            block.push_str(&pad);
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    block.push_str(&pad);
+    block.push_str("\"\"\"");
+    block
+}
+
 fn format_stmts_human(out: &mut String, body: &[Stmt], level: usize) {
     for stmt in body {
         let pad = "    ".repeat(level);
@@ -309,14 +361,20 @@ fn format_stmts_human(out: &mut String, body: &[Stmt], level: usize) {
                     out.push_str(&format!(
                         "{pad}let {name}: {} = {}\n",
                         ty.to_human(),
-                        format_expr(expr)
+                        format_value_human(expr, level)
                     ));
                 } else {
-                    out.push_str(&format!("{pad}let {name} = {}\n", format_expr(expr)));
+                    out.push_str(&format!(
+                        "{pad}let {name} = {}\n",
+                        format_value_human(expr, level)
+                    ));
                 }
             }
             Stmt::Return(Some(expr)) => {
-                out.push_str(&format!("{pad}return {}\n", format_expr(expr)));
+                out.push_str(&format!(
+                    "{pad}return {}\n",
+                    format_value_human(expr, level)
+                ));
             }
             Stmt::Return(None) => {
                 out.push_str(&format!("{pad}return\n"));
@@ -357,22 +415,55 @@ fn format_stmts_human(out: &mut String, body: &[Stmt], level: usize) {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
             } => {
+                let counter = match var_ty {
+                    Some(ty) => format!("{var}: {}", ty.to_human()),
+                    None => var.clone(),
+                };
                 out.push_str(&format!(
-                    "{pad}for {var} in {} .. {}:\n",
+                    "{pad}for {counter} in {} .. {}:\n",
                     format_expr(start),
                     format_expr(end)
                 ));
+                format_stmts_human(out, body, level + 1);
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                let names = match key {
+                    Some(key) => format!("{key}, {var}"),
+                    None => var.clone(),
+                };
+                out.push_str(&format!("{pad}for {names} in {}:\n", format_expr(iterable)));
                 format_stmts_human(out, body, level + 1);
             }
             Stmt::While { cond, body } => {
                 out.push_str(&format!("{pad}while {}:\n", format_expr(cond)));
                 format_stmts_human(out, body, level + 1);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if let Some((pattern, then_body, else_body)) = if_let_parts(stmt) {
+                    out.push_str(&format!(
+                        "{pad}if let {} = {}:\n",
+                        crate::ast::pattern_to_string(pattern),
+                        format_expr(scrutinee)
+                    ));
+                    format_stmts_human(out, then_body, level + 1);
+                    if !else_body.is_empty() {
+                        out.push_str(&format!("{pad}else:\n"));
+                        format_stmts_human(out, else_body, level + 1);
+                    }
+                    continue;
+                }
                 out.push_str(&format!("{pad}match {}:\n", format_expr(scrutinee)));
                 let arm_pad = "    ".repeat(level + 1);
                 for arm in arms {
@@ -383,15 +474,33 @@ fn format_stmts_human(out: &mut String, body: &[Stmt], level: usize) {
                     format_stmts_human(out, &arm.body, level + 2);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
+                let (op, value) = compound_parts(stmt).unwrap_or(("", expr));
                 out.push_str(&format!(
-                    "{pad}{} = {}\n",
+                    "{pad}{} {op}= {}\n",
                     format_expr(target),
-                    format_expr(expr)
+                    format_expr(value)
                 ));
             }
             Stmt::Expr(expr) => {
-                out.push_str(&format!("{pad}{}\n", format_expr(expr)));
+                // A call whose one argument is text of several lines takes a
+                // text block, `println("""` ... `""")`.
+                let text_call = match expr {
+                    Expr::Call {
+                        name,
+                        args,
+                        method: false,
+                        labels,
+                    } if labels.is_empty() && matches!(args.as_slice(), [Expr::String(_)]) => {
+                        let block = format_value_human(&args[0], level);
+                        block
+                            .starts_with("\"\"\"")
+                            .then(|| format!("{name}({block})"))
+                    }
+                    _ => None,
+                };
+                let shown = text_call.unwrap_or_else(|| format_expr(expr));
+                out.push_str(&format!("{pad}{shown}\n"));
             }
             Stmt::Asm(asm) => {
                 format_asm_human(out, asm, level);
@@ -490,6 +599,36 @@ fn format_test_agent(out: &mut String, test: &TestDecl) {
         }
     }
     out.push_str("}\n");
+}
+
+/// Consts declared one after another are one block, with no blank lines
+/// between them.
+fn consts_in_a_row(program: &Program, idx: usize) -> bool {
+    matches!(
+        (&program.items[idx - 1], &program.items[idx]),
+        (Item::Const(_), Item::Const(_))
+    )
+}
+
+/// `const LIMIT: i64 = 10` in `.fgx`, `CONST LIMIT i64 = 10` in `.fgai`.
+fn format_const(out: &mut String, decl: &ConstDecl, agent: bool) {
+    if agent {
+        format_attrs_agent(out, &decl.attrs);
+        out.push_str(&format!(
+            "CONST {} {} = {}\n",
+            decl.name,
+            decl.ty.to_agent(),
+            format_expr(&decl.expr)
+        ));
+    } else {
+        format_attrs_human(out, &decl.attrs, 0);
+        out.push_str(&format!(
+            "const {}: {} = {}\n",
+            decl.name,
+            decl.ty.to_human(),
+            format_expr(&decl.expr)
+        ));
+    }
 }
 
 fn format_share_human(out: &mut String, share: &ShareDecl) {
@@ -733,15 +872,41 @@ fn format_stmts_agent(out: &mut String, body: &[Stmt], level: usize) {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
             } => {
+                let counter = match var_ty {
+                    Some(ty) => format!("{var}:{}", ty.to_agent()),
+                    None => var.clone(),
+                };
+                // The start is one word, so one with a space in it is
+                // parenthesized: `FOR i (a + 1) n {`.
+                let start = format_expr(start);
+                let start = if start.contains(char::is_whitespace) {
+                    format!("({start})")
+                } else {
+                    start
+                };
                 out.push_str(&format!(
-                    "{pad}FOR {var} {} {} {{\n",
-                    format_expr(start),
+                    "{pad}FOR {counter} {start} {} {{\n",
                     format_expr(end)
                 ));
+                format_stmts_agent(out, body, level + 1);
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                let names = match key {
+                    Some(key) => format!("{key},{var}"),
+                    None => var.clone(),
+                };
+                out.push_str(&format!("{pad}FE {names} {} {{\n", format_expr(iterable)));
                 format_stmts_agent(out, body, level + 1);
                 out.push_str(&format!("{pad}}}\n"));
             }
@@ -751,7 +916,24 @@ fn format_stmts_agent(out: &mut String, body: &[Stmt], level: usize) {
                 format_stmts_agent(out, body, level + 1);
                 out.push_str(&format!("{pad}}}\n"));
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match { scrutinee, .. } if if_let_parts(stmt).is_some() => {
+                let (pattern, then_body, else_body) = if_let_parts(stmt).expect("checked");
+                out.push_str(&format!(
+                    "{pad}IF LET {} = {} {{\n",
+                    crate::ast::pattern_to_string(pattern),
+                    format_expr(scrutinee)
+                ));
+                format_stmts_agent(out, then_body, level + 1);
+                out.push_str(&format!("{pad}}}\n"));
+                if !else_body.is_empty() {
+                    out.push_str(&format!("{pad}EL {{\n"));
+                    format_stmts_agent(out, else_body, level + 1);
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 // Dense agent keyword: MT = match; each arm is `<pat> => { … }`.
                 out.push_str(&format!("{pad}MT {} {{\n", format_expr(scrutinee)));
                 let arm_pad = "  ".repeat(level + 1);
@@ -765,11 +947,12 @@ fn format_stmts_agent(out: &mut String, body: &[Stmt], level: usize) {
                 }
                 out.push_str(&format!("{pad}}}\n"));
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
+                let (op, value) = compound_parts(stmt).unwrap_or(("", expr));
                 out.push_str(&format!(
-                    "{pad}SET {} = {}\n",
+                    "{pad}SET {} {op}= {}\n",
                     format_expr(target),
-                    format_expr(expr)
+                    format_expr(value)
                 ));
             }
             Stmt::Expr(expr) => out.push_str(&format!("{pad}{}\n", format_expr(expr))),
@@ -804,16 +987,28 @@ pub fn format_expr(expr: &Expr) -> String {
     format_expr_prec(expr, 0)
 }
 
+/// The keys and values of a call that a map literal writes,
+/// `map_of([k, ...], [v, ...])` with lists of one length.
+fn map_literal<'e>(
+    name: &str,
+    args: &'e [Expr],
+    method: bool,
+    labels: &[Option<String>],
+) -> Option<(&'e [Expr], &'e [Expr])> {
+    match args {
+        [Expr::Array(keys), Expr::Array(values)]
+            if name == "map_of" && !method && labels.is_empty() && keys.len() == values.len() =>
+        {
+            Some((keys, values))
+        }
+        _ => None,
+    }
+}
+
 fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
     match expr {
         Expr::Int(value) => value.to_string(),
-        Expr::Float(value) => {
-            let mut text = value.to_string();
-            if !text.contains('.') {
-                text.push_str(".0");
-            }
-            text
-        }
+        Expr::Float(value) => float_text(*value),
         Expr::Bool(value) => value.to_string(),
         Expr::String(value) => quoted_string(value),
         Expr::Var(name) => name.clone(),
@@ -824,16 +1019,28 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
         } => format!("{trait_name}::{name}[{}]", for_type.to_agent()),
         // A closure (lang.4). One rendering on both syntax surfaces: brackets
         // and the pipe form are already dense, and parse_expr is shared.
-        Expr::Lambda { params, body } => format!(
-            "|{}| {}",
-            params
-                .iter()
-                .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
-                .collect::<Vec<_>>()
-                .join(", "),
-            format_expr_prec(body, 0)
-        ),
-        Expr::Unary { op, expr } => format!("{}{}", op, format_expr_prec(expr, 10)),
+        // A closure's body runs to the end of the expression, so as an operand
+        // it is parenthesized; printed bare it would swallow what follows.
+        Expr::Lambda { params, body } => {
+            let text = format!(
+                "|{}| {}",
+                params
+                    .iter()
+                    .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                format_expr_prec(body, 0)
+            );
+            if parent_prec > 0 {
+                format!("({text})")
+            } else {
+                text
+            }
+        }
+        Expr::Unary { op, expr } => {
+            format!("{}{}", op, format_expr_prec(expr, PREFIX_PRECEDENCE))
+        }
+        Expr::Try(expr) => format!("{}?", format_postfix_base(expr)),
         Expr::Binary { op, left, right } => {
             let prec = expr_precedence(expr);
             let text = format!(
@@ -848,59 +1055,146 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
                 text
             }
         }
-        Expr::Call { name, args } => {
-            let args = args.iter().map(format_expr).collect::<Vec<_>>().join(", ");
-            format!("{name}({args})")
+        // The loosest-binding expression, so parenthesized as any operand. Its
+        // value and condition cannot be bare conditionals; its else side can, and
+        // nests to the right as it parses.
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            let text = format!(
+                "{} if {} else {}",
+                format_expr_prec(then_value, 1),
+                format_expr_prec(cond, 1),
+                format_expr_prec(else_value, 0)
+            );
+            if parent_prec > 0 {
+                format!("({text})")
+            } else {
+                text
+            }
         }
+        Expr::Array(items) => format!(
+            "[{}]",
+            items.iter().map(format_expr).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::FormatString {
+            texts,
+            values,
+            specs,
+        } => crate::ast::format_string_source(texts, values, specs, format_expr),
+        Expr::Call {
+            name,
+            args,
+            method,
+            labels,
+        } => match args.split_first() {
+            // `None` holds nothing, so it is written without parentheses.
+            None if name == "None" && !*method => name.clone(),
+            // `map_of` of two list literals of one length is a map literal.
+            _ if map_literal(name, args, *method, labels).is_some() => {
+                let (keys, values) = map_literal(name, args, *method, labels).expect("checked");
+                let entries = keys
+                    .iter()
+                    .zip(values)
+                    .map(|(key, value)| format!("{}: {}", format_expr(key), format_expr(value)))
+                    .collect::<Vec<_>>();
+                format!("{{{}}}", entries.join(", "))
+            }
+            Some((receiver, rest)) if *method => format!(
+                "{}.{name}({})",
+                format_postfix_base(receiver),
+                crate::ast::spell_call_args(rest, labels.get(1..).unwrap_or(&[]), format_expr)
+            ),
+            _ => format!(
+                "{name}({})",
+                crate::ast::spell_call_args(args, labels, format_expr)
+            ),
+        },
         Expr::Cast { ty, expr } => format!("{}({})", ty.to_agent(), format_expr(expr)),
-        Expr::Field { base, field } => format!("{}.{}", format_expr_prec(base, 11), field),
+        Expr::Field { base, field } => format!("{}.{}", format_postfix_base(base), field),
         Expr::Index { base, index } => {
-            format!("{}[{}]", format_expr_prec(base, 11), format_expr(index))
+            format!("{}[{}]", format_postfix_base(base), format_expr(index))
         }
         Expr::SliceRange { base, start, end } => format!(
             "{}[{} .. {}]",
-            format_expr_prec(base, 11),
+            format_postfix_base(base),
             format_expr(start),
             format_expr(end)
         ),
     }
 }
 
+/// The operand of a postfix — `.field`, `[i]`, `.name(..)` — which binds
+/// tighter than every prefix and infix operator, so an operand built from one
+/// is parenthesized: `(-x).abs()` is not `-x.abs()`. A number is too, since
+/// `3.abs()` would read as the start of a float.
+fn format_postfix_base(base: &Expr) -> String {
+    match base {
+        Expr::Unary { .. } | Expr::Lambda { .. } | Expr::Int(_) | Expr::Float(_) => {
+            format!("({})", format_expr(base))
+        }
+        _ => format_expr_prec(base, POSTFIX_PRECEDENCE),
+    }
+}
+
+/// The operator and the value a compound assignment was written with:
+/// `("+", 1)` for `x += 1`. `None` for a plain assignment.
+pub(crate) fn compound_parts(stmt: &Stmt) -> Option<(&str, &Expr)> {
+    match stmt {
+        Stmt::Assign {
+            expr: Expr::Binary { op, right, .. },
+            compound: true,
+            ..
+        } => Some((op, right)),
+        _ => None,
+    }
+}
+
+const PREFIX_PRECEDENCE: u8 = 11;
+const POSTFIX_PRECEDENCE: u8 = 12;
+
 fn expr_precedence(expr: &Expr) -> u8 {
     match expr {
+        // The parser's table: xor sits between or and and, as in C and Rust.
         Expr::Binary { op, .. } => match op.as_str() {
             "||" => 1,
             "&&" => 2,
             "==" | "!=" => 3,
             "<" | ">" | "<=" | ">=" => 4,
             "|" => 5,
-            "&" => 6,
-            "<<" | ">>" => 7,
-            "+" | "-" => 8,
-            "*" | "/" | "%" => 9,
+            "^" => 6,
+            "&" => 7,
+            "<<" | ">>" => 8,
+            "+" | "-" => 9,
+            "*" | "/" | "%" => 10,
             _ => 0,
         },
-        Expr::Unary { .. } => 10,
+        Expr::Unary { .. } => PREFIX_PRECEDENCE,
         Expr::Call { .. }
         | Expr::Cast { .. }
         | Expr::Field { .. }
         | Expr::Index { .. }
-        | Expr::SliceRange { .. } => 11,
-        _ => 12,
+        | Expr::SliceRange { .. } => POSTFIX_PRECEDENCE,
+        _ => POSTFIX_PRECEDENCE + 1,
     }
+}
+
+/// A float as its literal is written: `2.0`, not `2`. A format string shows a
+/// float the same way, so the text a program prints reads back as the value.
+pub(crate) fn float_text(value: f64) -> String {
+    let mut text = value.to_string();
+    if value.is_finite() && !text.contains('.') {
+        text.push_str(".0");
+    }
+    text
 }
 
 fn quoted_string(value: &str) -> String {
     let mut out = String::from("\"");
     for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
+        crate::ast::push_escaped_char(&mut out, ch);
     }
     out.push('"');
     out
@@ -1011,6 +1305,62 @@ fn format_verbatim_agent(out: &mut String, label: &str, lines: &[String]) {
     for line in lines {
         out.push_str(line);
         out.push('\n');
+    }
+}
+
+/// One cell as `fgx fmt` writes it, for showing a cell's source on its own.
+pub(crate) fn format_cell_source(cell: &CellDecl) -> String {
+    let mut out = String::new();
+    format_cell_human(&mut out, cell);
+    out
+}
+
+/// `cell <name> markdown:` with the prose indented, or `cell <name>
+/// effects [...]:` with statements, as a function body is written.
+fn format_cell_human(out: &mut String, cell: &CellDecl) {
+    format_attrs_human(out, &cell.attrs, 0);
+    match &cell.body {
+        CellBody::Markdown(lines) => {
+            out.push_str(&format!("cell {} markdown:\n", cell.name));
+            for line in lines {
+                if !line.is_empty() {
+                    out.push_str("    ");
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+        }
+        CellBody::Code { effects, body } => {
+            let effects = if effects.is_empty() {
+                String::new()
+            } else {
+                format!(" effects [{}]", effects.join(", "))
+            };
+            out.push_str(&format!("cell {}{effects}:\n", cell.name));
+            format_stmts_human(out, body, 1);
+        }
+    }
+}
+
+/// `CELL <name> effects[...] { ... }`, or `MDCELL <name>` with a counted body,
+/// as a data section carries its payload.
+fn format_cell_agent(out: &mut String, cell: &CellDecl) {
+    format_attrs_agent(out, &cell.attrs);
+    match &cell.body {
+        CellBody::Markdown(lines) => {
+            out.push_str(&format!("MDCELL {}\n", cell.name));
+            format_verbatim_agent(out, "BODY", lines);
+            out.push_str("ENDCELL");
+        }
+        CellBody::Code { effects, body } => {
+            out.push_str(&format!(
+                "CELL {}{} {{\n",
+                cell.name,
+                format_effects_agent(effects)
+            ));
+            format_stmts_agent(out, body, 1);
+            out.push_str("}\n");
+        }
     }
 }
 

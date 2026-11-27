@@ -246,14 +246,19 @@ fn stmt_has_float(stmt: &Stmt, program: &Program) -> bool {
                 || expr_has_float(end, program)
                 || body_has_float(body, program)
         }
+        Stmt::ForEach { iterable, body, .. } => {
+            expr_has_float(iterable, program) || body_has_float(body, program)
+        }
         Stmt::While { cond, body } => {
             expr_has_float(cond, program) || body_has_float(body, program)
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             expr_has_float(scrutinee, program)
                 || arms.iter().any(|arm| body_has_float(&arm.body, program))
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             expr_has_float(target, program) || expr_has_float(expr, program)
         }
         Stmt::Asm(_) | Stmt::Break | Stmt::Continue => false,
@@ -272,11 +277,23 @@ fn expr_has_float(expr: &Expr, program: &Program) -> bool {
         }
         Expr::Float(_) => true,
         Expr::Cast { ty, expr } => type_has_float(ty, program) || expr_has_float(expr, program),
-        Expr::Unary { expr, .. } => expr_has_float(expr, program),
+        Expr::Unary { expr, .. } | Expr::Try(expr) => expr_has_float(expr, program),
         Expr::Binary { left, right, .. } => {
             expr_has_float(left, program) || expr_has_float(right, program)
         }
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            expr_has_float(cond, program)
+                || expr_has_float(then_value, program)
+                || expr_has_float(else_value, program)
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            items.iter().any(|item| expr_has_float(item, program))
+        }
+        Expr::Call { name, args, .. } => {
             // A call to a function defined in this program is an edge in the
             // call graph and is judged there. A call to anything else is an
             // intrinsic, judged by the contract it declares.
@@ -331,17 +348,23 @@ fn collect_calls_stmt(stmt: &Stmt, out: &mut Vec<String>) {
             collect_calls_expr(end, out);
             collect_calls(body, out);
         }
+        Stmt::ForEach { iterable, body, .. } => {
+            collect_calls_expr(iterable, out);
+            collect_calls(body, out);
+        }
         Stmt::While { cond, body } => {
             collect_calls_expr(cond, out);
             collect_calls(body, out);
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             collect_calls_expr(scrutinee, out);
             for arm in arms {
                 collect_calls(&arm.body, out);
             }
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             collect_calls_expr(target, out);
             collect_calls_expr(expr, out);
         }
@@ -351,7 +374,12 @@ fn collect_calls_stmt(stmt: &Stmt, out: &mut Vec<String>) {
 
 fn collect_calls_expr(expr: &Expr, out: &mut Vec<String>) {
     match expr {
-        Expr::Call { name, args } => {
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_calls_expr(item, out);
+            }
+        }
+        Expr::Call { name, args, .. } => {
             out.push(name.clone());
             for arg in args {
                 collect_calls_expr(arg, out);
@@ -362,12 +390,22 @@ fn collect_calls_expr(expr: &Expr, out: &mut Vec<String>) {
         // can only reject an `@exact` function that mentions inexact code.
         Expr::Var(name) => out.push(name.clone()),
         Expr::Lambda { body, .. } => collect_calls_expr(body, out),
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Field { base: expr, .. } => {
-            collect_calls_expr(expr, out)
-        }
+        Expr::Cast { expr, .. }
+        | Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Field { base: expr, .. } => collect_calls_expr(expr, out),
         Expr::Binary { left, right, .. } => {
             collect_calls_expr(left, out);
             collect_calls_expr(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_calls_expr(cond, out);
+            collect_calls_expr(then_value, out);
+            collect_calls_expr(else_value, out);
         }
         Expr::Index { base, index } => {
             collect_calls_expr(base, out);

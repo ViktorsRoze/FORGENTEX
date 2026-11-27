@@ -341,7 +341,9 @@ come from not sending irrelevant code in the first place.
 
 | Mechanism | What the agent receives | Current measured signal |
 |---|---|---:|
-| `.fgai` agent view | A compact form of the same program | **Not a general saving.** Measured with real BPE (`cl100k_base`, `o200k_base`): 13–15% smaller on small declaration-heavy files, up to ~7% *larger* on body-heavy ones, ~1% larger across the sample. The heuristic estimator had reported a saving on every file |
+| `.fgai` agent view | A compact form of the same program | **Not a general saving.** Measured with real BPE (`cl100k_base`, `o200k_base`) over all 175 examples: 1.0–1.4% smaller overall, smaller in 122 files and larger in 37; an earlier eight-file sample was ~1% larger. Almost every keyword costs one token however it is spelled. The heuristic estimator had reported a saving on every file |
+| `fgx read --session` | The file once, then only the items that changed, exactly as on disk | **Measured:** three re-reads after small edits cost 666 tokens instead of 1,640 in `examples/agent/triage.fgx`, and 485 instead of 1,838 in the example notebook (`o200k_base`) |
+| Diagnostics as lines | `code node: message (expected …, found …)` instead of a JSON report, in `check` and every refusal | **Measured:** 885 → 284 tokens (`o200k_base`) over fourteen typical mistakes |
 | Lossless compact rendering | The smallest reversible file representation found by the benchmark | Heuristic only (0.82–0.91× human); not yet measured with a real tokenizer |
 | Map + context + semantic patch | Relevant symbols and a small edit instead of a whole-file rewrite | **Not shown to beat a competent agent.** A cost model (not a measured task): far cheaper than re-sending the whole file each edit, but 0.94–1.83× the cost of reading the file once and sending small text patches, on single files |
 | Capsule boundary cards | Types, effects, capabilities, and hashes without repeatedly loading the foreign body | About **3.1× smaller** than the C body and **6.8× smaller** than the Java body in current toy cases |
@@ -552,6 +554,13 @@ cargo run --bin fgx -- ast examples/hello.fgx --json
 cargo run --bin fgx -- check examples/hello.fgx --json
 ```
 
+Run a program: a file with a `main`, connected to the console, whose return
+value is the exit status.
+
+```powershell
+"alpha`nbeta" | fgx run examples/programs/number_lines.fgx -- "> "
+```
+
 Scaffold your own runnable application and run it without editing anything:
 
 ```powershell
@@ -655,7 +664,9 @@ Argument notation used below:
 
 | Command | Purpose |
 |---|---|
-| `fgx run <file> [--entry <function> --json-input <file> --backend interp]` | Execute a Forgentex function with the interpreter, optionally selecting an entry point and JSON input. |
+| `fgx run <file> [--live …] [--seed N] [-- <argument>…]` | Run the program's `main`, connected to standard input, output, and error; what `main` returns is the exit status. See [running a program](docs/programs.md). |
+| `fgx run <file> --entry <function> [--json-input <file>] [--backend interp]` | Call one function with JSON arguments and print its result, final bindings, and anything it printed as JSON. |
+| `fgx builtins [<filter>] [--json]` | List the built-in functions with their headers (types, bounds, effects) and what each does, from the table the checker reads. |
 | `fgx app-run <project> [--arg <v>]... [--json]` | Run a manifest-backed `hosted_io` function or source-declared governed `pipeline` after compatibility and supply-chain checks. Hosted apps provide scoped bounded file operations; pipeline apps add aggregate compute/memory limits, native artifact verification, and host-controlled no-clobber publication. Reports use the runtime-specific versioned schema; pre-dispatch JSON failures use `forgentex.application_error.v1`. See [the application runtime contract](docs/application_runtime.md). |
 | `fgx forgepack build <spec> <output> [--json]` | Build a byte-deterministic v1 archive from bounded, spec-relative sources and publish it atomically without replacing an existing file. |
 | `fgx forgepack extract <archive> <directory> [--json]` | Verify the complete archive, preflight every destination, and atomically create files beneath an existing explicit output root without clobbering. |
@@ -726,6 +737,7 @@ Argument notation used below:
 | `fgx codebook build\|check\|measure\|stats\|encode\|decode [project\|input] [--codebook <file>] [--previous <file>] [--out <file>] [--budget <n>] [--cryptic] [--force-codebook] [--json]` | Build, evolve, and audit a semantic project tier containing identifiers, naming morphology, type/effect shapes, exact AST patterns, and one-/two-slot atomic expression/statement templates. Stable lineage and never-larger exchange rules apply. |
 | `fgx map <dir> --out <file> [--include-targets]` | Build a structural symbol map for a directory. |
 | `fgx map --project [path] --out <file> [--include-targets] [--codebook <file>] [--force-codebook]` | Build a structural project map. A current codebook is applied only when the complete `#FGCB` payload is strictly smaller; the write receipt reports both candidate costs. Force mode exists for diagnostics/round-trip tests. |
+| `fgx read <file> [--session <state>] [--fresh]` | Print a file exactly as on disk; with a session, later reads print only the items changed since that session last read it and name the rest. `--fresh` starts over. |
 | `fgx get <symbol> --from <dir> --deps types` | Retrieve one symbol and its required type context. |
 | `fgx context <symbol> --deps types,effects,tests [--max-tokens <n>] [--since <context.json>] [--codebook <file>] [--force-codebook] [--out <context.json>] [--project <path>] [--json]` | Build or persist focused context. A current codebook is selected only when final JSON is strictly smaller; otherwise the exact ordinary plain packet is returned. `codebook_ref` presence identifies application. Effects remain explicit. |
 | `fgx patch <source> <patch> --review\|--check-only\|--emit-review-json [--project <path>] [--codebook <file>]` | Review or validate a plain or artifact-bound codebook patch. Encoded transport is decoded only after current-corpus and header identity checks, then follows the ordinary semantic patch path. |

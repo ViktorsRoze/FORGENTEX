@@ -79,10 +79,13 @@ unless the operator passes `--trusted`, which records the waived declarations in
 a receipt. A capsule cannot grant itself trust.
 
 **The token-efficiency claim is smaller than it looks.** Measured with a real
-BPE tokenizer, the dense agent surface is about **1% larger** than the readable
-one across the sample — not the 3–14% smaller that character-count heuristics
-suggested. `token-report` now labels every heuristic ratio and takes
-`--bpe-command` for real counts. See
+BPE tokenizer, the dense agent surface is within about 1% of the readable one:
+1.0–1.4% smaller across all 175 examples, and about 1% larger in an earlier
+eight-file sample — not the 3–14% smaller that character-count heuristics
+suggested. Short keywords are not why: almost every keyword costs one token
+however it is spelled. `token-report` labels every heuristic ratio and takes
+`--bpe-command` for real counts, and CI keeps the agent view from growing
+against a measured baseline. See
 [token_efficiency_findings.md](token_efficiency_findings.md).
 
 **Semantic patching beats whole-file resend, not a good text patch.** Against a

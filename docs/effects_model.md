@@ -40,6 +40,9 @@ Stable v1 effect names:
 alloc
 io.read
 io.write
+clock.read
+env.read
+random
 fs.read
 fs.write
 network.connect
@@ -191,6 +194,21 @@ that call `core.fs` APIs must declare `fs.read` or `fs.write`. Functions that
 call `core.net` APIs must declare the relevant `network.*` effects, including
 `network.connect` for connection-oriented APIs and protocol markers such as
 `network.http`, `network.udp`, or `network.websocket`.
+
+The console's effects are `io.write` and `io.read`: `print`, `println`,
+`eprint`, and `eprintln` carry the first, and `read_line` and `read_input` the
+second. A built-in declares its effects in its header, in the table
+`fgx builtins` prints, and a call to one counts them as a call to any function
+does. See [running a program](programs.md).
+
+The host's effects are `clock.read` (`time_now_ms`, `time_monotonic_ns`),
+`env.read` (`env_get`), and `random` (`random_int`, `random_float`,
+`random_seed`). A plain run keeps them deterministic: its clock counts from
+0, one per read; its generator starts at seed 0, or the run's `--seed N`; and
+it reads no environment variable, so `env_get` traps (`env_not_granted`) with
+the flag that grants one. A `--live` run reads the real clock and only the
+variables named by `--grant-env HOME,PATH`, so a program never sees a secret
+it was not handed. Native backends refuse the host built-ins by name.
 
 Patch review reports now include separate filesystem and network access flags:
 

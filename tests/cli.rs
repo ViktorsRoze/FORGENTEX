@@ -10,6 +10,27 @@ fn fgx(args: &[&str]) -> Output {
         .expect("fgx should run")
 }
 
+/// Run `fgx` with text on its standard input.
+fn fgx_with_input(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgx"))
+        .args(args)
+        .current_dir(manifest_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("fgx should start");
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(input.as_bytes())
+        .expect("fgx should accept input");
+    child.wait_with_output().expect("fgx should finish")
+}
+
 fn manifest_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
@@ -167,6 +188,274 @@ fn check_success_and_failure() {
 
     let err = assert_failure(fgx(&["check", "examples/missing.fgx", "--json"]));
     assert!(err.contains("failed to read"));
+}
+
+#[test]
+fn the_stock_report_example_reads_reports_and_writes_json() {
+    let output = fgx_with_input(
+        &["run", "examples/programs/stock_report.fgx"],
+        "apples 3\npears 12\n\nbad line here\nplums x\napples 1\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "item       count\n----------------\napples         4\n{\"apples\":4,\"pears\":12}\n"
+    );
+    assert_eq!(
+        stderr(&output),
+        "line 4: expected `item count`, got 'bad line here'\nline 5: 'x' is not a whole number\n"
+    );
+}
+
+#[test]
+fn run_seeds_its_random_numbers_and_grants_the_environment_by_name() {
+    let source = temp_file("host_run.fgx");
+    let path = source.to_string_lossy().to_string();
+    fs::write(
+        &source,
+        "fn main() -> i64 effects [io.write, random, env.read]:\n    println(f\"{random_int(0, 1000000)} {random_int(0, 1000000)}\")\n    match env_get(\"FGX_CLI_PROBE\"):\n        case Some(value):\n            println(value)\n        case None:\n            println(\"unset\")\n    return 0\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fgx"))
+            .args(args)
+            .current_dir(manifest_dir())
+            .env("FGX_CLI_PROBE", "granted")
+            .output()
+            .expect("fgx should run")
+    };
+    // A plain run repeats its numbers and reads no environment variable.
+    let plain = run(&["run", &path]);
+    assert_eq!(plain.status.code(), Some(1), "{}", stderr(&plain));
+    assert!(
+        stderr(&plain).contains("a plain run reads no environment variable; run with `--live --grant-env FGX_CLI_PROBE`"),
+        "{}",
+        stderr(&plain)
+    );
+    let numbers = stdout(&plain);
+    assert_eq!(stdout(&run(&["run", &path])), numbers);
+    // Another seed, other numbers.
+    let seeded = run(&["run", &path, "--seed", "7"]);
+    assert_ne!(stdout(&seeded), numbers);
+    // A live run reads the variable it was granted, and the numbers are still
+    // the seed's.
+    let live = run(&["run", &path, "--live", "--grant-env", "FGX_CLI_PROBE"]);
+    assert_eq!(live.status.code(), Some(0), "{}", stderr(&live));
+    assert_eq!(stdout(&live), format!("{numbers}granted\n"));
+    let bad = run(&["run", &path, "--seed", "x"]);
+    assert!(
+        stderr(&bad).contains("--seed takes a whole number from 0, not 'x'"),
+        "{}",
+        stderr(&bad)
+    );
+    let _ = fs::remove_file(source);
+}
+
+#[test]
+fn run_calls_main_with_arguments_the_console_and_an_exit_status() {
+    // The example: lines in on standard input, numbered lines on standard
+    // output, the count on standard error.
+    let output = fgx_with_input(
+        &["run", "examples/programs/number_lines.fgx", "--", "> "],
+        "alpha\nbeta\r\n",
+    );
+    assert_eq!(stdout(&output), "> 1: alpha\n> 2: beta\n");
+    assert_eq!(stderr(&output), "2 lines\n");
+    assert_eq!(output.status.code(), Some(0));
+
+    let source = temp_file("run_main.fgx");
+    let path = source.to_string_lossy().to_string();
+    let write = |text: &str| fs::write(&source, text).unwrap();
+
+    // Typed parameters decode the arguments; the return value is the status.
+    write("fn main(name: str, times: i64) -> i64 effects [io.write]:\n    println(f\"{name} x{times}\")\n    return times\n");
+    let output = fgx(&["run", &path, "--", "ada", "3"]);
+    assert_eq!(stdout(&output), "ada x3\n");
+    assert_eq!(output.status.code(), Some(3));
+    let wrong = assert_failure(fgx(&["run", &path, "--", "ada"]));
+    assert!(
+        wrong.contains("main takes 2 argument(s) (name: str, times: i64), but 1 were given"),
+        "{wrong}"
+    );
+    let undecoded = assert_failure(fgx(&["run", &path, "--", "ada", "many"]));
+    assert!(
+        undecoded.contains("'times' expected i64, received 'many'"),
+        "{undecoded}"
+    );
+    let too_big = fgx(&["run", &path, "--", "ada", "300"]);
+    assert_eq!(too_big.status.code(), Some(1));
+    assert!(stderr(&too_big).contains("an exit status is 0 to 255"));
+
+    // `Vec[str]` receives every argument; an `Err` is reported and exits 1.
+    write("fn main(args: Vec[str]) -> Result[void, str] effects [io.write]:\n    if args.len == 0:\n        return Err(\"need an argument\")\n    println(f\"{args.len} args\")\n    return Ok()\n");
+    let output = fgx(&["run", &path, "--", "a", "b"]);
+    assert_eq!(stdout(&output), "2 args\n");
+    assert_eq!(output.status.code(), Some(0));
+    let output = fgx(&["run", &path]);
+    assert_eq!(stderr(&output), "error: need an argument\n");
+    assert_eq!(output.status.code(), Some(1));
+
+    // What was printed before a trap is not lost, and the trap exits 1.
+    write("fn main(n: i64) -> void effects [io.write]:\n    println(\"before\")\n    println(10 / n)\n");
+    let output = fgx(&["run", &path, "--", "0"]);
+    assert_eq!(stdout(&output), "before\n");
+    assert!(
+        stderr(&output).contains("trap: division_by_zero"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(output.status.code(), Some(1));
+
+    // A run reaches no file until it is granted one, and says how.
+    write("fn main(path: str) -> void effects [fs.read, io.write]:\n    println(core_io_read_file(path).len)\n");
+    let refused = assert_failure(fgx(&["run", &path, "--", "Cargo.toml"]));
+    assert!(refused.contains("--live --grant-fs"), "{refused}");
+    let granted = fgx(&[
+        "run",
+        &path,
+        "--live",
+        "--grant-fs",
+        "fs.read",
+        "--",
+        "Cargo.toml",
+    ]);
+    assert_eq!(granted.status.code(), Some(0), "{}", stderr(&granted));
+    assert!(
+        stdout(&granted).trim().parse::<usize>().is_ok(),
+        "{}",
+        stdout(&granted)
+    );
+
+    // A program's result is its exit status and what it prints.
+    write("fn main() -> str:\n    return \"x\"\n");
+    let refused = assert_failure(fgx(&["run", &path]));
+    assert!(refused.contains("main returns str"), "{refused}");
+    // No `main`: say what to add, in a line.
+    let none = assert_failure(fgx(&["run", "examples/hello.fgx"]));
+    assert!(none.contains("has no `main` function to run"), "{none}");
+    assert!(none.lines().count() <= 2, "{none}");
+    // One function by name still reports as JSON, with what it printed.
+    write("fn greet() -> i64 effects [io.write]:\n    println(\"hi\")\n    return 5\n");
+    let json = assert_success(fgx(&["run", &path, "--entry", "greet"]));
+    assert!(
+        json.contains("\"return\": 5") && json.contains("\"stdout\": \"hi\\n\""),
+        "{json}"
+    );
+    let _ = fs::remove_file(source);
+}
+
+#[test]
+fn the_word_count_example_counts_sorts_and_prints() {
+    let output = fgx_with_input(
+        &["run", "examples/programs/word_count.fgx", "--", "4"],
+        "the cat and the hat\nThe end and  a cat\n",
+    );
+    // Most frequent first; equally frequent words in alphabetical order.
+    assert_eq!(stdout(&output), "3 the\n2 and\n2 cat\n1 a\n");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    // Asking for more words than there are prints them all.
+    let all = fgx_with_input(
+        &["run", "examples/programs/word_count.fgx", "--", "99"],
+        "b a b\n",
+    );
+    assert_eq!(stdout(&all), "2 b\n1 a\n");
+}
+
+#[test]
+fn builtins_lists_the_table_and_a_mistyped_command_answers_in_a_line() {
+    let text = assert_success(fgx(&["builtins", "print"]));
+    assert!(
+        text.contains("  fn println[T: Show](value: T) -> void effects [io.write]\n      Writes a value and a newline to standard output.\n"),
+        "{text}"
+    );
+    assert!(!text.contains("read_line"), "{text}");
+    let json = assert_success(fgx(&["builtins", "--json"]));
+    assert!(
+        json.contains("\"schema\": \"forgentex.builtins.v1\""),
+        "{json}"
+    );
+    assert!(json.contains("\"name\": \"read_line\""), "{json}");
+    let none = assert_failure(fgx(&["builtins", "no-such-thing"]));
+    assert!(none.contains("no built-in matches"), "{none}");
+
+    let typo = assert_failure(fgx(&["buildins"]));
+    assert_eq!(
+        typo.trim(),
+        "unknown command 'buildins'; did you mean `fgx builtins`? `fgx help` lists every command"
+    );
+    let far = assert_failure(fgx(&["zzzzzz"]));
+    assert_eq!(
+        far.trim(),
+        "unknown command 'zzzzzz'; `fgx help` lists every command"
+    );
+}
+
+#[test]
+fn read_with_a_session_shows_only_what_changed() {
+    let source = temp_file("read_session_source.fgx");
+    let state = temp_file("read_session_state.txt");
+    let _ = fs::remove_file(&state);
+    let first = "struct Report:\n    severity: i64\n\nfn bump(n: i64) -> i64:\n    return n + 1\n";
+    let second = first.replace("n + 1", "n + 2");
+    fs::write(&source, first).unwrap();
+    let source_text = source.to_string_lossy().to_string();
+    let state_text = state.to_string_lossy().to_string();
+    let read = |extra: &[&str]| {
+        let mut args = vec![
+            "read",
+            source_text.as_str(),
+            "--session",
+            state_text.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        assert_success(fgx(&args))
+    };
+
+    assert_eq!(read(&[]), first);
+    assert_eq!(read(&[]), "no changes since the last read\n");
+    fs::write(&source, &second).unwrap();
+    assert_eq!(
+        read(&[]),
+        "unchanged: @struct.Report\nfn bump(n: i64) -> i64:\n    return n + 2\n"
+    );
+    // A reader that lost what it was shown starts over.
+    assert_eq!(read(&["--fresh"]), second);
+
+    // A file that does not parse is shown whole, with why, and forgotten, so
+    // the next read after the fix shows it whole again.
+    fs::write(&source, "fn broken(\n").unwrap();
+    let broken = read(&[]);
+    assert!(broken.starts_with("fn broken(\n"), "{broken}");
+    assert!(broken.contains("does not parse"), "{broken}");
+    fs::write(&source, first).unwrap();
+    assert_eq!(read(&[]), first);
+
+    // Without a session, a read is the file.
+    assert_eq!(assert_success(fgx(&["read", &source_text])), first);
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_file(state);
+}
+
+#[test]
+fn diagnostics_read_as_lines_with_the_types_the_message_lacks() {
+    let source = temp_file("diagnostic_lines.fgx");
+    fs::write(&source, "fn main() -> i64:\n    return \"x\"\n").unwrap();
+    let path = source.to_string_lossy().to_string();
+    let line = "return_type_mismatch @function.main: return expression does not match function return type (expected i64, found str)";
+
+    let checked = assert_failure(fgx(&["check", &path]));
+    assert!(checked.contains(line), "{checked}");
+    // A refusal to run lists the same lines, not the JSON report.
+    let refused = assert_failure(fgx(&["run", &path]));
+    assert!(
+        refused.contains(&format!("program has diagnostics and was not run:\n{line}")),
+        "{refused}"
+    );
+    assert!(!refused.contains("\"error\""), "{refused}");
+    // The JSON stays a flag away, with every field.
+    let json = assert_failure(fgx(&["check", &path, "--json"]));
+    assert!(json.contains("\"suggested_patches\": ["), "{json}");
+    let _ = fs::remove_file(source);
 }
 
 #[test]
@@ -915,7 +1204,8 @@ fn run_success_and_failure() {
     let _ = fs::remove_file(hosted_input);
 
     let err = assert_failure(fgx(&["run", "examples/media/popcount_x86.fgx"]));
-    assert!(err.contains("no runnable demo entrypoint"));
+    // A file with no `main` says what to add.
+    assert!(err.contains("has no `main` function to run"), "{err}");
 }
 
 #[test]
@@ -2506,6 +2796,7 @@ fn vscode_extension_suites_pass() {
         "test/grammar-coverage.js",
         "test/snippet-check.js",
         "test/extension-smoke.js",
+        "test/notebook-check.js",
     ];
 
     for suite in suites {
@@ -2892,4 +3183,133 @@ fn fs_edits_are_guarded_stamped_and_visible_in_the_change_feed() {
     assert!(assert_success(fgx(&["check", &p])).contains("ok"));
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn notebook_run_prints_each_cells_outputs_and_fails_on_a_stopped_cell() {
+    let text = assert_success(fgx(&["notebook", "run", "examples/notebooks/triage.fgx"]));
+    assert!(text.contains("── @cell.load [ok]"), "{text}");
+    assert!(text.contains("severity  service  message"), "{text}");
+    assert!(text.contains("**2 of 4** reports page someone."), "{text}");
+    let json = assert_success(fgx(&[
+        "notebook",
+        "run",
+        "examples/notebooks/triage.fgx",
+        "--json",
+    ]));
+    assert!(
+        json.contains("\"schema\": \"forgentex.notebook_run.v1\""),
+        "{json}"
+    );
+
+    let source = temp_file("notebook_stop.fgx");
+    fs::write(
+        &source,
+        "cell parse:\n    let n: i64 = \"x\".to_int().ok_or(\"not a number\")?\n\n\ncell after:\n    show(\"never\")\n",
+    )
+    .unwrap();
+    let source_text = source.to_string_lossy().to_string();
+    let err = assert_failure(fgx(&["notebook", "run", &source_text]));
+    assert!(err.contains("notebook stopped at @cell.parse"), "{err}");
+    let _ = fs::remove_file(source);
+
+    let plain = assert_failure(fgx(&["notebook", "run", "examples/hello.fgx"]));
+    assert!(plain.contains("has no cells"), "{plain}");
+}
+
+#[test]
+fn notebook_render_writes_a_page_of_the_run_even_when_it_stops() {
+    let out = temp_file("notebook_render.html");
+    let out_text = out.to_string_lossy().to_string();
+    let wrote = assert_success(fgx(&[
+        "notebook",
+        "render",
+        "examples/notebooks/triage.fgx",
+        "--out",
+        &out_text,
+    ]));
+    assert!(wrote.contains(&format!("wrote {out_text}")), "{wrote}");
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.starts_with("<!doctype html>"), "{page}");
+    assert!(page.contains("<title>Incident triage</title>"), "{page}");
+    assert!(page.contains("<span>3 ran</span>"), "{page}");
+    assert!(page.contains("<figure class=\"chart\">"), "{page}");
+
+    let fragment = assert_success(fgx(&[
+        "notebook",
+        "render",
+        "examples/notebooks/triage.fgx",
+        "--fragment",
+    ]));
+    assert!(
+        fragment.starts_with("<title>Incident triage</title>"),
+        "{fragment}"
+    );
+    assert!(!fragment.contains("<!doctype"), "{fragment}");
+
+    let source = temp_file("notebook_render_stop.fgx");
+    fs::write(
+        &source,
+        "cell parse:\n    let n: i64 = \"x\".to_int().ok_or(\"not a number\")?\n\n\ncell after:\n    show(\"never\")\n",
+    )
+    .unwrap();
+    let source_text = source.to_string_lossy().to_string();
+    let err = assert_failure(fgx(&[
+        "notebook",
+        "render",
+        &source_text,
+        "--out",
+        &out_text,
+    ]));
+    assert!(err.contains("notebook stopped at @cell.parse"), "{err}");
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains("<span>1 stopped</span>"), "{page}");
+    assert!(
+        page.contains("<section class=\"cell skipped\" id=\"cell-after\">"),
+        "{page}"
+    );
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_file(out);
+
+    let plain = assert_failure(fgx(&["notebook", "render", "examples/hello.fgx"]));
+    assert!(plain.contains("has no cells"), "{plain}");
+}
+
+#[test]
+fn notebook_cells_lists_item_starts_and_through_stops_after_a_cell() {
+    let cells = assert_success(fgx(&["notebook", "cells", "examples/notebooks/triage.fgx"]));
+    assert!(
+        cells.contains("\"schema\": \"forgentex.notebook_cells.v1\""),
+        "{cells}"
+    );
+    assert!(
+        cells.contains("{\"id\": \"@cell.intro\", \"kind\": \"markdown\", \"name\": \"intro\", \"start_line\": 1}"),
+        "{cells}"
+    );
+    // An attributed item starts at its attribute line, not its header.
+    let source = fs::read_to_string(manifest_dir().join("examples/notebooks/triage.fgx")).unwrap();
+    let copy_line = source.lines().position(|line| line == "@copy").unwrap() + 1;
+    assert!(
+        cells.contains(&format!("\"id\": \"@struct.Report\", \"kind\": \"item\", \"name\": \"\", \"start_line\": {copy_line}")),
+        "{cells}"
+    );
+
+    let through = assert_success(fgx(&[
+        "notebook",
+        "run",
+        "examples/notebooks/triage.fgx",
+        "--json",
+        "--through",
+        "@cell.load",
+    ]));
+    assert!(through.contains("\"@cell.load\""), "{through}");
+    assert!(!through.contains("\"@cell.classify\""), "{through}");
+    let unknown = assert_failure(fgx(&[
+        "notebook",
+        "run",
+        "examples/notebooks/triage.fgx",
+        "--through",
+        "@cell.nope",
+    ]));
+    assert!(unknown.contains("has no cell @cell.nope"), "{unknown}");
 }

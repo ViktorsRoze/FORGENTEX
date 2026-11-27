@@ -201,7 +201,10 @@ fn wildcard_makes_a_partial_match_exhaustive() {
 
 #[test]
 fn match_on_a_non_enum_is_rejected() {
-    let src = "fn f(n: i32) -> i32:\n    match n:\n        case _:\n            return 0\n";
+    // An integer, a string, a bool, an Option, and a Result are matched too
+    // (see `match_patterns`); a float is not, since it is never compared
+    // exactly.
+    let src = "fn f(n: f64) -> i32:\n    match n:\n        case _:\n            return 0\n";
     let diagnostics = crate::typecheck::check(&parse_human(src).unwrap());
     assert!(
         diagnostics.iter().any(|d| d.code == "match_not_enum"),

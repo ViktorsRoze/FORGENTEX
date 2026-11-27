@@ -9,9 +9,10 @@ language.
 
 The checker classifies values into these categories:
 
-- copy values: `bool`, primitive numbers, slices, and raw pointers.
-- owned values: structs, arrays, and named generic values such as `Option[T]`
-  and `Result[T,E]`.
+- copy values: `bool`, primitive numbers, `str`, function values, slices, raw
+  pointers, and structs marked `@copy`.
+- owned values: other structs, arrays, and named generic values such as
+  `Option[T]` and `Result[T,E]`.
 - shared borrows: `&[T]`.
 - mutable borrows: `&mut[T]`.
 - raw pointers: `*constT` and `*mutT`.
@@ -30,6 +31,34 @@ fn bad(packet: Packet) -> u8:
 ```
 
 Copy values can be read repeatedly.
+
+A struct moves by default. Marked `@copy`, it is copied where it is used, as a
+number is, so a function taking one does not consume it:
+
+```forgentex
+@copy
+struct Point:
+    x: i64
+    label: str
+
+fn twice(p: Point) -> i64:
+    return norm(p) + norm(p)   # accepted: each call gets a copy
+```
+
+The mark is accepted only on a struct whose every field is copied — numbers,
+bools, strings, function values, and other `@copy` structs — since a copy would
+duplicate a field that moves, and would outlive what a borrowed field borrows
+from. Copying is opt-in so that no struct changes meaning by gaining a field;
+a struct that later gains a list loses the mark with a `copy_struct_field`
+diagnostic rather than silently starting to move.
+
+`clone(value)`, or `value.clone()`, copies anything else: the original is only
+read, so it stays usable. A clone of a value that owns a list or a map makes
+new ones, so it carries `alloc`; a clone of plain data does not.
+
+Until struct borrows exist (see Deferred Work), a struct that holds a list and
+is needed after a call is either cloned for the call or kept in a closure's
+captures, which a closure call copies.
 
 The v0.14 ownership increment tracks moves through owned struct fields. Moving
 `pair.left` does not move `pair.right`, but it does leave `pair` partially moved
@@ -171,9 +200,11 @@ unsafe fn ok(ptr: *const u8) -> u8:
 
 These pieces are intentionally deferred:
 
-- explicit borrow expressions such as `&x`.
+- borrows of structs (`&T` for a struct `T`) and explicit borrow expressions
+  such as `&x`.
 - named lifetime parameters.
 - proving disjoint slice ranges and other advanced alias proofs.
 - full interprocedural lifetime inference.
-- traits such as `Copy` or `Clone`.
+- `Copy` and `Clone` as user-implementable traits; `@copy` and the `clone`
+  built-in stand in for them.
 - raw pointer alias validation beyond unsafe gating.

@@ -15,3 +15,7 @@
 # See THIRD-PARTY.md for how to supply them locally.
 /miniaudio.h
 examples/apps/wav_waveform/input/*.wav
+
+# The isolated tokenizer used to measure token cost (tools/tokenizer/README.md)
+/tools/tokenizer/.venv
+/tools/tokenizer/.cache

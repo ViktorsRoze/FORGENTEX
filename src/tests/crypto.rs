@@ -44,6 +44,8 @@ fn interpreter_exposes_real_sha256() {
     let call = Expr::Call {
         name: "core_hash_sha256".to_string(),
         args: vec![Expr::String("abc".to_string())],
+        method: false,
+        labels: Vec::new(),
     };
     let value = crate::interp::eval_expr_for_test(&program, &call).unwrap();
     match value {

@@ -7,7 +7,7 @@ use crate::backend::{
     is_native_function_type, is_native_vec_array_element, BackendIr, IrEnum, IrFunction,
     IrInstruction, IrStruct,
 };
-use crate::diag::diagnostics_to_json;
+use crate::diag::diagnostics_to_lines;
 use crate::parser::parse_expr;
 use crate::project::{check_project, load_project, Project};
 use crate::targets::is_cpu_feature_probe;
@@ -48,11 +48,12 @@ fn build_zig_project_inner(
     if !diagnostics.is_empty() {
         return Err(format!(
             "project has diagnostics and was not lowered:\n{}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     let mut project = load_project(input)?;
     crate::monomorphize::monomorphize_project(&mut project)?;
+    crate::consts::inline_project(&mut project);
     crate::closure_lower::lower_non_capturing_closures(&mut project);
     let report = optimize.then(|| crate::optimize::optimize_project(&mut project));
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "zig")?;
@@ -79,11 +80,12 @@ pub fn generate_zig_for_project(input: &Path) -> Result<String, String> {
     if !diagnostics.is_empty() {
         return Err(format!(
             "project has diagnostics and was not lowered:\n{}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     let mut project = load_project(input)?;
     crate::monomorphize::monomorphize_project(&mut project)?;
+    crate::consts::inline_project(&mut project);
     crate::closure_lower::lower_non_capturing_closures(&mut project);
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "zig")?;
     generate_source(&project, &ir)
@@ -402,7 +404,8 @@ fn emit_fir_instructions(
             "for" => emit_fir_for(instructions, cursor, level, env, structs, out)?,
             "while" => emit_fir_while(instructions, cursor, level, env, structs, out)?,
             "match" => emit_fir_match(instructions, cursor, level, env, structs, out)?,
-            "let" | "return" | "require" | "assign" | "expr" | "break" | "continue" => {
+            "let" | "return" | "require" | "assign" | "assign.compound" | "expr" | "break"
+            | "continue" => {
                 let emitted =
                     emit_fir_instruction(&instructions[*cursor], level, env, structs, out)?;
                 if emitted {
@@ -507,8 +510,15 @@ fn emit_fir_for(
     };
     let start = emit_expr(&start, env, structs)?;
     let end = emit_expr(&end, env, structs)?;
+    // The counter's type rides on the instruction: `usize` unless the loop
+    // names one, `for i: i64 in`.
+    let counter = Type::parse(instruction.ty.as_deref().unwrap_or("usize"));
+    let counter_zig = zig_type(&counter)?;
     let pad = indent(level);
-    out.push_str(&format!("{pad}var {}: usize = {start};\n", ident(var)));
+    out.push_str(&format!(
+        "{pad}var {}: {counter_zig} = {start};\n",
+        ident(var)
+    ));
     out.push_str(&format!(
         "{pad}while ({} < {end}) : ({} += 1) {{\n",
         ident(var),
@@ -516,7 +526,7 @@ fn emit_fir_for(
     ));
     *cursor += 1;
     let mut loop_env = env.clone();
-    loop_env.insert(var, Type::Primitive("usize".to_string()));
+    loop_env.insert(var, counter);
     match emit_fir_instructions(
         instructions,
         cursor,
@@ -619,6 +629,8 @@ fn emit_fir_match(
 
         let mut arm_env = env.clone();
         match &pattern {
+            // Refused before lowering (`op:match_pattern`).
+            Pattern::Literal(_) => return Ok(false),
             Pattern::Wildcard => out.push_str(&format!("{case_pad}else => {{\n")),
             Pattern::Variant { path, binding } => {
                 let variant = path.rsplit("::").next().unwrap_or("");
@@ -705,7 +717,7 @@ fn emit_fir_instruction(
                 (Expr::Call { .. }, _, Some(_)) if is_native_option_constructor(&expr) => {
                     emit_native_option_constructor(&expr, env, structs)?
                 }
-                (Expr::Call { name, args }, _, Some(suffix))
+                (Expr::Call { name, args, .. }, _, Some(suffix))
                     if name == "pop" && args.len() == 1 =>
                 {
                     format!(
@@ -713,7 +725,7 @@ fn emit_fir_instruction(
                         emit_expr(&args[0], env, structs)?
                     )
                 }
-                (Expr::Call { name, args }, Some(suffix), _)
+                (Expr::Call { name, args, .. }, Some(suffix), _)
                     if name == "vec_new" && args.is_empty() =>
                 {
                     format!("fgx_vec_{suffix}_new()")
@@ -750,7 +762,7 @@ fn emit_fir_instruction(
                     (Expr::Call { .. }, Some(_)) if is_native_option_constructor(&expr) => {
                         emit_native_option_constructor(&expr, env, structs)?
                     }
-                    (Expr::Call { name, args }, Some(suffix))
+                    (Expr::Call { name, args, .. }, Some(suffix))
                         if name == "pop" && args.len() == 1 =>
                     {
                         format!(
@@ -777,7 +789,7 @@ fn emit_fir_instruction(
                 emit_expr(&expr, env, structs)?
             ));
         }
-        "assign" => {
+        "assign" | "assign.compound" => {
             let [target_text, expr_text] = instruction.args.as_slice() else {
                 return Ok(false);
             };
@@ -880,6 +892,7 @@ fn emit_expr(
             Ok(ident(name))
         }
         Expr::Unary { op, expr } => Ok(format!("({op}{})", emit_expr(expr, env, structs)?)),
+        Expr::Try(_) => Err("Zig backend does not lower `?` yet (op:try)".to_string()),
         Expr::Binary { op, left, right }
             if matches!(op.as_str(), "==" | "!=")
                 && inferred_zig_type(left, env, structs) == Type::Primitive("str".to_string())
@@ -896,13 +909,22 @@ fn emit_expr(
                 Ok(format!("(!{equality})"))
             }
         }
+        Expr::Conditional { .. } => Err(
+            "Zig backend does not lower conditional expressions yet (op:conditional)".to_string(),
+        ),
         Expr::Binary { op, left, right } => Ok(format!(
             "({} {} {})",
             emit_expr(left, env, structs)?,
             op,
             emit_expr(right, env, structs)?
         )),
-        Expr::Call { name, args } => {
+        Expr::Array(_) => {
+            Err("Zig backend does not lower list literals yet (op:array_literal)".to_string())
+        }
+        Expr::FormatString { .. } => {
+            Err("Zig backend does not lower format strings yet (op:format_string)".to_string())
+        }
+        Expr::Call { name, args, .. } => {
             if is_cpu_feature_probe(name) || name == "aligned" {
                 return Ok("false".to_string());
             }
@@ -910,6 +932,7 @@ fn emit_expr(
                 if let Some(Expr::Call {
                     name: pop_name,
                     args: pop_args,
+                    ..
                 }) = args.first()
                 {
                     if pop_name == "pop" && pop_args.len() == 1 {
@@ -1101,7 +1124,7 @@ fn reassigned_params(function: &IrFunction) -> std::collections::HashSet<String>
     let mut reassigned = std::collections::HashSet::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
-            if instruction.op != "assign" {
+            if !matches!(instruction.op.as_str(), "assign" | "assign.compound") {
                 continue;
             }
             if let [target_text, _] = instruction.args.as_slice() {
@@ -1272,7 +1295,7 @@ fn stmts_have_native_vec(body: &[crate::ast::Stmt]) -> bool {
     body.iter().any(|stmt| match stmt {
         crate::ast::Stmt::Let {
             ty: Some(ty),
-            expr: Expr::Call { name, args },
+            expr: Expr::Call { name, args, .. },
             ..
         } => is_native_vec(ty) && name == "vec_new" && args.is_empty(),
         crate::ast::Stmt::If {
@@ -1280,9 +1303,9 @@ fn stmts_have_native_vec(body: &[crate::ast::Stmt]) -> bool {
             else_body,
             ..
         } => stmts_have_native_vec(then_body) || stmts_have_native_vec(else_body),
-        crate::ast::Stmt::For { body, .. } | crate::ast::Stmt::While { body, .. } => {
-            stmts_have_native_vec(body)
-        }
+        crate::ast::Stmt::For { body, .. }
+        | crate::ast::Stmt::ForEach { body, .. }
+        | crate::ast::Stmt::While { body, .. } => stmts_have_native_vec(body),
         crate::ast::Stmt::Match { arms, .. } => {
             arms.iter().any(|arm| stmts_have_native_vec(&arm.body))
         }
@@ -1352,6 +1375,7 @@ fn inferred_zig_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDec
             Type::Named(name.split("::").next().unwrap_or(name).to_string())
         }
         Expr::Var(name) => env.values.get(name).cloned().unwrap_or(Type::Unknown),
+        Expr::Array(_) | Expr::FormatString { .. } => Type::Unknown,
         Expr::Call { name, .. } if name.contains("::") => {
             Type::Named(name.split("::").next().unwrap_or(name).to_string())
         }
@@ -1385,6 +1409,7 @@ fn inferred_zig_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDec
             _ => Type::Unknown,
         },
         Expr::Unary { expr, .. } => inferred_zig_type(expr, env, structs),
+        Expr::Try(_) => Type::Unknown,
         Expr::Binary { left, right, .. } => {
             let left = inferred_zig_type(left, env, structs);
             let right = inferred_zig_type(right, env, structs);
@@ -1396,6 +1421,7 @@ fn inferred_zig_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDec
                 Type::Primitive("i64".to_string())
             }
         }
+        Expr::Conditional { .. } => Type::Unknown,
         Expr::Field { .. } => Type::Unknown,
     }
 }
@@ -1445,7 +1471,7 @@ fn native_option_suffix(ty: &Type) -> Option<String> {
 }
 
 fn is_native_option_constructor(expr: &Expr) -> bool {
-    matches!(expr, Expr::Call { name, args } if (name == "Some" && args.len() == 1) || (name == "None" && args.is_empty()))
+    matches!(expr, Expr::Call { name, args, .. } if (name == "Some" && args.len() == 1) || (name == "None" && args.is_empty()))
 }
 
 fn emit_native_option_constructor(
@@ -1454,10 +1480,12 @@ fn emit_native_option_constructor(
     structs: &HashMap<String, StructDecl>,
 ) -> Result<String, String> {
     match expr {
-        Expr::Call { name, args } if name == "Some" && args.len() == 1 => {
+        Expr::Call { name, args, .. } if name == "Some" && args.len() == 1 => {
             emit_expr(&args[0], env, structs)
         }
-        Expr::Call { name, args } if name == "None" && args.is_empty() => Ok("null".to_string()),
+        Expr::Call { name, args, .. } if name == "None" && args.is_empty() => {
+            Ok("null".to_string())
+        }
         _ => Err("Zig backend received an invalid Option constructor".to_string()),
     }
 }
@@ -1624,7 +1652,9 @@ fn collect_native_vec_array_layouts(
                 collect_native_vec_array_layouts(then_body, layouts);
                 collect_native_vec_array_layouts(else_body, layouts);
             }
-            crate::ast::Stmt::For { body, .. } | crate::ast::Stmt::While { body, .. } => {
+            crate::ast::Stmt::For { body, .. }
+            | crate::ast::Stmt::ForEach { body, .. }
+            | crate::ast::Stmt::While { body, .. } => {
                 collect_native_vec_array_layouts(body, layouts);
             }
             crate::ast::Stmt::Match { arms, .. } => {

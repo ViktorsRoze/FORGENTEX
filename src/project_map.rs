@@ -49,6 +49,12 @@ pub fn generate_map_with_options(
 ",
                     section.name, section.id, section.media_type, section.bytes
                 )),
+                Item::Cell(cell) => out.push_str(&format!(
+                    "  CELL {} {} {}\n",
+                    cell.name,
+                    cell.id,
+                    cell.kind_name()
+                )),
                 Item::Note(note) => out.push_str(&format!(
                     "  NOTE {} {} on {} by {}
 ",
@@ -147,6 +153,15 @@ pub fn generate_map_with_options(
                         token_cost
                     ));
                 }
+                Item::Const(decl) => {
+                    out.push_str(&format!(
+                        "  CONST {} {} type={} tokens~{}\n",
+                        decl.name,
+                        decl.id,
+                        decl.ty.to_agent(),
+                        token_cost
+                    ));
+                }
                 Item::Pipeline(pipeline) => {
                     out.push_str(&format!(
                         "  PIPELINE {} {} stages={} edges={} tokens~{}\n",
@@ -192,6 +207,11 @@ pub fn get_symbol(root: &Path, target: &str, deps: Option<&str>) -> Result<Strin
                         found = Some(item.clone());
                     }
                 }
+                Item::Cell(cell) => {
+                    if target == cell.id {
+                        found = Some(item.clone());
+                    }
+                }
                 Item::Struct(decl) => {
                     if target == decl.id {
                         found = Some(item.clone());
@@ -232,6 +252,11 @@ pub fn get_symbol(root: &Path, target: &str, deps: Option<&str>) -> Result<Strin
                 }
                 Item::Share(share) => {
                     if target == share.id {
+                        found = Some(item);
+                    }
+                }
+                Item::Const(decl) => {
+                    if target == decl.id {
                         found = Some(item);
                     }
                 }

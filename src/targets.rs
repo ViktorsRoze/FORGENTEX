@@ -316,11 +316,17 @@ fn check_targeted_calls(
                 check_expr_calls(end, caller, target, requirements, guards, diagnostics);
                 check_targeted_calls(body, caller, target, requirements, guards, diagnostics);
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                check_expr_calls(iterable, caller, target, requirements, guards, diagnostics);
+                check_targeted_calls(body, caller, target, requirements, guards, diagnostics);
+            }
             Stmt::While { cond, body } => {
                 check_expr_calls(cond, caller, target, requirements, guards, diagnostics);
                 check_targeted_calls(body, caller, target, requirements, guards, diagnostics);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 check_expr_calls(scrutinee, caller, target, requirements, guards, diagnostics);
                 for arm in arms {
                     check_targeted_calls(
@@ -333,7 +339,9 @@ fn check_targeted_calls(
                     );
                 }
             }
-            Stmt::Assign { target: lhs, expr } => {
+            Stmt::Assign {
+                target: lhs, expr, ..
+            } => {
                 check_expr_calls(lhs, caller, target, requirements, guards, diagnostics);
                 check_expr_calls(expr, caller, target, requirements, guards, diagnostics);
             }
@@ -359,14 +367,45 @@ fn check_expr_calls(
         | Expr::String(_)
         | Expr::Var(_)
         | Expr::TraitConst { .. } => {}
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             check_expr_calls(expr, caller, target, requirements, guards, diagnostics);
         }
         Expr::Binary { left, right, .. } => {
             check_expr_calls(left, caller, target, requirements, guards, diagnostics);
             check_expr_calls(right, caller, target, requirements, guards, diagnostics);
         }
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            check_expr_calls(cond, caller, target, requirements, guards, diagnostics);
+            check_expr_calls(
+                then_value,
+                caller,
+                target,
+                requirements,
+                guards,
+                diagnostics,
+            );
+            check_expr_calls(
+                else_value,
+                caller,
+                target,
+                requirements,
+                guards,
+                diagnostics,
+            );
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                check_expr_calls(item, caller, target, requirements, guards, diagnostics);
+            }
+        }
+        Expr::Call { name, args, .. } => {
             for arg in args {
                 check_expr_calls(arg, caller, target, requirements, guards, diagnostics);
             }
@@ -478,6 +517,7 @@ struct GuardContext {
 fn collect_feature_guards(expr: &Expr, guards: &mut GuardContext) {
     match expr {
         Expr::Lambda { body, .. } => collect_feature_guards(body, guards),
+        Expr::Array(_) | Expr::FormatString { .. } => {}
         Expr::Call { name, .. } => {
             if let Some(feature) = standard_target_feature_probe(name) {
                 guards.features.insert(feature);
@@ -487,7 +527,9 @@ fn collect_feature_guards(expr: &Expr, guards: &mut GuardContext) {
             collect_feature_guards(left, guards);
             collect_feature_guards(right, guards);
         }
+        Expr::Conditional { .. } => {}
         Expr::Unary { .. }
+        | Expr::Try(_)
         | Expr::Binary { .. }
         | Expr::Cast { .. }
         | Expr::Field { .. }
@@ -532,7 +574,7 @@ fn collect_body_requirements(body: &[Stmt], requirements: &mut TargetRequirement
                 collect_body_requirements(then_body, requirements);
                 collect_body_requirements(else_body, requirements);
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
                 collect_body_requirements(body, requirements)
             }
             Stmt::Match { arms, .. } => {
@@ -567,7 +609,9 @@ fn asm_targets(body: &[Stmt]) -> Vec<String> {
                 targets.extend(asm_targets(then_body));
                 targets.extend(asm_targets(else_body));
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => targets.extend(asm_targets(body)),
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+                targets.extend(asm_targets(body))
+            }
             Stmt::Match { arms, .. } => {
                 for arm in arms {
                     targets.extend(asm_targets(&arm.body));

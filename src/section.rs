@@ -353,6 +353,7 @@ fn validate_note(
 
 fn item_id(item: &Item) -> &str {
     match item {
+        Item::Const(decl) => &decl.id,
         Item::Struct(decl) => &decl.id,
         Item::Enum(decl) => &decl.id,
         Item::Trait(decl) => &decl.id,
@@ -365,6 +366,7 @@ fn item_id(item: &Item) -> &str {
         Item::Data(section) => &section.id,
         Item::Blob(section) => &section.id,
         Item::Note(note) => &note.id,
+        Item::Cell(cell) => &cell.id,
     }
 }
 

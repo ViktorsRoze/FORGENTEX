@@ -623,22 +623,32 @@ fn stmt_has_simd(stmt: &Stmt) -> bool {
         Stmt::For {
             start, end, body, ..
         } => expr_has_simd(start) || expr_has_simd(end) || body_has_simd(body),
+        Stmt::ForEach { iterable, body, .. } => expr_has_simd(iterable) || body_has_simd(body),
         Stmt::While { cond, body } => expr_has_simd(cond) || body_has_simd(body),
-        Stmt::Match { scrutinee, arms } => {
-            expr_has_simd(scrutinee) || arms.iter().any(|arm| body_has_simd(&arm.body))
-        }
-        Stmt::Assign { target, expr } => expr_has_simd(target) || expr_has_simd(expr),
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => expr_has_simd(scrutinee) || arms.iter().any(|arm| body_has_simd(&arm.body)),
+        Stmt::Assign { target, expr, .. } => expr_has_simd(target) || expr_has_simd(expr),
     }
 }
 
 fn expr_has_simd(expr: &Expr) -> bool {
     match expr {
         Expr::Lambda { body, .. } => expr_has_simd(body),
-        Expr::Call { name, args } => is_simd_intrinsic(name) || args.iter().any(expr_has_simd),
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            expr_has_simd(expr)
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            items.iter().any(expr_has_simd)
         }
+        Expr::Call { name, args, .. } => is_simd_intrinsic(name) || args.iter().any(expr_has_simd),
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => expr_has_simd(expr),
         Expr::Binary { left, right, .. } => expr_has_simd(left) || expr_has_simd(right),
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => expr_has_simd(cond) || expr_has_simd(then_value) || expr_has_simd(else_value),
         Expr::Index { base, index } => expr_has_simd(base) || expr_has_simd(index),
         Expr::SliceRange { base, start, end } => {
             expr_has_simd(base) || expr_has_simd(start) || expr_has_simd(end)
@@ -687,17 +697,23 @@ fn collect_simd_summary(
                 collect_expr_simd(end, intrinsics, vector_types);
                 collect_simd_summary(body, intrinsics, vector_types);
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                collect_expr_simd(iterable, intrinsics, vector_types);
+                collect_simd_summary(body, intrinsics, vector_types);
+            }
             Stmt::While { cond, body } => {
                 collect_expr_simd(cond, intrinsics, vector_types);
                 collect_simd_summary(body, intrinsics, vector_types);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 collect_expr_simd(scrutinee, intrinsics, vector_types);
                 for arm in arms {
                     collect_simd_summary(&arm.body, intrinsics, vector_types);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 collect_expr_simd(target, intrinsics, vector_types);
                 collect_expr_simd(expr, intrinsics, vector_types);
             }
@@ -712,7 +728,12 @@ fn collect_expr_simd(
 ) {
     match expr {
         Expr::Lambda { body, .. } => collect_expr_simd(body, intrinsics, vector_types),
-        Expr::Call { name, args } => {
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_expr_simd(item, intrinsics, vector_types);
+            }
+        }
+        Expr::Call { name, args, .. } => {
             if is_simd_intrinsic(name) {
                 intrinsics.insert(name.clone());
                 if let Some(shape) = intrinsic_declared_shape(name) {
@@ -723,12 +744,24 @@ fn collect_expr_simd(
                 collect_expr_simd(arg, intrinsics, vector_types);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             collect_expr_simd(expr, intrinsics, vector_types);
         }
         Expr::Binary { left, right, .. } => {
             collect_expr_simd(left, intrinsics, vector_types);
             collect_expr_simd(right, intrinsics, vector_types);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_simd(cond, intrinsics, vector_types);
+            collect_expr_simd(then_value, intrinsics, vector_types);
+            collect_expr_simd(else_value, intrinsics, vector_types);
         }
         Expr::Index { base, index } => {
             collect_expr_simd(base, intrinsics, vector_types);
@@ -782,7 +815,11 @@ fn has_in_body_scalar_fallback(body: &[Stmt]) -> bool {
             {
                 return true
             }
-            Stmt::For { body, .. } if has_in_body_scalar_fallback(body) => return true,
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. }
+                if has_in_body_scalar_fallback(body) =>
+            {
+                return true
+            }
             _ => {}
         }
     }
@@ -792,7 +829,11 @@ fn has_in_body_scalar_fallback(body: &[Stmt]) -> bool {
 fn stmt_is_scalar_work(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Expr(expr) => !expr_has_simd(expr),
-        Stmt::For { .. } | Stmt::While { .. } | Stmt::Assign { .. } | Stmt::Return(_) => true,
+        Stmt::For { .. }
+        | Stmt::ForEach { .. }
+        | Stmt::While { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Return(_) => true,
         Stmt::Let { expr, .. } => !expr_has_simd(expr),
         Stmt::If { then_body, .. } => then_body.iter().any(stmt_is_scalar_work),
         Stmt::Match { arms, .. } => arms

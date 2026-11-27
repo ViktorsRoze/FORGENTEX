@@ -890,8 +890,8 @@ fn build_graph(input: &Path) -> Result<GraphArtifact, String> {
         Ok(project) => {
             let mut seeds = Vec::new();
             for module in &project.modules {
-                let source = fs::read_to_string(&module.path)
-                    .map_err(|err| format!("failed to read {}: {err}", module.path.display()))?;
+                // The source that was parsed, not a second read of the file.
+                let source = module.source.clone();
                 seeds.push(seed_from_project_module(
                     &project.package_root,
                     module,
@@ -1136,6 +1136,12 @@ fn symbol_from_item(
             id: section.id.clone(),
             ..GraphSymbol::default()
         },
+        Item::Cell(cell) => GraphSymbol {
+            kind: "cell".to_string(),
+            name: cell.name.clone(),
+            id: cell.id.clone(),
+            ..GraphSymbol::default()
+        },
         Item::Note(note) => GraphSymbol {
             kind: "note".to_string(),
             name: note.name.clone(),
@@ -1261,6 +1267,23 @@ fn symbol_from_item(
             xfail: false,
             expectations: 0,
             effects: capsule.effects.clone(),
+            targets: Vec::new(),
+            tests: Vec::new(),
+        },
+        Item::Const(decl) => GraphSymbol {
+            kind: "const".to_string(),
+            name: decl.name.clone(),
+            id: decl.id.clone(),
+            module: module.to_string(),
+            public: public_ids.contains(&decl.id),
+            unsafe_fn: false,
+            asm: false,
+            params: 0,
+            return_type: decl.ty.to_agent(),
+            fields: 0,
+            xfail: false,
+            expectations: 0,
+            effects: Vec::new(),
             targets: Vec::new(),
             tests: Vec::new(),
         },

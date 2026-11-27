@@ -31,8 +31,10 @@ pub fn analyze_contracts(program: &Program) -> Vec<LifetimeContract> {
             | Item::Data(_)
             | Item::Blob(_)
             | Item::Note(_)
+            | Item::Cell(_)
             | Item::Test(_)
             | Item::Capsule(_)
+            | Item::Const(_)
             | Item::Share(_)
             | Item::Pipeline(_) => None,
         })
@@ -100,6 +102,7 @@ fn returned_borrow_param_indices_from_body(
             Stmt::Assign {
                 target: Expr::Var(name),
                 expr,
+                ..
             } => update_alias(name, expr, aliases, functions, visiting),
             Stmt::Return(Some(expr)) => {
                 let indices =
@@ -124,7 +127,7 @@ fn returned_borrow_param_indices_from_body(
                     returned.extend(branch_returns);
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
                 let mut loop_aliases = aliases.clone();
                 let loop_returns = returned_borrow_param_indices_from_body(
                     body,
@@ -204,7 +207,7 @@ fn collect_mutations_from_stmt(
             collect_mutations_from_expr(expr, aliases, functions, visiting, out);
             update_alias(name, expr, aliases, functions, visiting);
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             collect_mutations_from_assignment_target(target, aliases, functions, visiting, out);
             collect_mutations_from_expr(expr, aliases, functions, visiting, out);
             if let Expr::Var(name) = target {
@@ -233,12 +236,19 @@ fn collect_mutations_from_stmt(
             let mut loop_aliases = aliases.clone();
             collect_mutations_from_body(body, &mut loop_aliases, functions, visiting, out);
         }
+        Stmt::ForEach { iterable, body, .. } => {
+            collect_mutations_from_expr(iterable, aliases, functions, visiting, out);
+            let mut loop_aliases = aliases.clone();
+            collect_mutations_from_body(body, &mut loop_aliases, functions, visiting, out);
+        }
         Stmt::While { cond, body } => {
             collect_mutations_from_expr(cond, aliases, functions, visiting, out);
             let mut loop_aliases = aliases.clone();
             collect_mutations_from_body(body, &mut loop_aliases, functions, visiting, out);
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             collect_mutations_from_expr(scrutinee, aliases, functions, visiting, out);
             for arm in arms {
                 let mut arm_aliases = aliases.clone();
@@ -291,7 +301,12 @@ fn collect_mutations_from_expr(
         Expr::Lambda { body, .. } => {
             collect_mutations_from_expr(body, aliases, functions, visiting, out)
         }
-        Expr::Call { name, args } => {
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_mutations_from_expr(item, aliases, functions, visiting, out);
+            }
+        }
+        Expr::Call { name, args, .. } => {
             if let Some(callee) = functions.get(name) {
                 let mutated = mutated_borrow_param_indices_inner(callee, functions, visiting);
                 for callee_param_idx in mutated {
@@ -308,12 +323,21 @@ fn collect_mutations_from_expr(
                 collect_mutations_from_expr(arg, aliases, functions, visiting, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
             collect_mutations_from_expr(expr, aliases, functions, visiting, out)
         }
         Expr::Binary { left, right, .. } => {
             collect_mutations_from_expr(left, aliases, functions, visiting, out);
             collect_mutations_from_expr(right, aliases, functions, visiting, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_mutations_from_expr(cond, aliases, functions, visiting, out);
+            collect_mutations_from_expr(then_value, aliases, functions, visiting, out);
+            collect_mutations_from_expr(else_value, aliases, functions, visiting, out);
         }
         Expr::Field { base, .. } => {
             collect_mutations_from_expr(base, aliases, functions, visiting, out)
@@ -359,7 +383,8 @@ fn borrow_param_indices_for_expr(
     match expr {
         Expr::Lambda { .. } => None,
         Expr::Var(name) => aliases.get(name).cloned(),
-        Expr::Call { name, args } => {
+        Expr::Array(_) | Expr::FormatString { .. } => None,
+        Expr::Call { name, args, .. } => {
             let callee = functions.get(name)?;
             let callee_param_indices =
                 returned_borrow_param_indices_inner(callee, functions, visiting)?;
@@ -375,7 +400,7 @@ fn borrow_param_indices_for_expr(
                 Some(returned)
             }
         }
-        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => {
+        Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Try(expr) => {
             borrow_param_indices_for_expr(expr, aliases, functions, visiting)
         }
         Expr::SliceRange { base, .. } => {
@@ -390,6 +415,7 @@ fn borrow_param_indices_for_expr(
         | Expr::Bool(_)
         | Expr::String(_)
         | Expr::Binary { .. }
+        | Expr::Conditional { .. }
         | Expr::Field { .. } => None,
     }
 }
@@ -441,8 +467,10 @@ fn function_index(program: &Program) -> HashMap<String, &FunctionDecl> {
             | Item::Data(_)
             | Item::Blob(_)
             | Item::Note(_)
+            | Item::Cell(_)
             | Item::Test(_)
             | Item::Capsule(_)
+            | Item::Const(_)
             | Item::Share(_)
             | Item::Pipeline(_) => None,
         })

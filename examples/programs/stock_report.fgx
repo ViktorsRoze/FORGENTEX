@@ -1,0 +1,43 @@
+# Read stock counts from standard input, one `item count` pair per line, and
+# print a table of what is low, then the whole stock as JSON.
+#
+#     fgx run examples/programs/stock_report.fgx < stock.txt
+#
+# A line that is not a name and a whole number is reported on standard error
+# and skipped.
+const LOW: i64 = 5
+
+
+struct Line:
+    item: str
+    count: i64
+
+
+fn parse_line(text: str) -> Result[Line, str] effects [alloc]:
+    let parts: Vec[str] = text.trim().split(" ")
+    if parts.len != 2:
+        return Err(f"expected `item count`, got '{text}'")
+    if let Some(count) = parts[1].to_int():
+        return Ok(Line(item: parts[0], count: count))
+    return Err(f"'{parts[1]}' is not a whole number")
+
+
+fn main() -> i64 effects [io.read, io.write, alloc]:
+    let stock: Map[str, i64] = {}
+    for i, text in read_input().lines():
+        if text.trim().is_empty():
+            continue
+        match parse_line(text):
+            case Ok(line):
+                stock.set(line.item, stock.get_or(line.item, 0) + line.count)
+            case Err(reason):
+                eprintln(f"line {i + 1}: {reason}")
+    println("""
+        item       count
+        ----------------
+        """)
+    for item, count in stock:
+        if count < LOW:
+            println(f"{item:<10}{count:>6}")
+    println(to_json(stock))
+    return 0

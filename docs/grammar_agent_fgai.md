@@ -10,7 +10,7 @@ as `.fgx`.
 
 ```text
 file        ::= item*
-item        ::= attribute* (struct_decl | enum_decl | trait_decl | trait_impl
+item        ::= attribute* (const_decl | struct_decl | enum_decl | trait_decl | trait_impl
               | function_decl | test_decl | capsule_decl | share_decl
               | pipeline_decl | data_decl | blob_decl | note_decl)
 ```
@@ -54,6 +54,8 @@ test_decl   ::= ("TEST" | "XTEST") string_literal "{" expectation* "}"
 expectation ::= "EXPECT" expr | "EXPECT_DIAGNOSTIC" ident
 
 share_decl  ::= "SHARE" ident type ("=" literal)?
+
+const_decl  ::= "CONST" ident type "=" expr
 
 capsule_decl ::= "CAP" ident ident string_literal capsule_env? effects?
                  capsule_item* "CODE" int_literal newline_terminated_line*
@@ -119,6 +121,14 @@ the deterministic tie-breaker among independent ready nodes.
 `Eq` is built in. Other bound names must have a `TR` declaration, and concrete
 types satisfy them only through an `IM` declaration.
 
+## Notebook Cells
+
+```text
+cell_item   ::= "CELL" ident effects_clause? "{" stmt* "}" | "MDCELL" ident counted_body "ENDCELL"
+```
+
+A file with cells is a notebook; see [notebooks](notebooks.md).
+
 ## Statements
 
 ```text
@@ -126,7 +136,12 @@ stmt        ::= let_stmt
              | return_stmt
              | require_stmt
              | if_stmt
+             | while_stmt
              | for_stmt
+             | for_each_stmt
+             | match_stmt
+             | "BR"
+             | "CN"
              | set_stmt
              | asm_block
              | expr_stmt
@@ -136,11 +151,20 @@ type_annotation ::= ":" type
 
 return_stmt ::= "R" expr?
 require_stmt ::= "REQ" expr
-if_stmt     ::= "IF" expr "{" stmt* "}"
-for_stmt    ::= "FOR" ident expr expr "{" stmt* "}"
-set_stmt    ::= "SET" expr "=" expr
+if_stmt     ::= "IF" expr "{" stmt* "}" ("EI" expr "{" stmt* "}")* ("EL" "{" stmt* "}")?
+             | "IF" "LET" pattern "=" expr "{" stmt* "}" ("EL" "{" stmt* "}")?
+while_stmt  ::= "WH" expr "{" stmt* "}"
+for_stmt    ::= "FOR" ident (":" type)? expr expr "{" stmt* "}"   # a start with a space is parenthesized
+for_each_stmt ::= "FE" (ident ",")? ident expr "{" stmt* "}"
+match_stmt  ::= "MT" expr "{" (pattern "=>" "{" stmt* "}")+ "}"
+set_stmt    ::= "SET" place assign_op expr
+assign_op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
+              | "&=" | "|=" | "^=" | "<<=" | ">>="
 expr_stmt   ::= expr
 ```
+
+`BR` and `CN` are `break` and `continue`. Places, compound assignment, and
+patterns mean what they do in [the human grammar](grammar_human_fgx.md).
 
 ## Assembly Blocks
 
@@ -196,19 +220,25 @@ requires local `LET` bindings to include an explicit type annotation.
 The expression grammar is shared with `.fgx` after tokenization:
 
 ```text
-expr        ::= binary_expr
+expr        ::= binary_expr ("if" binary_expr "else" expr)?
 binary_expr ::= unary_expr (binary_op unary_expr)*
 unary_expr  ::= unary_op unary_expr | postfix_expr
 postfix_expr ::= primary_expr postfix*
-postfix     ::= "." ident | "[" expr "]" | "[" expr ".." expr "]"
-primary_expr ::= literal | ident | call_expr | trait_const_expr | cast_expr | "(" expr ")"
+postfix     ::= "." ident "(" args? ")" | "." ident | "[" expr "]" | "[" expr ".." expr "]" | "?"
+primary_expr ::= literal | ident | list_literal | format_string | call_expr | trait_const_expr | cast_expr | "(" expr ")"
+list_literal ::= "[" (expr ("," expr)* ","?)? "]"
+format_string ::= "f\"" (format_text | "{{" | "}}" | "{" expr "}")* "\""
 call_expr   ::= ident "(" args? ")"
 trait_const_expr ::= ident "::" ident "[" type "]"
 cast_expr   ::= primitive_type "(" expr ")"
-args        ::= expr ("," expr)*
-literal     ::= int_literal | float_literal | bool_literal | string_literal
+args        ::= arg ("," arg)*
+arg         ::= (ident ":")? expr
+literal     ::= int_literal | float_literal | bool_literal | string_literal | "None"
 const_expr  ::= literal | unary_op const_expr | primitive_type "(" const_expr ")"
 ```
+
+Operators, their precedence, number literals, and string escapes are the
+human grammar's.
 
 Slice ranges are half-open, require both bounds in the current grammar, and
 remain expressions rather than assignment targets.

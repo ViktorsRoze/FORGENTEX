@@ -242,12 +242,107 @@ pub fn standard_library_modules() -> &'static [StdModule] {
     MODULES
 }
 
+/// The standard library's sources, compiled into the binary.
+///
+/// A prebuilt `fgx` must be able to import `core.*` on a machine that has never
+/// seen this repository. The library used to be read from
+/// `CARGO_MANIFEST_DIR/stdlib` — the absolute path of the checkout the binary
+/// was built from — so a downloaded binary looked for its standard library on
+/// the build machine, and the release's clean-install check missed it because
+/// it ran beside that checkout. `include_str!` makes the sources part of the
+/// binary, and cargo rebuilds whenever one of them changes.
+///
+/// A test requires this list to match `stdlib/src` exactly, so a module added
+/// on disk cannot silently go unshipped.
+const EMBEDDED_SOURCES: &[(&str, &str)] = &[
+    (
+        "core/agent.fgx",
+        include_str!("../stdlib/src/core/agent.fgx"),
+    ),
+    ("core/bits.fgx", include_str!("../stdlib/src/core/bits.fgx")),
+    (
+        "core/crypto.fgx",
+        include_str!("../stdlib/src/core/crypto.fgx"),
+    ),
+    ("core/fs.fgx", include_str!("../stdlib/src/core/fs.fgx")),
+    ("core/io.fgx", include_str!("../stdlib/src/core/io.fgx")),
+    ("core/math.fgx", include_str!("../stdlib/src/core/math.fgx")),
+    ("core/mem.fgx", include_str!("../stdlib/src/core/mem.fgx")),
+    (
+        "core/music.fgx",
+        include_str!("../stdlib/src/core/music.fgx"),
+    ),
+    ("core/net.fgx", include_str!("../stdlib/src/core/net.fgx")),
+    (
+        "core/option.fgx",
+        include_str!("../stdlib/src/core/option.fgx"),
+    ),
+    ("core/path.fgx", include_str!("../stdlib/src/core/path.fgx")),
+    (
+        "core/result.fgx",
+        include_str!("../stdlib/src/core/result.fgx"),
+    ),
+    (
+        "core/serialize.fgx",
+        include_str!("../stdlib/src/core/serialize.fgx"),
+    ),
+    ("core/simd.fgx", include_str!("../stdlib/src/core/simd.fgx")),
+    (
+        "core/slice.fgx",
+        include_str!("../stdlib/src/core/slice.fgx"),
+    ),
+    (
+        "core/stream.fgx",
+        include_str!("../stdlib/src/core/stream.fgx"),
+    ),
+    (
+        "core/target.fgx",
+        include_str!("../stdlib/src/core/target.fgx"),
+    ),
+];
+
+/// Every embedded module as `(path relative to the source root, source)`.
+pub fn embedded_standard_sources() -> &'static [(&'static str, &'static str)] {
+    EMBEDDED_SOURCES
+}
+
+/// The embedded source of one module, by its path relative to the source root
+/// (`core/option.fgx`).
+pub fn standard_module_source(relative: &str) -> Option<&'static str> {
+    EMBEDDED_SOURCES
+        .iter()
+        .find(|(path, _)| *path == relative)
+        .map(|(_, source)| *source)
+}
+
+/// Standard modules implemented inside the toolchain rather than in Forgentex
+/// source: their functions are interpreter builtins, so there is no file to
+/// embed and nothing to load. A project importing one used to fail, because
+/// the loader went looking for a source file that never existed.
+///
+/// Listed explicitly rather than inferred from "has no source": inference would
+/// let a module whose file went missing pass silently as built-in.
+pub const BUILTIN_MODULES: &[&str] = &["core.hash", "core.socket"];
+
+/// Whether `name` is a standard module the toolchain provides itself.
+pub fn is_builtin_standard_module(name: &str) -> bool {
+    BUILTIN_MODULES.contains(&name)
+}
+
+/// What the embedded package reports as its location. It names the package
+/// rather than a directory, because there is no directory: nothing reads it.
+pub const EMBEDDED_PACKAGE: &str = "embedded:forgentex-stdlib";
+
+/// The source package in this checkout, for working on the library itself.
+/// A shipped binary never reads it; see [`EMBEDDED_SOURCES`].
 pub fn standard_library_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib")
 }
 
+/// The root embedded modules appear under, for module naming and diagnostics.
+/// It is a label, not a directory.
 pub fn standard_library_source_root() -> PathBuf {
-    standard_library_root().join("src")
+    PathBuf::from(EMBEDDED_PACKAGE).join("src")
 }
 
 pub fn is_standard_module(name: &str) -> bool {
@@ -258,10 +353,7 @@ pub fn standard_library_text() -> String {
     let mut out = String::new();
     out.push_str("Forgentex standard library v0\n");
     out.push_str("Schema: forgentex.stdlib.v1\n");
-    out.push_str(&format!(
-        "Source package: {}\n",
-        standard_library_root().display()
-    ));
+    out.push_str(&format!("Source package: {EMBEDDED_PACKAGE}\n"));
     for module in MODULES {
         out.push_str(&format!(
             "  - {} purpose={} functions=[{}]\n",
@@ -279,12 +371,7 @@ pub fn standard_library_json() -> String {
     out.push_str("  \"schema\": \"forgentex.stdlib.v1\",\n");
     out.push_str(&format!(
         "  \"source_package\": {},\n",
-        quoted(
-            &standard_library_root()
-                .display()
-                .to_string()
-                .replace('\\', "/")
-        )
+        quoted(EMBEDDED_PACKAGE)
     ));
     out.push_str("  \"modules\": [");
     for (idx, module) in MODULES.iter().enumerate() {

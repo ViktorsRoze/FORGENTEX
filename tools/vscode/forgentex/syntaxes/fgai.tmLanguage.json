@@ -198,7 +198,7 @@
         },
         {
           "name": "keyword.control.loop.fgai",
-          "match": "\\b(?:FOR|WH|BR|CN|I)\\b"
+          "match": "\\b(?:FOR|FE|WH|BR|CN|I)\\b"
         },
         {
           "name": "keyword.control.flow.fgai",
@@ -456,7 +456,7 @@
         },
         {
           "name": "keyword.other.section.fgai",
-          "match": "\\b(?:DATA|ENDDATA|BODY|BLOB|ENDBLOB|B64|SIZE|HASH|STORE|NOTE|ENDNOTE|TXT|CRT|MOD|BY|ON|RE|ST)\\b"
+          "match": "\\b(?:CELL|MDCELL|ENDCELL|DATA|ENDDATA|BODY|BLOB|ENDBLOB|B64|SIZE|HASH|STORE|NOTE|ENDNOTE|TXT|CRT|MOD|BY|ON|RE|ST)\\b"
         }
       ]
     },

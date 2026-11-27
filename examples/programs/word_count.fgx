@@ -1,0 +1,20 @@
+# Count the words on standard input and print the most frequent first.
+#
+#     fgx run examples/programs/word_count.fgx -- 3 < notes.txt
+#
+# Words that occur equally often are listed in alphabetical order: the list is
+# sorted by name first, and `sort_by` keeps that order among equals.
+fn main(top: usize) -> i64 effects [io.read, io.write, alloc]:
+    let counts: Map[str, i64] = map_new()
+    for line in read_input().lines():
+        for word in line.to_lower().split(" "):
+            let clean: str = word.trim()
+            if clean.is_empty():
+                continue
+            counts.set(clean, counts.get_or(clean, 0) + 1)
+    let words: Vec[str] = counts.keys()
+    words.sort()
+    words.sort_by(|a: str, b: str| counts.get_or(a, 0) > counts.get_or(b, 0))
+    for word in words[0 .. min(top, words.len)]:
+        println(f"{counts.get_or(word, 0)} {word}")
+    return 0

@@ -21,6 +21,14 @@ Stage 20 provides a dependency-free editor package for the first Forgentex workf
 - Patch approval preview backed by `fgx patch <source> <patch> --review`.
 - architecture filters for unsafe, assembly, ABI, x86_64, ARM/AArch64, and RISC-V slices.
 
+### Notebooks
+
+A `.fgx` file with `cell` items is a notebook (`docs/notebooks.md`). **Reopen
+Editor With… → Forgentex Notebook** shows every top-level item as a cell: prose
+renders, code and definitions stay editable, and saving writes the file back
+byte for byte. Running a cell runs the notebook through it with `fgx notebook
+run --through`, and tables appear as HTML.
+
 ### The project filesystem
 
 A Forgentex file can carry its data, its bytes, and a graph of remarks beside
@@ -80,6 +88,7 @@ cargo build --release --bin fgx
 node test/grammar-coverage.js
 node test/snippet-check.js
 node test/extension-smoke.js
+node test/notebook-check.js
 ```
 
 `grammar-coverage.js` checks the grammars against the parser's keyword surface

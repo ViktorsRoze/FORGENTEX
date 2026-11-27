@@ -1,0 +1,18 @@
+# Number the lines of standard input.
+#
+#     fgx run examples/programs/number_lines.fgx -- "> " < notes.txt
+#
+# The numbered lines go to standard output and the count to standard error, so
+# the output can be piped on without the count in it. `read_line` answers
+# `None` at the end of the input, and the `match` says what happens then.
+fn main(prefix: str) -> i64 effects [io.read, io.write]:
+    let count: i64 = 0
+    while true:
+        match read_line():
+            case Some(line):
+                count += 1
+                println(f"{prefix}{count}: {line}")
+            case None:
+                break
+    eprintln(f"{count} lines")
+    return 0

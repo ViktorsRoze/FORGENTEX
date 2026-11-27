@@ -128,6 +128,8 @@ fn core_socket_outside_net_run_is_unavailable() {
             Expr::String("127.0.0.1:9".to_string()),
             Expr::String("x".to_string()),
         ],
+        method: false,
+        labels: Vec::new(),
     };
     let err = crate::interp::eval_expr_for_test(&program, &call)
         .err()

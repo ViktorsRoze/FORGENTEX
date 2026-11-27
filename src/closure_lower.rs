@@ -150,6 +150,7 @@ fn lower_body(
                 start,
                 end,
                 body,
+                ..
             } => {
                 lower_expr(
                     start,
@@ -187,6 +188,40 @@ fn lower_body(
                     generated,
                 );
             }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                lower_expr(
+                    iterable,
+                    None,
+                    bindings,
+                    module_index,
+                    parent,
+                    ordinal,
+                    occupied,
+                    function_params,
+                    generated,
+                );
+                let mut nested_bindings = bindings.clone();
+                nested_bindings.insert(var.clone(), Type::Unknown);
+                if let Some(key) = key {
+                    nested_bindings.insert(key.clone(), Type::Unknown);
+                }
+                lower_body(
+                    body,
+                    &mut nested_bindings,
+                    expected_return,
+                    module_index,
+                    parent,
+                    ordinal,
+                    occupied,
+                    function_params,
+                    generated,
+                );
+            }
             Stmt::While { cond, body } => {
                 lower_expr(
                     cond,
@@ -212,7 +247,9 @@ fn lower_body(
                     generated,
                 );
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 lower_expr(
                     scrutinee,
                     None,
@@ -268,7 +305,7 @@ fn lower_body(
                 function_params,
                 generated,
             ),
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 let expected = match target {
                     Expr::Var(name) => bindings.get(name).cloned(),
                     _ => None,
@@ -329,7 +366,38 @@ fn lower_expr(
     }
 
     match expr {
-        Expr::Call { name, args } => {
+        Expr::Array(items) => {
+            let elem = crate::monomorphize::list_element_type(expected).cloned();
+            for item in items.iter_mut() {
+                lower_expr(
+                    item,
+                    elem.as_ref(),
+                    bindings,
+                    module_index,
+                    parent,
+                    ordinal,
+                    occupied,
+                    function_params,
+                    generated,
+                );
+            }
+        }
+        Expr::FormatString { values, .. } => {
+            for value in values.iter_mut() {
+                lower_expr(
+                    value,
+                    None,
+                    bindings,
+                    module_index,
+                    parent,
+                    ordinal,
+                    occupied,
+                    function_params,
+                    generated,
+                );
+            }
+        }
+        Expr::Call { name, args, .. } => {
             let params = (!bindings.contains_key(name))
                 .then(|| function_params.get(name).cloned())
                 .flatten();
@@ -347,7 +415,10 @@ fn lower_expr(
                 );
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             lower_expr(
                 expr,
                 None,
@@ -387,6 +458,30 @@ fn lower_expr(
                 function_params,
                 generated,
             );
+        }
+        // A branch is the conditional's value, so it takes the same context.
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            for (child, child_expected) in [
+                (cond.as_mut(), None),
+                (then_value.as_mut(), expected),
+                (else_value.as_mut(), expected),
+            ] {
+                lower_expr(
+                    child,
+                    child_expected,
+                    bindings,
+                    module_index,
+                    parent,
+                    ordinal,
+                    occupied,
+                    function_params,
+                    generated,
+                );
+            }
         }
         Expr::SliceRange { base, start, end } => {
             for child in [base.as_mut(), start.as_mut(), end.as_mut()] {
@@ -502,14 +597,29 @@ fn expression_captures(
     match expr {
         Expr::Var(name) => !lambda_params.contains(name),
         Expr::Lambda { .. } => true,
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => {
             expression_captures(expr, lambda_params, outer_bindings)
         }
         Expr::Binary { left, right, .. } => {
             expression_captures(left, lambda_params, outer_bindings)
                 || expression_captures(right, lambda_params, outer_bindings)
         }
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            expression_captures(cond, lambda_params, outer_bindings)
+                || expression_captures(then_value, lambda_params, outer_bindings)
+                || expression_captures(else_value, lambda_params, outer_bindings)
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => items
+            .iter()
+            .any(|item| expression_captures(item, lambda_params, outer_bindings)),
+        Expr::Call { name, args, .. } => {
             (outer_bindings.contains_key(name) && !lambda_params.contains(name))
                 || args
                     .iter()
@@ -561,6 +671,7 @@ mod tests {
                 public_symbols: Vec::new(),
                 program: parse_human(source).unwrap(),
                 source_hash: String::new(),
+                source: source.to_string(),
                 token_cost: 0,
                 dependency: false,
                 standard: false,

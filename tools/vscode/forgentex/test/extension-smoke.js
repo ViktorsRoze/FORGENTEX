@@ -159,7 +159,17 @@ const vscodeStub = {
     onDidChangeTextDocument: (fn) => { registered.listeners.change = fn; return { dispose: () => {} }; },
     onDidCloseTextDocument: (fn) => { registered.listeners.close = fn; return { dispose: () => {} }; },
     openTextDocument: async (opts) => opts,
-    findFiles: async () => []
+    findFiles: async () => [],
+    registerNotebookSerializer: (type, serializer) => {
+      registered.notebookSerializer = { type, serializer };
+      return { dispose: () => {} };
+    }
+  },
+  notebooks: {
+    createNotebookController: (id, notebookType, label) => {
+      registered.notebookController = { id, notebookType, label };
+      return { id, notebookType, label, dispose: () => {} };
+    }
   },
   window: {
     activeTextEditor: undefined,
@@ -257,6 +267,14 @@ async function main() {
   // 1. activate() must wire every provider and command.
   const context = { subscriptions: [] };
   extension.activate(context);
+  check(
+    registered.notebookSerializer && registered.notebookSerializer.type === "forgentex-notebook",
+    "activate registers the notebook serializer"
+  );
+  check(
+    registered.notebookController && registered.notebookController.notebookType === "forgentex-notebook",
+    "activate registers the notebook controller"
+  );
   // Compared against the manifest rather than a fixed number, so adding a
   // command cannot quietly go unregistered and cannot break this check either.
   const contributed = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"))

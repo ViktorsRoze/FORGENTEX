@@ -1,0 +1,1977 @@
+{
+ "schema": "forgentex.token_corpus.v1",
+ "encodings": [
+  "o200k_base",
+  "cl100k_base"
+ ],
+ "files": [
+  {
+   "file": "examples/abi/layout_demo.fgx",
+   "human": {
+    "o200k_base": 106,
+    "cl100k_base": 109
+   },
+   "agent": {
+    "o200k_base": 88,
+    "cl100k_base": 91
+   }
+  },
+  {
+   "file": "examples/agent/payment_receipt.fgx",
+   "human": {
+    "o200k_base": 128,
+    "cl100k_base": 123
+   },
+   "agent": {
+    "o200k_base": 125,
+    "cl100k_base": 120
+   }
+  },
+  {
+   "file": "examples/agent/signed_patch.fgx",
+   "human": {
+    "o200k_base": 131,
+    "cl100k_base": 127
+   },
+   "agent": {
+    "o200k_base": 131,
+    "cl100k_base": 127
+   }
+  },
+  {
+   "file": "examples/agent/triage.fgx",
+   "human": {
+    "o200k_base": 537,
+    "cl100k_base": 535
+   },
+   "agent": {
+    "o200k_base": 535,
+    "cl100k_base": 530
+   }
+  },
+  {
+   "file": "examples/apps/directory_inventory/src/main.fgx",
+   "human": {
+    "o200k_base": 46,
+    "cl100k_base": 46
+   },
+   "agent": {
+    "o200k_base": 47,
+    "cl100k_base": 47
+   }
+  },
+  {
+   "file": "examples/apps/media_visualizer/src/main.fgx",
+   "human": {
+    "o200k_base": 1459,
+    "cl100k_base": 1457
+   },
+   "agent": {
+    "o200k_base": 1471,
+    "cl100k_base": 1459
+   }
+  },
+  {
+   "file": "examples/apps/scoped_copy/src/main.fgx",
+   "human": {
+    "o200k_base": 62,
+    "cl100k_base": 62
+   },
+   "agent": {
+    "o200k_base": 62,
+    "cl100k_base": 62
+   }
+  },
+  {
+   "file": "examples/apps/wav_waveform/src/main.fgx",
+   "human": {
+    "o200k_base": 1102,
+    "cl100k_base": 1093
+   },
+   "agent": {
+    "o200k_base": 1153,
+    "cl100k_base": 1144
+   }
+  },
+  {
+   "file": "examples/arch/aarch64_copy_neon.fgx",
+   "human": {
+    "o200k_base": 77,
+    "cl100k_base": 76
+   },
+   "agent": {
+    "o200k_base": 76,
+    "cl100k_base": 76
+   }
+  },
+  {
+   "file": "examples/arch/aarch64_popcount.fgx",
+   "human": {
+    "o200k_base": 61,
+    "cl100k_base": 60
+   },
+   "agent": {
+    "o200k_base": 61,
+    "cl100k_base": 61
+   }
+  },
+  {
+   "file": "examples/arch/riscv64_add.fgx",
+   "human": {
+    "o200k_base": 62,
+    "cl100k_base": 63
+   },
+   "agent": {
+    "o200k_base": 59,
+    "cl100k_base": 60
+   }
+  },
+  {
+   "file": "examples/arch/riscv64_vector_add_v.fgx",
+   "human": {
+    "o200k_base": 81,
+    "cl100k_base": 82
+   },
+   "agent": {
+    "o200k_base": 79,
+    "cl100k_base": 80
+   }
+  },
+  {
+   "file": "examples/arch/x86_64_popcount.fgx",
+   "human": {
+    "o200k_base": 64,
+    "cl100k_base": 63
+   },
+   "agent": {
+    "o200k_base": 64,
+    "cl100k_base": 64
+   }
+  },
+  {
+   "file": "examples/async/deterministic_tasks.fgx",
+   "human": {
+    "o200k_base": 633,
+    "cl100k_base": 626
+   },
+   "agent": {
+    "o200k_base": 657,
+    "cl100k_base": 650
+   }
+  },
+  {
+   "file": "examples/async/structured_task_group.fgx",
+   "human": {
+    "o200k_base": 488,
+    "cl100k_base": 488
+   },
+   "agent": {
+    "o200k_base": 500,
+    "cl100k_base": 500
+   }
+  },
+  {
+   "file": "examples/audio/src/dsp.fgx",
+   "human": {
+    "o200k_base": 870,
+    "cl100k_base": 869
+   },
+   "agent": {
+    "o200k_base": 878,
+    "cl100k_base": 877
+   }
+  },
+  {
+   "file": "examples/capsule/add_gain_i16_c.fgx",
+   "human": {
+    "o200k_base": 170,
+    "cl100k_base": 170
+   },
+   "agent": {
+    "o200k_base": 165,
+    "cl100k_base": 165
+   }
+  },
+  {
+   "file": "examples/capsule/add_gain_i16_cpp.fgx",
+   "human": {
+    "o200k_base": 181,
+    "cl100k_base": 180
+   },
+   "agent": {
+    "o200k_base": 176,
+    "cl100k_base": 175
+   }
+  },
+  {
+   "file": "examples/capsule/add_gain_i16_rust.fgx",
+   "human": {
+    "o200k_base": 192,
+    "cl100k_base": 192
+   },
+   "agent": {
+    "o200k_base": 190,
+    "cl100k_base": 190
+   }
+  },
+  {
+   "file": "examples/capsule/add_gain_i16_zig.fgx",
+   "human": {
+    "o200k_base": 162,
+    "cl100k_base": 161
+   },
+   "agent": {
+    "o200k_base": 161,
+    "cl100k_base": 160
+   }
+  },
+  {
+   "file": "examples/capsule/atomic_mutable_c.fgx",
+   "human": {
+    "o200k_base": 240,
+    "cl100k_base": 240
+   },
+   "agent": {
+    "o200k_base": 232,
+    "cl100k_base": 232
+   }
+  },
+  {
+   "file": "examples/capsule/backup_bash.fgx",
+   "human": {
+    "o200k_base": 115,
+    "cl100k_base": 115
+   },
+   "agent": {
+    "o200k_base": 120,
+    "cl100k_base": 120
+   }
+  },
+  {
+   "file": "examples/capsule/celsius_python.fgx",
+   "human": {
+    "o200k_base": 113,
+    "cl100k_base": 113
+   },
+   "agent": {
+    "o200k_base": 115,
+    "cl100k_base": 115
+   }
+  },
+  {
+   "file": "examples/capsule/checksum_utf8_c.fgx",
+   "human": {
+    "o200k_base": 138,
+    "cl100k_base": 138
+   },
+   "agent": {
+    "o200k_base": 136,
+    "cl100k_base": 136
+   }
+  },
+  {
+   "file": "examples/capsule/checksum_utf8_cpp.fgx",
+   "human": {
+    "o200k_base": 159,
+    "cl100k_base": 158
+   },
+   "agent": {
+    "o200k_base": 156,
+    "cl100k_base": 155
+   }
+  },
+  {
+   "file": "examples/capsule/checksum_utf8_rust.fgx",
+   "human": {
+    "o200k_base": 163,
+    "cl100k_base": 163
+   },
+   "agent": {
+    "o200k_base": 163,
+    "cl100k_base": 163
+   }
+  },
+  {
+   "file": "examples/capsule/checksum_utf8_zig.fgx",
+   "human": {
+    "o200k_base": 129,
+    "cl100k_base": 128
+   },
+   "agent": {
+    "o200k_base": 131,
+    "cl100k_base": 130
+   }
+  },
+  {
+   "file": "examples/capsule/clamp_c.fgx",
+   "human": {
+    "o200k_base": 149,
+    "cl100k_base": 148
+   },
+   "agent": {
+    "o200k_base": 149,
+    "cl100k_base": 148
+   }
+  },
+  {
+   "file": "examples/capsule/clamp_rust.fgx",
+   "human": {
+    "o200k_base": 119,
+    "cl100k_base": 119
+   },
+   "agent": {
+    "o200k_base": 120,
+    "cl100k_base": 120
+   }
+  },
+  {
+   "file": "examples/capsule/clamp_zig.fgx",
+   "human": {
+    "o200k_base": 125,
+    "cl100k_base": 125
+   },
+   "agent": {
+    "o200k_base": 127,
+    "cl100k_base": 127
+   }
+  },
+  {
+   "file": "examples/capsule/dual_output_c.fgx",
+   "human": {
+    "o200k_base": 182,
+    "cl100k_base": 182
+   },
+   "agent": {
+    "o200k_base": 175,
+    "cl100k_base": 175
+   }
+  },
+  {
+   "file": "examples/capsule/fixed_samples_c.fgx",
+   "human": {
+    "o200k_base": 141,
+    "cl100k_base": 141
+   },
+   "agent": {
+    "o200k_base": 136,
+    "cl100k_base": 136
+   }
+  },
+  {
+   "file": "examples/capsule/fixed_samples_cpp.fgx",
+   "human": {
+    "o200k_base": 146,
+    "cl100k_base": 146
+   },
+   "agent": {
+    "o200k_base": 141,
+    "cl100k_base": 141
+   }
+  },
+  {
+   "file": "examples/capsule/fixed_samples_rust.fgx",
+   "human": {
+    "o200k_base": 182,
+    "cl100k_base": 182
+   },
+   "agent": {
+    "o200k_base": 175,
+    "cl100k_base": 175
+   }
+  },
+  {
+   "file": "examples/capsule/fixed_samples_zig.fgx",
+   "human": {
+    "o200k_base": 173,
+    "cl100k_base": 173
+   },
+   "agent": {
+    "o200k_base": 168,
+    "cl100k_base": 168
+   }
+  },
+  {
+   "file": "examples/capsule/grow_utf8_c.fgx",
+   "human": {
+    "o200k_base": 152,
+    "cl100k_base": 152
+   },
+   "agent": {
+    "o200k_base": 149,
+    "cl100k_base": 149
+   }
+  },
+  {
+   "file": "examples/capsule/grow_utf8_cpp.fgx",
+   "human": {
+    "o200k_base": 174,
+    "cl100k_base": 173
+   },
+   "agent": {
+    "o200k_base": 170,
+    "cl100k_base": 169
+   }
+  },
+  {
+   "file": "examples/capsule/grow_utf8_rust.fgx",
+   "human": {
+    "o200k_base": 166,
+    "cl100k_base": 166
+   },
+   "agent": {
+    "o200k_base": 165,
+    "cl100k_base": 165
+   }
+  },
+  {
+   "file": "examples/capsule/grow_utf8_zig.fgx",
+   "human": {
+    "o200k_base": 149,
+    "cl100k_base": 148
+   },
+   "agent": {
+    "o200k_base": 149,
+    "cl100k_base": 148
+   }
+  },
+  {
+   "file": "examples/capsule/live_clamp_c.fgx",
+   "human": {
+    "o200k_base": 147,
+    "cl100k_base": 147
+   },
+   "agent": {
+    "o200k_base": 149,
+    "cl100k_base": 149
+   }
+  },
+  {
+   "file": "examples/capsule/make_bytes_c.fgx",
+   "human": {
+    "o200k_base": 283,
+    "cl100k_base": 283
+   },
+   "agent": {
+    "o200k_base": 279,
+    "cl100k_base": 279
+   }
+  },
+  {
+   "file": "examples/capsule/make_bytes_rust.fgx",
+   "human": {
+    "o200k_base": 307,
+    "cl100k_base": 307
+   },
+   "agent": {
+    "o200k_base": 304,
+    "cl100k_base": 304
+   }
+  },
+  {
+   "file": "examples/capsule/make_bytes_zig.fgx",
+   "human": {
+    "o200k_base": 342,
+    "cl100k_base": 343
+   },
+   "agent": {
+    "o200k_base": 341,
+    "cl100k_base": 342
+   }
+  },
+  {
+   "file": "examples/capsule/make_gains_f32_c.fgx",
+   "human": {
+    "o200k_base": 240,
+    "cl100k_base": 240
+   },
+   "agent": {
+    "o200k_base": 238,
+    "cl100k_base": 238
+   }
+  },
+  {
+   "file": "examples/capsule/make_gains_f32_rust.fgx",
+   "human": {
+    "o200k_base": 279,
+    "cl100k_base": 279
+   },
+   "agent": {
+    "o200k_base": 275,
+    "cl100k_base": 275
+   }
+  },
+  {
+   "file": "examples/capsule/make_gains_f32_zig.fgx",
+   "human": {
+    "o200k_base": 291,
+    "cl100k_base": 291
+   },
+   "agent": {
+    "o200k_base": 289,
+    "cl100k_base": 289
+   }
+  },
+  {
+   "file": "examples/capsule/make_greeting_c.fgx",
+   "human": {
+    "o200k_base": 253,
+    "cl100k_base": 253
+   },
+   "agent": {
+    "o200k_base": 247,
+    "cl100k_base": 247
+   }
+  },
+  {
+   "file": "examples/capsule/make_greeting_cpp.fgx",
+   "human": {
+    "o200k_base": 291,
+    "cl100k_base": 289
+   },
+   "agent": {
+    "o200k_base": 282,
+    "cl100k_base": 280
+   }
+  },
+  {
+   "file": "examples/capsule/make_greeting_rust.fgx",
+   "human": {
+    "o200k_base": 251,
+    "cl100k_base": 251
+   },
+   "agent": {
+    "o200k_base": 247,
+    "cl100k_base": 247
+   }
+  },
+  {
+   "file": "examples/capsule/make_greeting_zig.fgx",
+   "human": {
+    "o200k_base": 236,
+    "cl100k_base": 237
+   },
+   "agent": {
+    "o200k_base": 234,
+    "cl100k_base": 235
+   }
+  },
+  {
+   "file": "examples/capsule/make_ids_u64_c.fgx",
+   "human": {
+    "o200k_base": 295,
+    "cl100k_base": 295
+   },
+   "agent": {
+    "o200k_base": 289,
+    "cl100k_base": 289
+   }
+  },
+  {
+   "file": "examples/capsule/make_ids_u64_rust.fgx",
+   "human": {
+    "o200k_base": 338,
+    "cl100k_base": 338
+   },
+   "agent": {
+    "o200k_base": 332,
+    "cl100k_base": 332
+   }
+  },
+  {
+   "file": "examples/capsule/make_ids_u64_zig.fgx",
+   "human": {
+    "o200k_base": 371,
+    "cl100k_base": 372
+   },
+   "agent": {
+    "o200k_base": 367,
+    "cl100k_base": 368
+   }
+  },
+  {
+   "file": "examples/capsule/make_marks_i64_c.fgx",
+   "human": {
+    "o200k_base": 276,
+    "cl100k_base": 276
+   },
+   "agent": {
+    "o200k_base": 270,
+    "cl100k_base": 270
+   }
+  },
+  {
+   "file": "examples/capsule/make_marks_i64_rust.fgx",
+   "human": {
+    "o200k_base": 305,
+    "cl100k_base": 305
+   },
+   "agent": {
+    "o200k_base": 299,
+    "cl100k_base": 299
+   }
+  },
+  {
+   "file": "examples/capsule/make_offsets_isize_c.fgx",
+   "human": {
+    "o200k_base": 288,
+    "cl100k_base": 285
+   },
+   "agent": {
+    "o200k_base": 281,
+    "cl100k_base": 278
+   }
+  },
+  {
+   "file": "examples/capsule/make_offsets_isize_rust.fgx",
+   "human": {
+    "o200k_base": 308,
+    "cl100k_base": 305
+   },
+   "agent": {
+    "o200k_base": 302,
+    "cl100k_base": 299
+   }
+  },
+  {
+   "file": "examples/capsule/make_offsets_isize_zig.fgx",
+   "human": {
+    "o200k_base": 353,
+    "cl100k_base": 353
+   },
+   "agent": {
+    "o200k_base": 349,
+    "cl100k_base": 349
+   }
+  },
+  {
+   "file": "examples/capsule/make_pixels_u32_c.fgx",
+   "human": {
+    "o200k_base": 272,
+    "cl100k_base": 272
+   },
+   "agent": {
+    "o200k_base": 266,
+    "cl100k_base": 266
+   }
+  },
+  {
+   "file": "examples/capsule/make_pixels_u32_rust.fgx",
+   "human": {
+    "o200k_base": 300,
+    "cl100k_base": 300
+   },
+   "agent": {
+    "o200k_base": 294,
+    "cl100k_base": 294
+   }
+  },
+  {
+   "file": "examples/capsule/make_precise_f64_c.fgx",
+   "human": {
+    "o200k_base": 245,
+    "cl100k_base": 245
+   },
+   "agent": {
+    "o200k_base": 243,
+    "cl100k_base": 243
+   }
+  },
+  {
+   "file": "examples/capsule/make_precise_f64_rust.fgx",
+   "human": {
+    "o200k_base": 295,
+    "cl100k_base": 294
+   },
+   "agent": {
+    "o200k_base": 291,
+    "cl100k_base": 290
+   }
+  },
+  {
+   "file": "examples/capsule/make_precise_f64_zig.fgx",
+   "human": {
+    "o200k_base": 298,
+    "cl100k_base": 298
+   },
+   "agent": {
+    "o200k_base": 296,
+    "cl100k_base": 296
+   }
+  },
+  {
+   "file": "examples/capsule/make_records_c.fgx",
+   "human": {
+    "o200k_base": 257,
+    "cl100k_base": 257
+   },
+   "agent": {
+    "o200k_base": 247,
+    "cl100k_base": 247
+   }
+  },
+  {
+   "file": "examples/capsule/make_records_cpp.fgx",
+   "human": {
+    "o200k_base": 272,
+    "cl100k_base": 271
+   },
+   "agent": {
+    "o200k_base": 262,
+    "cl100k_base": 261
+   }
+  },
+  {
+   "file": "examples/capsule/make_records_rust.fgx",
+   "human": {
+    "o200k_base": 339,
+    "cl100k_base": 338
+   },
+   "agent": {
+    "o200k_base": 326,
+    "cl100k_base": 325
+   }
+  },
+  {
+   "file": "examples/capsule/make_records_zig.fgx",
+   "human": {
+    "o200k_base": 341,
+    "cl100k_base": 341
+   },
+   "agent": {
+    "o200k_base": 332,
+    "cl100k_base": 332
+   }
+  },
+  {
+   "file": "examples/capsule/make_samples_c.fgx",
+   "human": {
+    "o200k_base": 278,
+    "cl100k_base": 278
+   },
+   "agent": {
+    "o200k_base": 272,
+    "cl100k_base": 272
+   }
+  },
+  {
+   "file": "examples/capsule/make_samples_rust.fgx",
+   "human": {
+    "o200k_base": 300,
+    "cl100k_base": 300
+   },
+   "agent": {
+    "o200k_base": 294,
+    "cl100k_base": 294
+   }
+  },
+  {
+   "file": "examples/capsule/make_samples_zig.fgx",
+   "human": {
+    "o200k_base": 350,
+    "cl100k_base": 351
+   },
+   "agent": {
+    "o200k_base": 346,
+    "cl100k_base": 347
+   }
+  },
+  {
+   "file": "examples/capsule/make_sizes_usize_c.fgx",
+   "human": {
+    "o200k_base": 285,
+    "cl100k_base": 285
+   },
+   "agent": {
+    "o200k_base": 278,
+    "cl100k_base": 278
+   }
+  },
+  {
+   "file": "examples/capsule/make_sizes_usize_cpp.fgx",
+   "human": {
+    "o200k_base": 340,
+    "cl100k_base": 339
+   },
+   "agent": {
+    "o200k_base": 331,
+    "cl100k_base": 330
+   }
+  },
+  {
+   "file": "examples/capsule/make_sizes_usize_rust.fgx",
+   "human": {
+    "o200k_base": 322,
+    "cl100k_base": 321
+   },
+   "agent": {
+    "o200k_base": 316,
+    "cl100k_base": 315
+   }
+  },
+  {
+   "file": "examples/capsule/make_sizes_usize_zig.fgx",
+   "human": {
+    "o200k_base": 347,
+    "cl100k_base": 348
+   },
+   "agent": {
+    "o200k_base": 343,
+    "cl100k_base": 344
+   }
+  },
+  {
+   "file": "examples/capsule/make_values_c.fgx",
+   "human": {
+    "o200k_base": 275,
+    "cl100k_base": 275
+   },
+   "agent": {
+    "o200k_base": 269,
+    "cl100k_base": 269
+   }
+  },
+  {
+   "file": "examples/capsule/make_values_rust.fgx",
+   "human": {
+    "o200k_base": 297,
+    "cl100k_base": 297
+   },
+   "agent": {
+    "o200k_base": 291,
+    "cl100k_base": 291
+   }
+  },
+  {
+   "file": "examples/capsule/make_values_zig.fgx",
+   "human": {
+    "o200k_base": 348,
+    "cl100k_base": 349
+   },
+   "agent": {
+    "o200k_base": 344,
+    "cl100k_base": 345
+   }
+  },
+  {
+   "file": "examples/capsule/mutate_records_c.fgx",
+   "human": {
+    "o200k_base": 190,
+    "cl100k_base": 190
+   },
+   "agent": {
+    "o200k_base": 183,
+    "cl100k_base": 183
+   }
+  },
+  {
+   "file": "examples/capsule/mutate_records_cpp.fgx",
+   "human": {
+    "o200k_base": 196,
+    "cl100k_base": 196
+   },
+   "agent": {
+    "o200k_base": 189,
+    "cl100k_base": 189
+   }
+  },
+  {
+   "file": "examples/capsule/mutate_records_rust.fgx",
+   "human": {
+    "o200k_base": 260,
+    "cl100k_base": 260
+   },
+   "agent": {
+    "o200k_base": 250,
+    "cl100k_base": 250
+   }
+  },
+  {
+   "file": "examples/capsule/mutate_records_zig.fgx",
+   "human": {
+    "o200k_base": 228,
+    "cl100k_base": 227
+   },
+   "agent": {
+    "o200k_base": 220,
+    "cl100k_base": 219
+   }
+  },
+  {
+   "file": "examples/capsule/nested_array_c.fgx",
+   "human": {
+    "o200k_base": 208,
+    "cl100k_base": 208
+   },
+   "agent": {
+    "o200k_base": 198,
+    "cl100k_base": 198
+   }
+  },
+  {
+   "file": "examples/capsule/nested_array_cpp.fgx",
+   "human": {
+    "o200k_base": 214,
+    "cl100k_base": 214
+   },
+   "agent": {
+    "o200k_base": 204,
+    "cl100k_base": 204
+   }
+  },
+  {
+   "file": "examples/capsule/nested_array_rust.fgx",
+   "human": {
+    "o200k_base": 263,
+    "cl100k_base": 261
+   },
+   "agent": {
+    "o200k_base": 248,
+    "cl100k_base": 246
+   }
+  },
+  {
+   "file": "examples/capsule/nested_array_zig.fgx",
+   "human": {
+    "o200k_base": 253,
+    "cl100k_base": 255
+   },
+   "agent": {
+    "o200k_base": 241,
+    "cl100k_base": 243
+   }
+  },
+  {
+   "file": "examples/capsule/nested_bounds_c.fgx",
+   "human": {
+    "o200k_base": 167,
+    "cl100k_base": 167
+   },
+   "agent": {
+    "o200k_base": 152,
+    "cl100k_base": 152
+   }
+  },
+  {
+   "file": "examples/capsule/nested_bounds_rust.fgx",
+   "human": {
+    "o200k_base": 239,
+    "cl100k_base": 239
+   },
+   "agent": {
+    "o200k_base": 221,
+    "cl100k_base": 221
+   }
+  },
+  {
+   "file": "examples/capsule/nested_bounds_zig.fgx",
+   "human": {
+    "o200k_base": 225,
+    "cl100k_base": 225
+   },
+   "agent": {
+    "o200k_base": 210,
+    "cl100k_base": 210
+   }
+  },
+  {
+   "file": "examples/capsule/normalize_python.fgx",
+   "human": {
+    "o200k_base": 149,
+    "cl100k_base": 148
+   },
+   "agent": {
+    "o200k_base": 150,
+    "cl100k_base": 150
+   }
+  },
+  {
+   "file": "examples/capsule/order_total_java.fgx",
+   "human": {
+    "o200k_base": 307,
+    "cl100k_base": 297
+   },
+   "agent": {
+    "o200k_base": 303,
+    "cl100k_base": 294
+   }
+  },
+  {
+   "file": "examples/capsule/persist_bytes_c.fgx",
+   "human": {
+    "o200k_base": 288,
+    "cl100k_base": 288
+   },
+   "agent": {
+    "o200k_base": 287,
+    "cl100k_base": 287
+   }
+  },
+  {
+   "file": "examples/capsule/price_oracle_solidity.fgx",
+   "human": {
+    "o200k_base": 188,
+    "cl100k_base": 187
+   },
+   "agent": {
+    "o200k_base": 189,
+    "cl100k_base": 189
+   }
+  },
+  {
+   "file": "examples/capsule/record_slice_c.fgx",
+   "human": {
+    "o200k_base": 133,
+    "cl100k_base": 133
+   },
+   "agent": {
+    "o200k_base": 126,
+    "cl100k_base": 126
+   }
+  },
+  {
+   "file": "examples/capsule/record_slice_cpp.fgx",
+   "human": {
+    "o200k_base": 138,
+    "cl100k_base": 138
+   },
+   "agent": {
+    "o200k_base": 131,
+    "cl100k_base": 131
+   }
+  },
+  {
+   "file": "examples/capsule/record_slice_rust.fgx",
+   "human": {
+    "o200k_base": 198,
+    "cl100k_base": 198
+   },
+   "agent": {
+    "o200k_base": 188,
+    "cl100k_base": 188
+   }
+  },
+  {
+   "file": "examples/capsule/record_slice_zig.fgx",
+   "human": {
+    "o200k_base": 167,
+    "cl100k_base": 166
+   },
+   "agent": {
+    "o200k_base": 160,
+    "cl100k_base": 159
+   }
+  },
+  {
+   "file": "examples/capsule/render_params_c.fgx",
+   "human": {
+    "o200k_base": 137,
+    "cl100k_base": 137
+   },
+   "agent": {
+    "o200k_base": 129,
+    "cl100k_base": 129
+   }
+  },
+  {
+   "file": "examples/capsule/render_params_rust.fgx",
+   "human": {
+    "o200k_base": 196,
+    "cl100k_base": 196
+   },
+   "agent": {
+    "o200k_base": 188,
+    "cl100k_base": 188
+   }
+  },
+  {
+   "file": "examples/capsule/render_params_zig.fgx",
+   "human": {
+    "o200k_base": 188,
+    "cl100k_base": 188
+   },
+   "agent": {
+    "o200k_base": 182,
+    "cl100k_base": 182
+   }
+  },
+  {
+   "file": "examples/capsule/saxpy_cuda.fgx",
+   "human": {
+    "o200k_base": 207,
+    "cl100k_base": 203
+   },
+   "agent": {
+    "o200k_base": 206,
+    "cl100k_base": 203
+   }
+  },
+  {
+   "file": "examples/capsule/saxpy_live_cuda.fgx",
+   "human": {
+    "o200k_base": 499,
+    "cl100k_base": 485
+   },
+   "agent": {
+    "o200k_base": 489,
+    "cl100k_base": 475
+   }
+  },
+  {
+   "file": "examples/capsule/scene_metrics_c.fgx",
+   "human": {
+    "o200k_base": 141,
+    "cl100k_base": 141
+   },
+   "agent": {
+    "o200k_base": 135,
+    "cl100k_base": 135
+   }
+  },
+  {
+   "file": "examples/capsule/stats_python.fgx",
+   "human": {
+    "o200k_base": 137,
+    "cl100k_base": 135
+   },
+   "agent": {
+    "o200k_base": 138,
+    "cl100k_base": 138
+   }
+  },
+  {
+   "file": "examples/capsule/struct_array_c.fgx",
+   "human": {
+    "o200k_base": 175,
+    "cl100k_base": 175
+   },
+   "agent": {
+    "o200k_base": 166,
+    "cl100k_base": 166
+   }
+  },
+  {
+   "file": "examples/capsule/struct_array_cpp.fgx",
+   "human": {
+    "o200k_base": 182,
+    "cl100k_base": 182
+   },
+   "agent": {
+    "o200k_base": 173,
+    "cl100k_base": 173
+   }
+  },
+  {
+   "file": "examples/capsule/struct_array_rust.fgx",
+   "human": {
+    "o200k_base": 232,
+    "cl100k_base": 231
+   },
+   "agent": {
+    "o200k_base": 218,
+    "cl100k_base": 217
+   }
+  },
+  {
+   "file": "examples/capsule/struct_array_zig.fgx",
+   "human": {
+    "o200k_base": 222,
+    "cl100k_base": 223
+   },
+   "agent": {
+    "o200k_base": 211,
+    "cl100k_base": 212
+   }
+  },
+  {
+   "file": "examples/capsule/sum_i16_c.fgx",
+   "human": {
+    "o200k_base": 139,
+    "cl100k_base": 139
+   },
+   "agent": {
+    "o200k_base": 137,
+    "cl100k_base": 137
+   }
+  },
+  {
+   "file": "examples/capsule/sum_i16_rust.fgx",
+   "human": {
+    "o200k_base": 147,
+    "cl100k_base": 147
+   },
+   "agent": {
+    "o200k_base": 148,
+    "cl100k_base": 148
+   }
+  },
+  {
+   "file": "examples/capsule/sum_i16_zig.fgx",
+   "human": {
+    "o200k_base": 133,
+    "cl100k_base": 132
+   },
+   "agent": {
+    "o200k_base": 135,
+    "cl100k_base": 134
+   }
+  },
+  {
+   "file": "examples/capsule/title_utf8_c.fgx",
+   "human": {
+    "o200k_base": 156,
+    "cl100k_base": 156
+   },
+   "agent": {
+    "o200k_base": 153,
+    "cl100k_base": 153
+   }
+  },
+  {
+   "file": "examples/capsule/title_utf8_cpp.fgx",
+   "human": {
+    "o200k_base": 178,
+    "cl100k_base": 177
+   },
+   "agent": {
+    "o200k_base": 174,
+    "cl100k_base": 173
+   }
+  },
+  {
+   "file": "examples/capsule/title_utf8_rust.fgx",
+   "human": {
+    "o200k_base": 163,
+    "cl100k_base": 164
+   },
+   "agent": {
+    "o200k_base": 162,
+    "cl100k_base": 163
+   }
+  },
+  {
+   "file": "examples/capsule/title_utf8_zig.fgx",
+   "human": {
+    "o200k_base": 144,
+    "cl100k_base": 143
+   },
+   "agent": {
+    "o200k_base": 145,
+    "cl100k_base": 144
+   }
+  },
+  {
+   "file": "examples/capsule/web_counter.fgx",
+   "human": {
+    "o200k_base": 303,
+    "cl100k_base": 302
+   },
+   "agent": {
+    "o200k_base": 308,
+    "cl100k_base": 306
+   }
+  },
+  {
+   "file": "examples/capsule/web_session.fgx",
+   "human": {
+    "o200k_base": 315,
+    "cl100k_base": 314
+   },
+   "agent": {
+    "o200k_base": 315,
+    "cl100k_base": 313
+   }
+  },
+  {
+   "file": "examples/crypto/hashing.fgx",
+   "human": {
+    "o200k_base": 90,
+    "cl100k_base": 90
+   },
+   "agent": {
+    "o200k_base": 90,
+    "cl100k_base": 90
+   }
+  },
+  {
+   "file": "examples/dotnet/discount.fgx",
+   "human": {
+    "o200k_base": 105,
+    "cl100k_base": 105
+   },
+   "agent": {
+    "o200k_base": 106,
+    "cl100k_base": 106
+   }
+  },
+  {
+   "file": "examples/go/scale.fgx",
+   "human": {
+    "o200k_base": 79,
+    "cl100k_base": 79
+   },
+   "agent": {
+    "o200k_base": 80,
+    "cl100k_base": 80
+   }
+  },
+  {
+   "file": "examples/hello.fgx",
+   "human": {
+    "o200k_base": 37,
+    "cl100k_base": 37
+   },
+   "agent": {
+    "o200k_base": 32,
+    "cl100k_base": 32
+   }
+  },
+  {
+   "file": "examples/io/file_copy.fgx",
+   "human": {
+    "o200k_base": 64,
+    "cl100k_base": 64
+   },
+   "agent": {
+    "o200k_base": 63,
+    "cl100k_base": 63
+   }
+  },
+  {
+   "file": "examples/io/real_copy.fgx",
+   "human": {
+    "o200k_base": 81,
+    "cl100k_base": 81
+   },
+   "agent": {
+    "o200k_base": 82,
+    "cl100k_base": 82
+   }
+  },
+  {
+   "file": "examples/julia/norm.fgx",
+   "human": {
+    "o200k_base": 220,
+    "cl100k_base": 220
+   },
+   "agent": {
+    "o200k_base": 221,
+    "cl100k_base": 221
+   }
+  },
+  {
+   "file": "examples/jvm/tax.fgx",
+   "human": {
+    "o200k_base": 124,
+    "cl100k_base": 125
+   },
+   "agent": {
+    "o200k_base": 125,
+    "cl100k_base": 126
+   }
+  },
+  {
+   "file": "examples/media/audio_mix.fgx",
+   "human": {
+    "o200k_base": 151,
+    "cl100k_base": 151
+   },
+   "agent": {
+    "o200k_base": 128,
+    "cl100k_base": 128
+   }
+  },
+  {
+   "file": "examples/media/audio_mix_simd.fgx",
+   "human": {
+    "o200k_base": 391,
+    "cl100k_base": 391
+   },
+   "agent": {
+    "o200k_base": 387,
+    "cl100k_base": 383
+   }
+  },
+  {
+   "file": "examples/media/bitreader.fgx",
+   "human": {
+    "o200k_base": 87,
+    "cl100k_base": 87
+   },
+   "agent": {
+    "o200k_base": 78,
+    "cl100k_base": 78
+   }
+  },
+  {
+   "file": "examples/media/h264_nal_header.fgx",
+   "human": {
+    "o200k_base": 133,
+    "cl100k_base": 136
+   },
+   "agent": {
+    "o200k_base": 127,
+    "cl100k_base": 130
+   }
+  },
+  {
+   "file": "examples/media/idct4x4.fgx",
+   "human": {
+    "o200k_base": 61,
+    "cl100k_base": 61
+   },
+   "agent": {
+    "o200k_base": 56,
+    "cl100k_base": 56
+   }
+  },
+  {
+   "file": "examples/media/popcount_aarch64.fgx",
+   "human": {
+    "o200k_base": 61,
+    "cl100k_base": 60
+   },
+   "agent": {
+    "o200k_base": 61,
+    "cl100k_base": 61
+   }
+  },
+  {
+   "file": "examples/media/popcount_riscv64.fgx",
+   "human": {
+    "o200k_base": 63,
+    "cl100k_base": 63
+   },
+   "agent": {
+    "o200k_base": 63,
+    "cl100k_base": 64
+   }
+  },
+  {
+   "file": "examples/media/popcount_x86.fgx",
+   "human": {
+    "o200k_base": 62,
+    "cl100k_base": 61
+   },
+   "agent": {
+    "o200k_base": 62,
+    "cl100k_base": 62
+   }
+  },
+  {
+   "file": "examples/moonbit/checksum.fgx",
+   "human": {
+    "o200k_base": 298,
+    "cl100k_base": 298
+   },
+   "agent": {
+    "o200k_base": 301,
+    "cl100k_base": 301
+   }
+  },
+  {
+   "file": "examples/native/src/exact_math.fgx",
+   "human": {
+    "o200k_base": 141,
+    "cl100k_base": 141
+   },
+   "agent": {
+    "o200k_base": 140,
+    "cl100k_base": 140
+   }
+  },
+  {
+   "file": "examples/network/agent_ping.fgx",
+   "human": {
+    "o200k_base": 108,
+    "cl100k_base": 107
+   },
+   "agent": {
+    "o200k_base": 106,
+    "cl100k_base": 105
+   }
+  },
+  {
+   "file": "examples/network/tcp_ping.fgx",
+   "human": {
+    "o200k_base": 63,
+    "cl100k_base": 63
+   },
+   "agent": {
+    "o200k_base": 63,
+    "cl100k_base": 63
+   }
+  },
+  {
+   "file": "examples/notebooks/triage.fgx",
+   "human": {
+    "o200k_base": 603,
+    "cl100k_base": 599
+   },
+   "agent": {
+    "o200k_base": 626,
+    "cl100k_base": 617
+   }
+  },
+  {
+   "file": "examples/packages/codec_app/src/app.fgx",
+   "human": {
+    "o200k_base": 27,
+    "cl100k_base": 27
+   },
+   "agent": {
+    "o200k_base": 26,
+    "cl100k_base": 26
+   }
+  },
+  {
+   "file": "examples/packages/codec_common/src/common.fgx",
+   "human": {
+    "o200k_base": 25,
+    "cl100k_base": 25
+   },
+   "agent": {
+    "o200k_base": 24,
+    "cl100k_base": 24
+   }
+  },
+  {
+   "file": "examples/pipeline/artifact_preview.fgx",
+   "human": {
+    "o200k_base": 401,
+    "cl100k_base": 401
+   },
+   "agent": {
+    "o200k_base": 399,
+    "cl100k_base": 392
+   }
+  },
+  {
+   "file": "examples/pipeline/extended_integer_buffers.fgx",
+   "human": {
+    "o200k_base": 434,
+    "cl100k_base": 434
+   },
+   "agent": {
+    "o200k_base": 428,
+    "cl100k_base": 421
+   }
+  },
+  {
+   "file": "examples/pipeline/fan_in.fgx",
+   "human": {
+    "o200k_base": 331,
+    "cl100k_base": 331
+   },
+   "agent": {
+    "o200k_base": 352,
+    "cl100k_base": 340
+   }
+  },
+  {
+   "file": "examples/pipeline/float_buffers.fgx",
+   "human": {
+    "o200k_base": 781,
+    "cl100k_base": 781
+   },
+   "agent": {
+    "o200k_base": 777,
+    "cl100k_base": 764
+   }
+  },
+  {
+   "file": "examples/pipeline/move_handoff.fgx",
+   "human": {
+    "o200k_base": 407,
+    "cl100k_base": 407
+   },
+   "agent": {
+    "o200k_base": 401,
+    "cl100k_base": 394
+   }
+  },
+  {
+   "file": "examples/pipeline/music_preview.fgx",
+   "human": {
+    "o200k_base": 266,
+    "cl100k_base": 266
+   },
+   "agent": {
+    "o200k_base": 264,
+    "cl100k_base": 257
+   }
+  },
+  {
+   "file": "examples/pipeline/render_encode_final.fgx",
+   "human": {
+    "o200k_base": 1323,
+    "cl100k_base": 1321
+   },
+   "agent": {
+    "o200k_base": 1320,
+    "cl100k_base": 1308
+   }
+  },
+  {
+   "file": "examples/pipeline/render_encode_png.fgx",
+   "human": {
+    "o200k_base": 3017,
+    "cl100k_base": 2997
+   },
+   "agent": {
+    "o200k_base": 3020,
+    "cl100k_base": 2990
+   }
+  },
+  {
+   "file": "examples/pipeline/render_encode_preview.fgx",
+   "human": {
+    "o200k_base": 1328,
+    "cl100k_base": 1325
+   },
+   "agent": {
+    "o200k_base": 1325,
+    "cl100k_base": 1312
+   }
+  },
+  {
+   "file": "examples/pipeline/render_preview.fgx",
+   "human": {
+    "o200k_base": 760,
+    "cl100k_base": 759
+   },
+   "agent": {
+    "o200k_base": 756,
+    "cl100k_base": 748
+   }
+  },
+  {
+   "file": "examples/pipeline/source_graph.fgx",
+   "human": {
+    "o200k_base": 366,
+    "cl100k_base": 366
+   },
+   "agent": {
+    "o200k_base": 390,
+    "cl100k_base": 378
+   }
+  },
+  {
+   "file": "examples/pipeline/typed_buffers.fgx",
+   "human": {
+    "o200k_base": 769,
+    "cl100k_base": 769
+   },
+   "agent": {
+    "o200k_base": 757,
+    "cl100k_base": 744
+   }
+  },
+  {
+   "file": "examples/pipeline/update_handoff.fgx",
+   "human": {
+    "o200k_base": 426,
+    "cl100k_base": 426
+   },
+   "agent": {
+    "o200k_base": 419,
+    "cl100k_base": 412
+   }
+  },
+  {
+   "file": "examples/pipeline/versioned_updates.fgx",
+   "human": {
+    "o200k_base": 717,
+    "cl100k_base": 717
+   },
+   "agent": {
+    "o200k_base": 707,
+    "cl100k_base": 694
+   }
+  },
+  {
+   "file": "examples/pipeline/wide_integer_buffers.fgx",
+   "human": {
+    "o200k_base": 823,
+    "cl100k_base": 819
+   },
+   "agent": {
+    "o200k_base": 809,
+    "cl100k_base": 792
+   }
+  },
+  {
+   "file": "examples/polyglot/pipeline.fgx",
+   "human": {
+    "o200k_base": 149,
+    "cl100k_base": 149
+   },
+   "agent": {
+    "o200k_base": 155,
+    "cl100k_base": 152
+   }
+  },
+  {
+   "file": "examples/programs/number_lines.fgx",
+   "human": {
+    "o200k_base": 79,
+    "cl100k_base": 79
+   },
+   "agent": {
+    "o200k_base": 91,
+    "cl100k_base": 91
+   }
+  },
+  {
+   "file": "examples/programs/stock_report.fgx",
+   "human": {
+    "o200k_base": 275,
+    "cl100k_base": 274
+   },
+   "agent": {
+    "o200k_base": 286,
+    "cl100k_base": 285
+   }
+  },
+  {
+   "file": "examples/programs/word_count.fgx",
+   "human": {
+    "o200k_base": 169,
+    "cl100k_base": 169
+   },
+   "agent": {
+    "o200k_base": 176,
+    "cl100k_base": 176
+   }
+  },
+  {
+   "file": "examples/project/media/audio.fgx",
+   "human": {
+    "o200k_base": 128,
+    "cl100k_base": 128
+   },
+   "agent": {
+    "o200k_base": 111,
+    "cl100k_base": 111
+   }
+  },
+  {
+   "file": "examples/project/media/bitstream.fgx",
+   "human": {
+    "o200k_base": 190,
+    "cl100k_base": 192
+   },
+   "agent": {
+    "o200k_base": 181,
+    "cl100k_base": 183
+   }
+  },
+  {
+   "file": "examples/project/media/types.fgx",
+   "human": {
+    "o200k_base": 53,
+    "cl100k_base": 54
+   },
+   "agent": {
+    "o200k_base": 41,
+    "cl100k_base": 42
+   }
+  },
+  {
+   "file": "examples/project/music/timeline.fgx",
+   "human": {
+    "o200k_base": 272,
+    "cl100k_base": 276
+   },
+   "agent": {
+    "o200k_base": 272,
+    "cl100k_base": 276
+   }
+  },
+  {
+   "file": "examples/project_fs/sales_review.fgx",
+   "human": {
+    "o200k_base": 297,
+    "cl100k_base": 299
+   },
+   "agent": {
+    "o200k_base": 310,
+    "cl100k_base": 314
+   }
+  },
+  {
+   "file": "examples/public_0_1/arrays_and_borrows.fgx",
+   "human": {
+    "o200k_base": 69,
+    "cl100k_base": 69
+   },
+   "agent": {
+    "o200k_base": 68,
+    "cl100k_base": 68
+   }
+  },
+  {
+   "file": "examples/public_0_1/collections.fgx",
+   "human": {
+    "o200k_base": 109,
+    "cl100k_base": 109
+   },
+   "agent": {
+    "o200k_base": 110,
+    "cl100k_base": 110
+   }
+  },
+  {
+   "file": "examples/public_0_1/portable_core.fgx",
+   "human": {
+    "o200k_base": 187,
+    "cl100k_base": 187
+   },
+   "agent": {
+    "o200k_base": 198,
+    "cl100k_base": 198
+   }
+  },
+  {
+   "file": "examples/smoke/arithmetic.fgx",
+   "human": {
+    "o200k_base": 30,
+    "cl100k_base": 30
+   },
+   "agent": {
+    "o200k_base": 28,
+    "cl100k_base": 28
+   }
+  },
+  {
+   "file": "examples/smoke/asm_review_only.fgx",
+   "human": {
+    "o200k_base": 61,
+    "cl100k_base": 60
+   },
+   "agent": {
+    "o200k_base": 61,
+    "cl100k_base": 61
+   }
+  },
+  {
+   "file": "examples/smoke/borrow_alias_bad.fgx",
+   "human": {
+    "o200k_base": 56,
+    "cl100k_base": 56
+   },
+   "agent": {
+    "o200k_base": 51,
+    "cl100k_base": 51
+   }
+  },
+  {
+   "file": "examples/smoke/branching.fgx",
+   "human": {
+    "o200k_base": 40,
+    "cl100k_base": 40
+   },
+   "agent": {
+    "o200k_base": 44,
+    "cl100k_base": 44
+   }
+  },
+  {
+   "file": "examples/smoke/inline_tests.fgx",
+   "human": {
+    "o200k_base": 123,
+    "cl100k_base": 121
+   },
+   "agent": {
+    "o200k_base": 132,
+    "cl100k_base": 130
+   }
+  },
+  {
+   "file": "examples/smoke/loop_sum.fgx",
+   "human": {
+    "o200k_base": 52,
+    "cl100k_base": 52
+   },
+   "agent": {
+    "o200k_base": 50,
+    "cl100k_base": 50
+   }
+  },
+  {
+   "file": "examples/smoke/move_if_bad.fgx",
+   "human": {
+    "o200k_base": 40,
+    "cl100k_base": 40
+   },
+   "agent": {
+    "o200k_base": 39,
+    "cl100k_base": 39
+   }
+  },
+  {
+   "file": "examples/smoke/raw_pointer_bad.fgx",
+   "human": {
+    "o200k_base": 19,
+    "cl100k_base": 19
+   },
+   "agent": {
+    "o200k_base": 19,
+    "cl100k_base": 19
+   }
+  },
+  {
+   "file": "examples/smoke/slice_write.fgx",
+   "human": {
+    "o200k_base": 39,
+    "cl100k_base": 39
+   },
+   "agent": {
+    "o200k_base": 35,
+    "cl100k_base": 35
+   }
+  },
+  {
+   "file": "examples/smoke/struct_point.fgx",
+   "human": {
+    "o200k_base": 51,
+    "cl100k_base": 51
+   },
+   "agent": {
+    "o200k_base": 46,
+    "cl100k_base": 46
+   }
+  },
+  {
+   "file": "examples/ts/classify.fgx",
+   "human": {
+    "o200k_base": 103,
+    "cl100k_base": 103
+   },
+   "agent": {
+    "o200k_base": 104,
+    "cl100k_base": 104
+   }
+  },
+  {
+   "file": "examples/web/one_roof.fgx",
+   "human": {
+    "o200k_base": 169,
+    "cl100k_base": 169
+   },
+   "agent": {
+    "o200k_base": 174,
+    "cl100k_base": 171
+   }
+  }
+ ],
+ "totals": {
+  "human": {
+   "o200k_base": 46730,
+   "cl100k_base": 46622
+  },
+  "agent": {
+   "o200k_base": 46285,
+   "cl100k_base": 46014
+  }
+ }
+}

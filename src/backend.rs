@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{Expr, FunctionDecl, Item, Program, Stmt, Type};
 use crate::c_backend::build_c_project;
-use crate::diag::{diagnostics_array_to_json, diagnostics_to_json};
+use crate::diag::{diagnostics_array_to_json, diagnostics_to_lines};
 use crate::effects::{analyze as analyze_effects, effects_to_json};
 use crate::format::format_expr;
 use crate::parser::parse_file;
@@ -338,11 +338,12 @@ pub(crate) fn generate_ready_backend_ir(input: &Path, backend: &str) -> Result<B
         if !diagnostics.is_empty() {
             return Err(format!(
                 "project has diagnostics and IR was not generated:\n{}",
-                diagnostics_to_json(&diagnostics)
+                diagnostics_to_lines(&diagnostics)
             ));
         }
         let mut project = load_project(input)?;
         crate::monomorphize::monomorphize_project(&mut project)?;
+        crate::consts::inline_project(&mut project);
         crate::closure_lower::lower_non_capturing_closures(&mut project);
         return generate_ready_backend_ir_from_project(&project, backend);
     }
@@ -664,7 +665,7 @@ pub fn generate_backend_ir(input: &Path) -> Result<BackendIr, String> {
     if !diagnostics.is_empty() {
         return Err(format!(
             "project has diagnostics and IR was not generated:\n{}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     let project = load_project(input)?;
@@ -680,7 +681,7 @@ fn generate_file_backend_ir(input: &Path) -> Result<BackendIr, String> {
     if !diagnostics.is_empty() {
         return Err(format!(
             "file has diagnostics and IR was not generated:\n{}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     let public = single_file_public_symbols(&source);
@@ -1115,21 +1116,26 @@ fn lower_program_module_to_ir(
     public: &BTreeSet<String>,
     native_vec_element_names: &BTreeSet<String>,
 ) -> IrModule {
-    let capsule_names = program
-        .capsules()
-        .map(|capsule| capsule.name.clone())
-        .collect::<BTreeSet<_>>();
-    let trait_names = program
-        .traits()
-        .map(|decl| decl.name.clone())
-        .collect::<BTreeSet<_>>();
+    let names = CalleeNames {
+        capsules: program
+            .capsules()
+            .map(|capsule| capsule.name.clone())
+            .collect(),
+        traits: program.traits().map(|decl| decl.name.clone()).collect(),
+        own: program
+            .functions()
+            .map(|function| function.name.clone())
+            .chain(program.structs().map(|decl| decl.name.clone()))
+            .collect(),
+        text_operators: crate::typecheck::text_operator_functions(program),
+    };
     let mut enums = Vec::new();
     let mut structs = Vec::new();
     let mut functions = Vec::new();
     for item in &program.items {
         match item {
             // Data, blob, and note sections carry content, not behaviour.
-            Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+            Item::Const(_) | Item::Data(_) | Item::Blob(_) | Item::Note(_) | Item::Cell(_) => {}
             Item::Enum(decl) => enums.push(IrEnum {
                 id: decl.id.clone(),
                 name: decl.name.clone(),
@@ -1159,8 +1165,7 @@ fn lower_program_module_to_ir(
             Item::Function(function) => functions.push(lower_function(
                 function,
                 public,
-                &capsule_names,
-                &trait_names,
+                &names,
                 native_vec_element_names,
             )),
             // Capsules are review-only foreign code; tests and shares are
@@ -1187,8 +1192,7 @@ fn lower_program_module_to_ir(
 fn lower_function(
     function: &FunctionDecl,
     public: &BTreeSet<String>,
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
+    names: &CalleeNames,
     native_vec_element_names: &BTreeSet<String>,
 ) -> IrFunction {
     let metadata = target_metadata_for_function(function);
@@ -1196,13 +1200,8 @@ fn lower_function(
         label: "entry".to_string(),
         instructions: lower_stmts(&function.body),
     }];
-    let backend_contracts = backend_contracts_for_function(
-        function,
-        &blocks,
-        capsule_names,
-        trait_names,
-        native_vec_element_names,
-    );
+    let backend_contracts =
+        backend_contracts_for_function(function, &blocks, names, native_vec_element_names);
     IrFunction {
         id: function.id.clone(),
         name: function.name.clone(),
@@ -1285,6 +1284,7 @@ fn lower_stmts(body: &[Stmt]) -> Vec<IrInstruction> {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
@@ -1297,11 +1297,39 @@ fn lower_stmts(body: &[Stmt]) -> Vec<IrInstruction> {
                         format_expr(end),
                         format!("body_len={}", body.len()),
                     ],
-                    ty: Some("usize".to_string()),
+                    // The counter's type: `usize`, or the one the loop names.
+                    ty: Some(Type::loop_counter(var_ty.as_ref()).to_agent()),
                 });
                 instructions.extend(lower_stmts(body));
                 instructions.push(IrInstruction {
                     op: "endfor".to_string(),
+                    args: Vec::new(),
+                    ty: None,
+                });
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                let mut args = key
+                    .iter()
+                    .map(|key| format!("key={key}"))
+                    .collect::<Vec<_>>();
+                args.extend([
+                    var.clone(),
+                    format_expr(iterable),
+                    format!("body_len={}", body.len()),
+                ]);
+                instructions.push(IrInstruction {
+                    op: "foreach".to_string(),
+                    args,
+                    ty: None,
+                });
+                instructions.extend(lower_stmts(body));
+                instructions.push(IrInstruction {
+                    op: "endforeach".to_string(),
                     args: Vec::new(),
                     ty: None,
                 });
@@ -1319,7 +1347,9 @@ fn lower_stmts(body: &[Stmt]) -> Vec<IrInstruction> {
                     ty: None,
                 });
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 instructions.push(IrInstruction {
                     op: "match".to_string(),
                     args: vec![format_expr(scrutinee), format!("arms={}", arms.len())],
@@ -1339,8 +1369,19 @@ fn lower_stmts(body: &[Stmt]) -> Vec<IrInstruction> {
                     ty: None,
                 });
             }
-            Stmt::Assign { target, expr } => instructions.push(IrInstruction {
-                op: "assign".to_string(),
+            // A compound assignment is its own op, so a reader that only knows
+            // `assign` refuses it rather than evaluating its target twice.
+            Stmt::Assign {
+                target,
+                expr,
+                compound,
+            } => instructions.push(IrInstruction {
+                op: if *compound {
+                    "assign.compound"
+                } else {
+                    "assign"
+                }
+                .to_string(),
                 args: vec![format_expr(target), format_expr(expr)],
                 ty: None,
             }),
@@ -1362,21 +1403,14 @@ fn lower_stmts(body: &[Stmt]) -> Vec<IrInstruction> {
 fn backend_contracts_for_function(
     function: &FunctionDecl,
     blocks: &[IrBlock],
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
+    names: &CalleeNames,
     native_vec_element_names: &BTreeSet<String>,
 ) -> Vec<IrBackendContract> {
     ["interp", "c", "zig"]
         .into_iter()
         .map(|backend| {
-            let blockers = backend_blockers(
-                function,
-                blocks,
-                backend,
-                capsule_names,
-                trait_names,
-                native_vec_element_names,
-            );
+            let blockers =
+                backend_blockers(function, blocks, backend, names, native_vec_element_names);
             IrBackendContract {
                 backend: backend.to_string(),
                 status: if blockers.is_empty() {
@@ -1394,8 +1428,7 @@ fn backend_blockers(
     function: &FunctionDecl,
     blocks: &[IrBlock],
     backend: &str,
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
+    names: &CalleeNames,
     native_vec_element_names: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut blockers = BTreeSet::new();
@@ -1416,6 +1449,11 @@ fn backend_blockers(
                     "generic_function:[{}]",
                     function.type_params.join(",")
                 ));
+            }
+            // `+` and `<` on text look like arithmetic until they are typed;
+            // lowered as arithmetic they would mean something else.
+            if names.text_operators.contains(&function.id) {
+                blockers.insert("op:text_operator".to_string());
             }
             let has_native_vec = function_has_native_vec(function, native_vec_element_names);
             let returns_native_option =
@@ -1441,8 +1479,7 @@ fn backend_blockers(
             );
             collect_source_expr_blockers(
                 &function.body,
-                capsule_names,
-                trait_names,
+                names,
                 native_vec_element_names,
                 returns_native_option,
                 &mut blockers,
@@ -1497,7 +1534,7 @@ fn collect_stmt_type_blockers(
                     blockers,
                 );
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
                 collect_stmt_type_blockers(
                     body,
                     allow_native_vec_local,
@@ -1578,11 +1615,11 @@ fn is_native_value_option(ty: &Type, native_vec_element_names: &BTreeSet<String>
 }
 
 fn is_pop_call(expr: &Expr) -> bool {
-    matches!(expr, Expr::Call { name, args } if name == "pop" && args.len() == 1)
+    matches!(expr, Expr::Call { name, args, .. } if name == "pop" && args.len() == 1)
 }
 
 fn is_native_option_constructor(expr: &Expr) -> bool {
-    matches!(expr, Expr::Call { name, args } if (name == "Some" && args.len() == 1) || (name == "None" && args.is_empty()))
+    matches!(expr, Expr::Call { name, args, .. } if (name == "Some" && args.len() == 1) || (name == "None" && args.is_empty()))
 }
 
 fn function_returns_native_option(
@@ -1647,7 +1684,7 @@ fn body_returns_only_native_options(
                     return false;
                 }
             }
-            Stmt::For { body, .. } | Stmt::While { body, .. } => {
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
                 if !body_returns_only_native_options(body, &options, expected, saw_return) {
                     return false;
                 }
@@ -1663,6 +1700,7 @@ fn body_returns_only_native_options(
             Stmt::Assign {
                 target: Expr::Var(name),
                 expr,
+                ..
             } if options.contains(name) => {
                 if !is_native_option_constructor(expr) {
                     return false;
@@ -1754,7 +1792,7 @@ fn stmts_have_native_vec(body: &[Stmt], native_vec_element_names: &BTreeSet<Stri
             stmts_have_native_vec(then_body, native_vec_element_names)
                 || stmts_have_native_vec(else_body, native_vec_element_names)
         }
-        Stmt::For { body, .. } | Stmt::While { body, .. } => {
+        Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
             stmts_have_native_vec(body, native_vec_element_names)
         }
         Stmt::Match { arms, .. } => arms
@@ -1765,7 +1803,7 @@ fn stmts_have_native_vec(body: &[Stmt], native_vec_element_names: &BTreeSet<Stri
 }
 
 fn is_vec_new(expr: &Expr) -> bool {
-    matches!(expr, Expr::Call { name, args } if name == "vec_new" && args.is_empty())
+    matches!(expr, Expr::Call { name, args, .. } if name == "vec_new" && args.is_empty())
 }
 
 /// Validate the deliberately small owned native-Vec subset. The source
@@ -1846,6 +1884,16 @@ fn collect_native_vec_blockers(
                     blockers,
                 );
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                collect_native_vec_expr_blockers(iterable, &vecs, false, blockers);
+                collect_native_vec_blockers(
+                    body,
+                    &vecs,
+                    native_vec_element_names,
+                    allow_returned_pop,
+                    blockers,
+                );
+            }
             Stmt::While { cond, body } => {
                 collect_native_vec_expr_blockers(cond, &vecs, false, blockers);
                 collect_native_vec_blockers(
@@ -1856,7 +1904,9 @@ fn collect_native_vec_blockers(
                     blockers,
                 );
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 collect_native_vec_expr_blockers(scrutinee, &vecs, false, blockers);
                 for arm in arms {
                     collect_native_vec_blockers(
@@ -1868,7 +1918,7 @@ fn collect_native_vec_blockers(
                     );
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 collect_native_vec_assignment_target_blockers(target, &vecs, blockers);
                 collect_native_vec_expr_blockers(expr, &vecs, false, blockers);
             }
@@ -1899,13 +1949,25 @@ fn collect_native_vec_expr_blockers(
         Expr::Var(name) if vecs.contains(name) => {
             blockers.insert("native_vec:ownership_escape".to_string());
         }
-        Expr::Call { name, args } if name == "vec_new" => {
+        Expr::Array(items) => {
+            blockers.insert("op:array_literal".to_string());
+            for item in items {
+                collect_native_vec_expr_blockers(item, vecs, false, blockers);
+            }
+        }
+        Expr::FormatString { values, .. } => {
+            blockers.insert("op:format_string".to_string());
+            for value in values {
+                collect_native_vec_expr_blockers(value, vecs, false, blockers);
+            }
+        }
+        Expr::Call { name, args, .. } if name == "vec_new" => {
             blockers.insert("native_vec:vec_new_requires_annotated_local".to_string());
             for arg in args {
                 collect_native_vec_expr_blockers(arg, vecs, false, blockers);
             }
         }
-        Expr::Call { name, args } if name == "push" => {
+        Expr::Call { name, args, .. } if name == "push" => {
             if args.len() != 2 || !is_local_vec_var(&args[0], vecs) {
                 blockers.insert("native_vec:push_requires_local_native_vec".to_string());
             }
@@ -1913,7 +1975,7 @@ fn collect_native_vec_expr_blockers(
                 collect_native_vec_expr_blockers(arg, vecs, false, blockers);
             }
         }
-        Expr::Call { name, args } if name == "pop" => {
+        Expr::Call { name, args, .. } if name == "pop" => {
             if !discarded || args.len() != 1 || !is_local_vec_var(&args[0], vecs) {
                 blockers.insert("native_vec:pop_requires_discarded_local_native_vec".to_string());
             }
@@ -1921,7 +1983,7 @@ fn collect_native_vec_expr_blockers(
                 collect_native_vec_expr_blockers(arg, vecs, false, blockers);
             }
         }
-        Expr::Call { name, args } if is_immediate_pop_consumer(name, args) => {
+        Expr::Call { name, args, .. } if is_immediate_pop_consumer(name, args) => {
             collect_native_vec_expr_blockers(&args[0], vecs, true, blockers);
             for arg in args.iter().skip(1) {
                 collect_native_vec_expr_blockers(arg, vecs, false, blockers);
@@ -1933,12 +1995,21 @@ fn collect_native_vec_expr_blockers(
             }
         }
         Expr::Lambda { body, .. } => collect_native_vec_expr_blockers(body, vecs, false, blockers),
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
             collect_native_vec_expr_blockers(expr, vecs, false, blockers)
         }
         Expr::Binary { left, right, .. } => {
             collect_native_vec_expr_blockers(left, vecs, false, blockers);
             collect_native_vec_expr_blockers(right, vecs, false, blockers);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_native_vec_expr_blockers(cond, vecs, false, blockers);
+            collect_native_vec_expr_blockers(then_value, vecs, false, blockers);
+            collect_native_vec_expr_blockers(else_value, vecs, false, blockers);
         }
         Expr::Field { base, field } if field == "len" && is_local_vec_var(base, vecs) => {}
         Expr::Field { base, .. } => collect_native_vec_expr_blockers(base, vecs, false, blockers),
@@ -1969,8 +2040,7 @@ fn is_local_vec_var(expr: &Expr, vecs: &BTreeSet<String>) -> bool {
 
 fn collect_source_expr_blockers(
     body: &[Stmt],
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
+    names: &CalleeNames,
     native_vec_element_names: &BTreeSet<String>,
     allow_returned_native_option: bool,
     blockers: &mut BTreeSet<String>,
@@ -1982,38 +2052,34 @@ fn collect_source_expr_blockers(
             } if is_native_value_option(ty, native_vec_element_names)
                 && is_native_option_constructor(expr) =>
             {
-                collect_native_option_constructor_args(expr, capsule_names, trait_names, blockers);
+                collect_native_option_constructor_args(expr, names, blockers);
             }
             Stmt::Let { expr, .. } | Stmt::Require(expr) | Stmt::Expr(expr) => {
-                collect_expr_source_blockers(expr, capsule_names, trait_names, blockers);
+                collect_expr_source_blockers(expr, names, blockers);
             }
             Stmt::Return(Some(expr))
                 if allow_returned_native_option && is_native_option_constructor(expr) =>
             {
-                collect_native_option_constructor_args(expr, capsule_names, trait_names, blockers);
+                collect_native_option_constructor_args(expr, names, blockers);
             }
-            Stmt::Return(Some(expr)) => {
-                collect_expr_source_blockers(expr, capsule_names, trait_names, blockers)
-            }
+            Stmt::Return(Some(expr)) => collect_expr_source_blockers(expr, names, blockers),
             Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Asm(_) => {}
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                collect_expr_source_blockers(cond, capsule_names, trait_names, blockers);
+                collect_expr_source_blockers(cond, names, blockers);
                 collect_source_expr_blockers(
                     then_body,
-                    capsule_names,
-                    trait_names,
+                    names,
                     native_vec_element_names,
                     allow_returned_native_option,
                     blockers,
                 );
                 collect_source_expr_blockers(
                     else_body,
-                    capsule_names,
-                    trait_names,
+                    names,
                     native_vec_element_names,
                     allow_returned_native_option,
                     blockers,
@@ -2022,125 +2088,205 @@ fn collect_source_expr_blockers(
             Stmt::For {
                 start, end, body, ..
             } => {
-                collect_expr_source_blockers(start, capsule_names, trait_names, blockers);
-                collect_expr_source_blockers(end, capsule_names, trait_names, blockers);
+                collect_expr_source_blockers(start, names, blockers);
+                collect_expr_source_blockers(end, names, blockers);
                 collect_source_expr_blockers(
                     body,
-                    capsule_names,
-                    trait_names,
+                    names,
+                    native_vec_element_names,
+                    allow_returned_native_option,
+                    blockers,
+                );
+            }
+            // Interpreter first, like a list literal: native lowering refuses a
+            // for-each until it is built, rather than lowering it with weaker semantics.
+            Stmt::ForEach { iterable, body, .. } => {
+                blockers.insert("op:for_each".to_string());
+                collect_expr_source_blockers(iterable, names, blockers);
+                collect_source_expr_blockers(
+                    body,
+                    names,
                     native_vec_element_names,
                     allow_returned_native_option,
                     blockers,
                 );
             }
             Stmt::While { cond, body } => {
-                collect_expr_source_blockers(cond, capsule_names, trait_names, blockers);
+                collect_expr_source_blockers(cond, names, blockers);
                 collect_source_expr_blockers(
                     body,
-                    capsule_names,
-                    trait_names,
+                    names,
                     native_vec_element_names,
                     allow_returned_native_option,
                     blockers,
                 );
             }
-            Stmt::Match { scrutinee, arms } => {
-                collect_expr_source_blockers(scrutinee, capsule_names, trait_names, blockers);
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                // Native `match` lowers a program enum's variants; a literal or
+                // an `Option`'s or a `Result`'s variant is interpreter-only.
+                let interpreter_only = arms.iter().any(|arm| match &arm.pattern {
+                    crate::ast::Pattern::Literal(_) => true,
+                    crate::ast::Pattern::Variant { path, .. } => !path.contains("::"),
+                    crate::ast::Pattern::Wildcard => false,
+                });
+                if interpreter_only {
+                    blockers.insert("op:match_pattern".to_string());
+                }
+                collect_expr_source_blockers(scrutinee, names, blockers);
                 for arm in arms {
                     collect_source_expr_blockers(
                         &arm.body,
-                        capsule_names,
-                        trait_names,
+                        names,
                         native_vec_element_names,
                         allow_returned_native_option,
                         blockers,
                     );
                 }
             }
-            Stmt::Assign { target, expr } if is_native_option_constructor(expr) => {
-                collect_expr_source_blockers(target, capsule_names, trait_names, blockers);
-                collect_native_option_constructor_args(expr, capsule_names, trait_names, blockers);
+            Stmt::Assign { target, expr, .. } if is_native_option_constructor(expr) => {
+                collect_expr_source_blockers(target, names, blockers);
+                collect_native_option_constructor_args(expr, names, blockers);
             }
-            Stmt::Assign { target, expr } => {
-                collect_expr_source_blockers(target, capsule_names, trait_names, blockers);
-                collect_expr_source_blockers(expr, capsule_names, trait_names, blockers);
+            Stmt::Assign {
+                target,
+                expr,
+                compound,
+            } => {
+                // Native code lowers `t op= v` as `t = t op v`, which is the
+                // same thing only when evaluating `t` twice changes nothing.
+                if *compound && expr_has_call(target) {
+                    blockers.insert("op:compound_assign_call_target".to_string());
+                }
+                collect_expr_source_blockers(target, names, blockers);
+                collect_expr_source_blockers(expr, names, blockers);
             }
         }
+    }
+}
+
+/// Whether evaluating an expression calls anything.
+fn expr_has_call(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } | Expr::Try(_) | Expr::Lambda { .. } => true,
+        Expr::Field { base, .. } => expr_has_call(base),
+        Expr::Index { base, index } => expr_has_call(base) || expr_has_call(index),
+        Expr::SliceRange { base, start, end } => {
+            expr_has_call(base) || expr_has_call(start) || expr_has_call(end)
+        }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => expr_has_call(expr),
+        Expr::Binary { left, right, .. } => expr_has_call(left) || expr_has_call(right),
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => expr_has_call(cond) || expr_has_call(then_value) || expr_has_call(else_value),
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            items.iter().any(expr_has_call)
+        }
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::String(_)
+        | Expr::Var(_)
+        | Expr::TraitConst { .. } => false,
     }
 }
 
 fn collect_native_option_constructor_args(
     expr: &Expr,
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
+    names: &CalleeNames,
     blockers: &mut BTreeSet<String>,
 ) {
     if let Expr::Call { args, .. } = expr {
         for arg in args {
-            collect_expr_source_blockers(arg, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(arg, names, blockers);
         }
     }
 }
 
-fn collect_expr_source_blockers(
-    expr: &Expr,
-    capsule_names: &BTreeSet<String>,
-    trait_names: &BTreeSet<String>,
-    blockers: &mut BTreeSet<String>,
-) {
+fn collect_expr_source_blockers(expr: &Expr, names: &CalleeNames, blockers: &mut BTreeSet<String>) {
     match expr {
         Expr::Lambda { body, .. } => {
             // Closures are interpreter-only until lowered (lang.4).
             blockers.insert("op:lambda".to_string());
-            collect_expr_source_blockers(body, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(body, names, blockers);
         }
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Var(_) => {}
         Expr::TraitConst { .. } => {
             blockers.insert("op:trait_const".to_string());
         }
-        Expr::Unary { expr, .. } => {
-            collect_expr_source_blockers(expr, capsule_names, trait_names, blockers)
+        Expr::Unary { expr, .. } => collect_expr_source_blockers(expr, names, blockers),
+        // Interpreter first: native lowering refuses `?` until its early return is
+        // built there with the same meaning.
+        Expr::Try(expr) => {
+            blockers.insert("op:try".to_string());
+            collect_expr_source_blockers(expr, names, blockers)
         }
         Expr::Binary { left, right, .. } => {
-            collect_expr_source_blockers(left, capsule_names, trait_names, blockers);
-            collect_expr_source_blockers(right, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(left, names, blockers);
+            collect_expr_source_blockers(right, names, blockers);
         }
-        Expr::Call { name, args } => {
-            if is_interpreter_only_intrinsic(name)
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_source_blockers(cond, names, blockers);
+            collect_expr_source_blockers(then_value, names, blockers);
+            collect_expr_source_blockers(else_value, names, blockers);
+        }
+        // Interpreter first: native lowering refuses a list literal until it is
+        // built, rather than lowering it with weaker semantics.
+        Expr::Array(items) => {
+            blockers.insert("op:array_literal".to_string());
+            for item in items {
+                collect_expr_source_blockers(item, names, blockers);
+            }
+        }
+        // Interpreter first, like a list literal: native lowering refuses a format
+        // string until value rendering is built there with the same meaning.
+        Expr::FormatString { values, .. } => {
+            blockers.insert("op:format_string".to_string());
+            for value in values {
+                collect_expr_source_blockers(value, names, blockers);
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            if (is_interpreter_only_intrinsic(name) || names.reaches_builtin(name))
                 && !is_immediate_pop_consumer(name, args)
                 && !is_stored_option_consumer(name, args)
             {
                 blockers.insert(format!("intrinsic:{name}"));
             }
-            if capsule_names.contains(name) {
+            if names.capsules.contains(name) {
                 blockers.insert(format!("capsule:{name}"));
             }
             if name
                 .split_once("::")
-                .is_some_and(|(qualifier, _)| trait_names.contains(qualifier))
+                .is_some_and(|(qualifier, _)| names.traits.contains(qualifier))
             {
                 blockers.insert("op:trait_dispatch".to_string());
             }
             for arg in args {
-                collect_expr_source_blockers(arg, capsule_names, trait_names, blockers);
+                collect_expr_source_blockers(arg, names, blockers);
             }
         }
         Expr::Cast { ty, expr } => {
             collect_generic_type_blockers(ty, blockers);
-            collect_expr_source_blockers(expr, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(expr, names, blockers);
         }
-        Expr::Field { base, .. } => {
-            collect_expr_source_blockers(base, capsule_names, trait_names, blockers)
-        }
+        Expr::Field { base, .. } => collect_expr_source_blockers(base, names, blockers),
         Expr::Index { base, index } => {
-            collect_expr_source_blockers(base, capsule_names, trait_names, blockers);
-            collect_expr_source_blockers(index, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(base, names, blockers);
+            collect_expr_source_blockers(index, names, blockers);
         }
         Expr::SliceRange { base, start, end } => {
             blockers.insert("op:slice_range".to_string());
-            collect_expr_source_blockers(base, capsule_names, trait_names, blockers);
-            collect_expr_source_blockers(start, capsule_names, trait_names, blockers);
-            collect_expr_source_blockers(end, capsule_names, trait_names, blockers);
+            collect_expr_source_blockers(base, names, blockers);
+            collect_expr_source_blockers(start, names, blockers);
+            collect_expr_source_blockers(end, names, blockers);
         }
     }
 }
@@ -2165,7 +2311,7 @@ fn is_immediate_pop_consumer(name: &str, args: &[Expr]) -> bool {
     args.len() == expected
         && matches!(
             args.first(),
-            Some(Expr::Call { name, args }) if name == "pop" && args.len() == 1
+            Some(Expr::Call { name, args, .. }) if name == "pop" && args.len() == 1
         )
         && (name != "unwrap_or" || is_native_pop_fallback(&args[1]))
 }
@@ -2175,6 +2321,26 @@ fn is_native_pop_fallback(expr: &Expr) -> bool {
         expr,
         Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Var(_)
     )
+}
+
+/// The names a call can reach in the program being lowered.
+struct CalleeNames {
+    capsules: BTreeSet<String>,
+    traits: BTreeSet<String>,
+    /// The program's own functions and structs.
+    own: BTreeSet<String>,
+    /// The ids of the functions that join or order text with an operator.
+    text_operators: BTreeSet<String>,
+}
+
+impl CalleeNames {
+    /// Whether a call by this name reaches a built-in from the table, which
+    /// only the interpreter runs: the program has nothing of its own so named.
+    fn reaches_builtin(&self, name: &str) -> bool {
+        crate::builtins::lookup(name).is_some()
+            && !self.own.contains(name)
+            && !self.capsules.contains(name)
+    }
 }
 
 fn is_interpreter_only_intrinsic(name: &str) -> bool {
@@ -2189,6 +2355,12 @@ fn is_interpreter_only_intrinsic(name: &str) -> bool {
             | "is_ok"
             | "is_err"
             | "unwrap_or"
+            | "ok_or"
+            | "show"
+            | "markdown"
+            | "bar_chart"
+            | "line_chart"
+            | "clone"
             // These String operations allocate, return Option, or return Vec.
             // Source backends only lower the bounded borrowed subset for now.
             | "str_concat"
@@ -2196,6 +2368,22 @@ fn is_interpreter_only_intrinsic(name: &str) -> bool {
             | "str_slice"
             | "str_find"
             | "str_split"
+            | "str_trim"
+            | "str_starts_with"
+            | "str_ends_with"
+            | "str_replace"
+            | "str_to_upper"
+            | "str_to_lower"
+            | "str_to_int"
+            | "str_to_float"
+            | "vec_join"
+            | "vec_map"
+            | "vec_filter"
+            | "vec_any"
+            | "vec_all"
+            | "vec_find"
+            | "vec_fold"
+            | "vec_contains"
             | "alloc"
             // A carried payload lives in the source file. Lowering it would
             // mean emitting it as a static constant, which is a sound idea and

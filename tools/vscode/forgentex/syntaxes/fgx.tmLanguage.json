@@ -899,7 +899,7 @@
         },
         {
           "name": "keyword.other.section.fgx",
-          "match": "\\b(?:data|blob|note|content|inline|store|created|modified|sha256|bytes|status)\\b|\\breply-to\\b"
+          "match": "\\b(?:cell|data|blob|note|content|inline|store|created|modified|sha256|bytes|status)\\b|\\breply-to\\b"
         }
       ]
     },

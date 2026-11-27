@@ -11,7 +11,7 @@ use crate::backend::{
 use crate::borrow::analyze_borrows;
 use crate::borrow_conformance::{run_borrow_conformance, run_borrow_conformance_with_campaign};
 use crate::cfg::{back_edges, build_cfg, cfg_to_json, loop_carried_live};
-use crate::diag::diagnostics_to_json;
+use crate::diag::{diagnostics_to_json, diagnostics_to_lines};
 use crate::diagnostic_catalog::{
     build_fix_plan, diagnostic_catalog_json, diagnostic_catalog_text, explain_json, explain_text,
     FixPlanOptions,
@@ -65,6 +65,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "diagnostics" => cmd_diagnostics(&args[2..]),
         "explain" => cmd_explain(&args[2..]),
         "fmt" => cmd_fmt(&args[2..]),
+        "read" => cmd_read(&args[2..]),
+        "builtins" => cmd_builtins(&args[2..]),
         "roundtrip" => cmd_roundtrip(&args[2..]),
         "check" => cmd_check(&args[2..]),
         "borrow-report" => cmd_borrow_report(&args[2..]),
@@ -114,6 +116,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "effects" => cmd_effects(&args[2..]),
         "patch" => cmd_patch(&args[2..]),
         "run" => cmd_run(&args[2..]),
+        "notebook" => cmd_notebook(&args[2..]),
         "debug" => cmd_debug(&args[2..]),
         "dap" => cmd_dap(&args[2..]),
         "optimize" => cmd_optimize(&args[2..]),
@@ -134,8 +137,34 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             print_help();
             Ok(())
         }
-        command => Err(format!("unknown command '{command}'\n\n{}", help_text())),
+        command => Err(match closest_command(command) {
+            Some(close) => format!(
+                "unknown command '{command}'; did you mean `fgx {close}`? `fgx help` lists every command"
+            ),
+            None => format!("unknown command '{command}'; `fgx help` lists every command"),
+        }),
     }
+}
+
+/// The command nearest to a mistyped one, if one is near enough to be what
+/// was meant. A wrong command used to print the whole help, a hundred lines an
+/// agent then carries for the rest of its conversation.
+fn closest_command(wanted: &str) -> Option<String> {
+    let help = help_text();
+    let mut commands = help
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("fgx "))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|word| !word.starts_with('-') && !word.starts_with('<'))
+        .collect::<Vec<_>>();
+    commands.sort_unstable();
+    commands.dedup();
+    commands
+        .into_iter()
+        .map(|command| (crate::suggest::edit_distance(wanted, command), command))
+        .filter(|(distance, command)| *distance <= 2.max(command.len() / 3))
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, command)| command.to_string())
 }
 
 fn cmd_version(args: &[String]) -> Result<(), String> {
@@ -296,6 +325,70 @@ fn cmd_fmt(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `fgx builtins [<filter>] [--json|--markdown]`: the everyday built-in functions, each
+/// with its header as it would be declared — type parameters, bounds, and
+/// effects — and a line on what it does. A filter keeps the built-ins whose
+/// name or group contains it. This is the table the checker reads, so what it
+/// lists is what a program can call.
+fn cmd_builtins(args: &[String]) -> Result<(), String> {
+    let filter = args.iter().find(|arg| !arg.starts_with("--"));
+    let found = crate::builtins::matching(filter.map(String::as_str));
+    if found.is_empty() {
+        return Err(format!(
+            "no built-in matches '{}'; `fgx builtins` lists them all",
+            filter.map(String::as_str).unwrap_or_default()
+        ));
+    }
+    if args.iter().any(|arg| arg == "--markdown") {
+        // The whole table, as `docs/builtins.md` carries it.
+        print!("{}", crate::builtins::to_markdown());
+    } else if args.iter().any(|arg| arg == "--json") {
+        print!("{}", crate::builtins::to_json(&found));
+    } else {
+        print!("{}", crate::builtins::to_text(&found));
+    }
+    Ok(())
+}
+
+/// `fgx read <file> [--session <state>] [--fresh]`: print a file exactly as it
+/// is on disk. With a session, a later read prints only the items that changed
+/// since that session last read the file, still exactly as on disk, and names
+/// the rest in one line per run, so re-reading after an edit costs the edit
+/// rather than the file. `--fresh` prints everything again, for a reader that
+/// no longer holds what it was shown. A file that does not parse cannot be cut
+/// into items, so it is printed whole, with why.
+fn cmd_read(args: &[String]) -> Result<(), String> {
+    let file = required_arg(args, 0, "read <file> [--session <state>] [--fresh]")?;
+    let source = fs::read_to_string(file).map_err(|err| format!("failed to read {file}: {err}"))?;
+    let key = std::path::absolute(file)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| file.to_string());
+    let slices = crate::source_slices::item_slices(Path::new(file), &source);
+    let Some(session_path) = option_value(args, "--session").map(Path::new) else {
+        print!("{source}");
+        if let Err(error) = slices {
+            println!("{error}");
+        }
+        return Ok(());
+    };
+    let mut session = crate::read_session::ReadSession::load(session_path)?;
+    match slices {
+        Ok(slices) => {
+            let fresh = args.iter().any(|arg| arg == "--fresh");
+            print!("{}", session.read(&key, &slices, fresh));
+        }
+        Err(error) => {
+            print!("{source}");
+            if !source.ends_with('\n') {
+                println!();
+            }
+            println!("{error}");
+            session.forget(&key);
+        }
+    }
+    session.save(session_path)
+}
+
 fn cmd_roundtrip(args: &[String]) -> Result<(), String> {
     let file = required_arg(args, 0, "roundtrip <file> --to fgx|fgai")?;
     let to = option_value(args, "--to").unwrap_or("fgai");
@@ -330,12 +423,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         } else if diagnostics.is_empty() {
             println!("project check: ok");
         } else {
-            for diagnostic in &diagnostics {
-                println!(
-                    "{} {}: {}",
-                    diagnostic.code, diagnostic.node, diagnostic.message
-                );
-            }
+            println!("{}", diagnostics_to_lines(&diagnostics));
         }
         // A checker that reports errors must not exit successfully. The JSON
         // report is already on stdout, so a wrapper still gets the diagnostics;
@@ -361,12 +449,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     } else if diagnostics.is_empty() {
         println!("check: ok");
     } else {
-        for diagnostic in &diagnostics {
-            println!(
-                "{} {}: {}",
-                diagnostic.code, diagnostic.node, diagnostic.message
-            );
-        }
+        println!("{}", diagnostics_to_lines(&diagnostics));
     }
     // A checker that reports errors must not exit successfully. The report is
     // already on stdout, so a wrapper still receives every diagnostic; what
@@ -2247,7 +2330,7 @@ fn cmd_debug(args: &[String]) -> Result<(), String> {
         return Err(format!(
             "program has diagnostics and was not run:
 {}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     let entry =
@@ -2754,7 +2837,7 @@ fn cmd_patch(args: &[String]) -> Result<(), String> {
         println!("Type check after patch: ok");
     } else {
         println!("Type check after patch: diagnostics");
-        println!("{}", diagnostics_to_json(&diagnostics));
+        println!("{}", diagnostics_to_lines(&diagnostics));
     }
     if check_only {
         println!("Patch preview only: no patched source emitted.");
@@ -2767,14 +2850,162 @@ fn cmd_patch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `fgx notebook run <file> [--json] [--through <cell-id>]`: run a file's
+/// cells in order, in one session, and print each cell's outputs. A file with
+/// diagnostics is not run, as for `fgx run`; a cell that fails stops the run,
+/// and the report says which. `--through` stops after one cell, which is how
+/// an editor runs a single cell against the session before it.
+fn cmd_notebook(args: &[String]) -> Result<(), String> {
+    let usage = "notebook run <file> [--json] [--through <cell-id>] | notebook render <file> [--out <file>] [--fragment] | notebook cells <file>";
+    match args.first().map(String::as_str) {
+        Some("cells") => return cmd_notebook_cells(args),
+        Some("render") => return cmd_notebook_render(args, usage),
+        Some("run") => {}
+        _ => return Err(format!("usage: fgx {usage}")),
+    }
+    let file = required_arg(args, 1, usage)?;
+    let program = read_checked_notebook(file)?;
+    let through = option_value(args, "--through");
+    if let Some(target) = through {
+        let known = program
+            .items
+            .iter()
+            .any(|item| matches!(item, crate::ast::Item::Cell(cell) if cell.id == target));
+        if !known {
+            return Err(format!("{file} has no cell {target}"));
+        }
+    }
+    let run = crate::interp::notebook::run_notebook_through(&program, through);
+    if args.iter().any(|arg| arg == "--json") {
+        print!("{}", run.to_json());
+    } else {
+        print!("{}", run.to_text());
+    }
+    if run.ok() {
+        Ok(())
+    } else {
+        let stopped = run
+            .cells
+            .iter()
+            .find(|cell| matches!(cell.status, "error" | "stopped"))
+            .map(|cell| cell.id.clone())
+            .unwrap_or_default();
+        Err(format!("notebook stopped at {stopped}"))
+    }
+}
+
+/// A notebook file that parses, has cells, and checks clean: the only kind
+/// that runs.
+fn read_checked_notebook(file: &str) -> Result<crate::ast::Program, String> {
+    let program = read_program(file)?;
+    if !crate::notebook::is_notebook(&program) {
+        return Err(format!(
+            "{file} has no cells; a notebook is a file with `cell` items"
+        ));
+    }
+    let diagnostics = check(&program);
+    if !diagnostics.is_empty() {
+        return Err(format!(
+            "notebook has diagnostics and was not run:\n{}",
+            diagnostics_to_lines(&diagnostics)
+        ));
+    }
+    Ok(program)
+}
+
+/// `fgx notebook render <file> [--out <file>] [--fragment]`: run a notebook
+/// and write the run as one self-contained HTML page — prose, each cell's
+/// status, effects, and source, and its outputs as text, tables, and charts —
+/// to `--out`, or to standard output. `--fragment` leaves out the document
+/// wrapper, for a host that supplies its own. A run that stops still writes
+/// its page, since that page is how a reader sees where and why, and then
+/// exits as `run` does.
+fn cmd_notebook_render(args: &[String], usage: &str) -> Result<(), String> {
+    let file = required_arg(args, 1, usage)?;
+    let program = read_checked_notebook(file)?;
+    let run = crate::interp::notebook::run_notebook(&program);
+    let form = if args.iter().any(|arg| arg == "--fragment") {
+        crate::interp::notebook_html::PageForm::Fragment
+    } else {
+        crate::interp::notebook_html::PageForm::Document
+    };
+    let page = run.to_html(&program, file, form);
+    match option_value(args, "--out") {
+        Some(out) => {
+            fs::write(out, &page).map_err(|err| format!("failed to write {out}: {err}"))?;
+            println!("wrote {out}");
+        }
+        None => print!("{page}"),
+    }
+    if run.ok() {
+        Ok(())
+    } else {
+        let stopped = run
+            .cells
+            .iter()
+            .find(|cell| matches!(cell.status, "error" | "stopped"))
+            .map(|cell| cell.id.clone())
+            .unwrap_or_default();
+        Err(format!("notebook stopped at {stopped}"))
+    }
+}
+
+/// `fgx notebook cells <file>`: where each top-level item of a file starts,
+/// as JSON, so an editor can show a file as cells by slicing its text at these
+/// lines rather than parsing it a second time. An item starts at its first
+/// attribute line, or its header when it has none; it runs to where the next
+/// item starts, blank lines included, so the slices join back into the file.
+fn cmd_notebook_cells(args: &[String]) -> Result<(), String> {
+    let file = required_arg(args, 1, "notebook cells <file>")?;
+    let source = fs::read_to_string(file).map_err(|err| format!("failed to read {file}: {err}"))?;
+    let (program, starts) = crate::source_slices::item_starts(Path::new(file), &source)?;
+    let mut items = Vec::new();
+    for (item, (id, start_line)) in program.items.iter().zip(&starts) {
+        let (kind, name) = match item {
+            crate::ast::Item::Cell(cell) => (
+                if cell.kind_name() == "markdown" {
+                    "markdown"
+                } else {
+                    "code"
+                },
+                cell.name.as_str(),
+            ),
+            _ => ("item", ""),
+        };
+        items.push(format!(
+            "    {{\"id\": {}, \"kind\": \"{kind}\", \"name\": {}, \"start_line\": {start_line}}}",
+            crate::json::string(id),
+            crate::json::string(name),
+        ));
+    }
+    print!(
+        "{{\n  \"schema\": \"forgentex.notebook_cells.v1\",\n  \"items\": [\n{}\n  ]\n}}\n",
+        items.join(",\n")
+    );
+    Ok(())
+}
+
+/// `fgx run <file> [-- <argument>...]` runs the program's `main`, connected
+/// to standard input, output, and error; what `main` returns is the exit
+/// status. `--entry <function> --json-input <file>` instead calls one function
+/// with JSON arguments and prints its result as JSON, for tools and tests.
+///
+/// Either way a file with diagnostics is not run. Without `--live` the run is
+/// deterministic: it can print and read its input, and reaches no file,
+/// network, or capsule.
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let file = required_arg(args, 0, "run <file>")?;
+    // Everything after `--` belongs to the program.
+    let (args, program_args) = match args.iter().position(|arg| arg == "--") {
+        Some(split) => (&args[..split], &args[split + 1..]),
+        None => (args, &args[args.len()..]),
+    };
     let mut program = read_program(file)?;
     let diagnostics = check(&program);
     if !diagnostics.is_empty() {
         return Err(format!(
             "program has diagnostics and was not run:\n{}",
-            diagnostics_to_json(&diagnostics)
+            diagnostics_to_lines(&diagnostics)
         ));
     }
     // v3.2: `--opt` runs the dependency-free optimizer on the checked program
@@ -2782,63 +3013,94 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|arg| arg == "--opt") {
         let _ = crate::optimize::optimize_program(&mut program);
     }
-    if let Some(entry) = option_value(args, "--entry") {
+    let entry = option_value(args, "--entry");
+    let backend = option_value(args, "--backend").unwrap_or("interp");
+    // The random generator starts at 0, so a run repeats; `--seed N` picks
+    // another start, for every way the program runs.
+    if let Some(seed) = option_value(args, "--seed") {
+        let seed = seed
+            .parse::<u64>()
+            .map_err(|_| format!("--seed takes a whole number from 0, not '{seed}'"))?;
+        crate::interp::set_run_seed(seed);
+    }
+    // `--live` enables the hosted program runtime (rt.1 + dom.1): capsule
+    // calls reach real host runtimes and fs/net builtins run against the
+    // granted scopes, each domain gated and audited. Off by default so a
+    // plain run stays deterministic and touches nothing. `--allow-effects
+    // a,b` restricts capsule effects; `--grant-fs fs.read,fs.write` grants
+    // filesystem capabilities; `--grant-net host,...` allowlists endpoints.
+    let live = if args.iter().any(|arg| arg == "--live") {
+        let backend_kind =
+            backend_by_name(backend).ok_or_else(|| format!("unknown backend '{backend}'"))?;
+        if backend_kind.info().name != "interp" {
+            return Err(format!(
+                "backend '{}' does not support hosted live runs yet; use --backend interp",
+                backend_kind.info().name
+            ));
+        }
+        let split = |value: &str| {
+            value
+                .split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+        };
+        // rt.3: warm workers (one persistent process per capsule) are the
+        // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
+        // auto-respawn on worker death. `--cold` restores per-call spawn;
+        // `--warm` is accepted for compatibility (it is the default).
+        let warm = !args.iter().any(|arg| arg == "--cold");
+        // `--trusted` is the operator's explicit acceptance that managed
+        // capsules may run even when they declare limits the runtime cannot
+        // enforce; those are waived and named in the call's receipt. Every
+        // enforceable limit still applies. A capsule can never grant this.
+        Some(crate::interp::LiveGrants {
+            capsule_effects: option_value(args, "--allow-effects").map(split),
+            fs: option_value(args, "--grant-fs")
+                .map(split)
+                .unwrap_or_default(),
+            net: option_value(args, "--grant-net")
+                .map(split)
+                .unwrap_or_default(),
+            env: option_value(args, "--grant-env")
+                .map(split)
+                .unwrap_or_default(),
+            policy: crate::interp::CapsulePolicy {
+                warm,
+                managed: crate::managed_exec::ManagedPolicy {
+                    trusted: args.iter().any(|arg| arg == "--trusted"),
+                },
+            },
+        })
+    } else {
+        None
+    };
+    if let Some(entry) = entry {
+        if !program_args.is_empty() {
+            return Err(
+                "arguments after `--` go to `main`; an --entry run takes --json-input".to_string(),
+            );
+        }
         let input = if let Some(input_file) = option_value(args, "--json-input") {
             fs::read_to_string(input_file)
                 .map_err(|err| format!("failed to read json input {input_file}: {err}"))?
         } else {
             "{}".to_string()
         };
-        let backend = option_value(args, "--backend").unwrap_or("interp");
-        // `--live` enables the hosted program runtime (rt.1 + dom.1): capsule
-        // calls reach real host runtimes and fs/net builtins run against the
-        // granted scopes, each domain gated and audited. Off by default so a
-        // plain run stays deterministic and touches nothing. `--allow-effects
-        // a,b` restricts capsule effects; `--grant-fs fs.read,fs.write` grants
-        // filesystem capabilities; `--grant-net host,...` allowlists endpoints.
-        if args.iter().any(|arg| arg == "--live") {
-            let backend_kind =
-                backend_by_name(backend).ok_or_else(|| format!("unknown backend '{backend}'"))?;
-            if backend_kind.info().name != "interp" {
-                return Err(format!(
-                    "backend '{}' does not support hosted live runs yet; use --backend interp",
-                    backend_kind.info().name
-                ));
-            }
-            let split = |value: &str| {
-                value
-                    .split(',')
-                    .map(|item| item.trim().to_string())
-                    .filter(|item| !item.is_empty())
-                    .collect::<Vec<_>>()
-            };
-            let allow = option_value(args, "--allow-effects").map(split);
-            let fs_grants = option_value(args, "--grant-fs")
-                .map(split)
-                .unwrap_or_default();
-            let net_allow = option_value(args, "--grant-net")
-                .map(split)
-                .unwrap_or_default();
-            // rt.3: warm workers (one persistent process per capsule) are the
-            // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
-            // auto-respawn on worker death. `--cold` restores per-call spawn;
-            // `--warm` is accepted for compatibility (it is the default).
-            let warm = !args.iter().any(|arg| arg == "--cold");
-            // `--trusted` is the operator's explicit acceptance that managed
-            // capsules may run even when they declare limits the runtime cannot
-            // enforce; those are waived and named in the call's receipt. Every
-            // enforceable limit still applies. A capsule can never grant this.
-            let policy = crate::interp::CapsulePolicy {
-                warm,
-                managed: crate::managed_exec::ManagedPolicy {
-                    trusted: args.iter().any(|arg| arg == "--trusted"),
-                },
-            };
+        if let Some(grants) = live {
             let ir = generate_backend_ir(Path::new(file))?;
             println!(
                 "{}",
                 run_entry_json_hosted_with_ir(
-                    &program, &ir, entry, &input, allow, fs_grants, net_allow, policy
+                    &program,
+                    &ir,
+                    entry,
+                    &input,
+                    grants.capsule_effects,
+                    grants.fs,
+                    grants.net,
+                    grants.env,
+                    grants.policy
                 )?
             );
         } else {
@@ -2850,8 +3112,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let ir = generate_backend_ir(Path::new(file))?;
-    println!("{}", run_demo_with_ir(&program, &ir)?);
-    Ok(())
+    if program.find_function("main").is_some() {
+        let status = crate::interp::run_main(&program, &ir, program_args, live)?;
+        if status != 0 {
+            std::process::exit(status);
+        }
+        return Ok(());
+    }
+    // The two functions the first demo ran by name still run that way.
+    if program.find_function("mix_samples").is_some()
+        || program.find_function("clamp_i16").is_some()
+    {
+        println!("{}", run_demo_with_ir(&program, &ir)?);
+        return Ok(());
+    }
+    Err(format!(
+        "{file} has no `main` function to run: add `fn main() -> void:`, or call one function with --entry <function>"
+    ))
 }
 
 fn cmd_map(args: &[String]) -> Result<(), String> {
@@ -3351,6 +3628,8 @@ Commands:\n\
   fgx diagnostics list [--json]\n\
   fgx explain <diagnostic-code> [--json]\n\
   fgx fmt <file> --to fgx|fgai\n\
+  fgx read <file> [--session <state>] [--fresh]\n\
+  fgx builtins [<filter>] [--json]\n\
   fgx roundtrip <file> --to fgx|fgai\n\
   fgx check <file> --json\n\
   fgx check <file> --target <triple> --json\n\
@@ -3418,8 +3697,11 @@ Commands:\n\
   fgx fs extract <file> --out <dir> [--json]\n\
   fgx effects <file> --json\n\
   fgx patch <source> <patch> --review|--check-only|--emit-review-json [--codebook <file>] [--project <path>]\n\
-  fgx run <file> [--entry <function> --json-input <file> --backend interp]\n\
-  fgx run <file> --entry <function> --json-input <file> --live [--allow-effects a,b] [--grant-fs a,b] [--grant-net host,...] [--cold] [--trusted]\n\
+  fgx run <file> [--live ...] [--seed N] [-- <argument>...]\n\
+  fgx run <file> --entry <function> [--json-input <file>] [--backend interp] [--seed N]\n\
+  fgx notebook run <file> [--json] [--through <cell-id>]\n\
+  fgx notebook render <file> [--out <file>] [--fragment]\n\
+  fgx run <file> --entry <function> --json-input <file> --live [--allow-effects a,b] [--grant-fs a,b] [--grant-net host,...] [--grant-env NAME,...] [--cold] [--trusted]\n\
   fgx dap
 \n  fgx debug <file> --entry <fn> [--json-input <in>] [--break <node-id>] [--max-steps N] [--live] [--allow-effects a,b] [--grant-fs a,b] [--grant-net host,...] [--values summary|full] [--tail N] [--break-if <node>=<expr>] [--watch <expr>] [--interactive] [--json]\n\
   fgx map <dir> --out <file> [--include-targets]\n\

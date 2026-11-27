@@ -16,7 +16,95 @@ BPE they sometimes point the other way. **No heuristic ratio on this page is
 evidence that one surface costs fewer tokens than another**; only the measured
 table is.
 
-## Measured with real BPE
+## Every example, measured (2026-10-20)
+
+What these findings changed, and the plan that follows from them, is in
+[token_strategy.md](token_strategy.md).
+
+
+`tools/tokenizer/corpus.py` formats all 175 `.fgx` files under `examples/` in
+both views and counts them with `tiktoken` 0.9.0. CI now runs it as a ratchet
+against `tools/tokenizer/baseline.json`: no example's agent/human ratio may
+grow (see `tools/tokenizer/README.md`).
+
+| Encoding | Human view | Agent view | Change |
+| --- | ---: | ---: | ---: |
+| `o200k_base` | 46,207 | 45,732 | −1.0% |
+| `cl100k_base` | 46,100 | 45,462 | −1.4% |
+
+The agent view is smaller in 122 files, larger in 37, and equal in 16. Across
+every example, then, it is slightly smaller, where the eight-file sample below
+found it slightly larger; both are measurements, of different samples, and
+neither is a saving worth designing around.
+
+**Where the agent view's tokens go.** Attributing each line's tokens to the
+construct that leads it (o200k):
+
+| Share | What |
+| ---: | --- |
+| 49.5% | Verbatim text: capsule source in other languages, data sections, prose |
+| ~23% | Capsule scaffolding: `SBX` 6.0%, `CAP` 5.2%, `IN` 2.3%, `OUT` 2.3%, `CODE` 1.7%, `BIND` 1.5%, `SHARE` 1.3%, `ENDCAP` 1.0%, `DEP` 0.9%, `MOCK` 0.8% |
+| ~20% | Code written in Forgentex: signatures (`F`) 7.0%, `LET` 5.2%, `R` 4.3%, structs 2.4%, and the rest |
+| 1.9% | Blank lines |
+
+No spelling of Forgentex syntax can reach the first half: it is identical in
+both views. The examples are mostly capsule demonstrations, so this mix says
+as much about the corpus as about the language; a corpus of application logic
+would weigh the third row more.
+
+**Keyword spelling hardly matters.** Each agent keyword was replaced, in every
+line it leads, by candidate spellings, and the lines counted again. Almost
+every keyword costs one token however it is spelled: `F`, `fn`, and `func`
+cost the same, as do `R`, `return`, and `ret`, and `LET` and `let`. Where they
+differ, the dense spelling is the dearer one:
+
+| Agent keyword | Lines | Cheaper spelling | Tokens saved (o200k / cl100k) |
+| --- | ---: | --- | ---: |
+| `SBX` | 303 | `sandbox` | 303 / 303 |
+| `ENDCAP` | 160 | `end` | 160 / 160 |
+| `BIND` | 106 | `bind` | 106 / 0 |
+| `SHARE` | 68 | `share` | 68 / 0 |
+| `UF` | 10 | (`unsafe fn` costs 10 more) | — |
+
+So a readable word in the agent view costs nothing, and since 2026-10-20 the
+agent view's spellings are chosen by this measurement rather than by length.
+
+**What could save more, as upper bounds.** Rewriting the agent text (not yet
+built, so not savings):
+
+| Rewrite | Every example | The 40 examples with no capsules |
+| --- | ---: | ---: |
+| Drop every `let` type annotation | −1.2% | −6.2% (up to −17% in one file) |
+| Drop every closure parameter type | −0.0% | −0.2% |
+| Drop blank lines | 0 | 0 (runs of newlines are one token) |
+
+These bound what type inference could save, since not every annotation is
+inferable. Separately, 147 sandbox lines are `sandbox "fs.none"`; if no
+filesystem were the default, they would say nothing, and they are about 3% of
+the corpus.
+
+## Re-reading a file after an edit (2026-10-20)
+
+An agent re-reads a file after nearly every edit, and each read stays in its
+context. `fgx read <file> --session <state>` prints the file once, then only
+the items whose text changed, exactly as on disk, naming the rest. Three small
+edits to a copy of each example (a reworded error message, a changed
+threshold, a new function), each followed by a re-read, counted with
+`o200k_base`:
+
+| File | Three whole-file re-reads | Three session re-reads |
+| --- | ---: | ---: |
+| `examples/agent/triage.fgx` | 1,640 | 666 (41%) |
+| `examples/notebooks/triage.fgx` | 1,838 | 485 (26%) |
+
+`cl100k_base` agrees within half a percent. The saving grows with the file and
+shrinks with the edit: an edit to every item costs what a whole read does, and
+so does a change of line endings, since every item's text then differs. The
+first read in a session costs exactly the file. As with `context --since`, the
+saving assumes the reader still holds what it was shown; a new or compacted
+conversation must start a new session.
+
+## Measured with real BPE (2026-09-05 sample)
 
 Actual encoder counts for `fgx fmt --to fgx|fgai` output, LF-normalised, with the
 trailing newline. Text only: no request framing, prompt, tool schema, or

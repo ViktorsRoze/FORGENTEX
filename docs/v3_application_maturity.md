@@ -145,13 +145,15 @@ existing `S`/`F`/`R`/`UF`/`LET`/`SET`/`REQ`/`IF`/`FOR` tokens):
 
 Density rules for the `.fgai` surface:
 
-- **Keyword brevity is a hypothesis, not a measured lever.** It was adopted on
-  the strength of the `heuristic-v1` estimator, which charges `ceil(len/4)` per
-  word and so rewards shortening any keyword. Real BPE disagrees: common
-  keywords such as `struct` and `return` are already single tokens, and across
-  the measured sample in `docs/token_efficiency_findings.md` the dense surface
-  is ~1% *larger* overall. Measure a proposed density rule with
-  `fgx token-report --bpe-command` before treating it as a saving.
+- **Spellings are chosen by measurement, not length (2026-10-20).** Keyword
+  brevity was adopted on the strength of the `heuristic-v1` estimator, which
+  charges `ceil(len/4)` per word and so rewards shortening any keyword. Real
+  BPE disagrees: measured over every example, almost every keyword costs one
+  token however it is spelled, and where spellings differ the dense one is
+  dearer (`SBX` vs `sandbox`, `ENDCAP` vs `end`). The table above records
+  the spellings in use; a new keyword takes whichever spelling
+  `tools/tokenizer/corpus.py` measures cheapest, which is often the readable
+  word. See `docs/token_efficiency_findings.md`.
 - The canonical `.fgai` format minimizes insignificant whitespace (no padding
   before `{`, single-space token separation), and the `agent-min` surface
   (`minify_agent`) drops indentation entirely.

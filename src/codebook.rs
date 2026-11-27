@@ -497,7 +497,7 @@ fn collect_semantic_units(program: &crate::ast::Program, out: &mut Vec<(String, 
     for item in &program.items {
         match item {
             // Carried sections hold content, not code to learn from.
-            Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+            Item::Const(_) | Item::Data(_) | Item::Blob(_) | Item::Note(_) | Item::Cell(_) => {}
             Item::Struct(decl) => {
                 for field in &decl.fields {
                     collect_type_unit(&field.ty, out);
@@ -608,17 +608,23 @@ fn collect_stmt_units(statements: &[crate::ast::Stmt], out: &mut Vec<(String, St
                 collect_expr_units(end, out);
                 collect_stmt_units(body, out);
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                collect_expr_units(iterable, out);
+                collect_stmt_units(body, out);
+            }
             Stmt::While { cond, body } => {
                 collect_expr_units(cond, out);
                 collect_stmt_units(body, out);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 collect_expr_units(scrutinee, out);
                 for arm in arms {
                     collect_stmt_units(&arm.body, out);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 collect_expr_units(target, out);
                 collect_expr_units(expr, out);
             }
@@ -638,10 +644,24 @@ fn collect_expr_units(expr: &crate::ast::Expr, out: &mut Vec<(String, String)>) 
     }
     match expr {
         Expr::TraitConst { for_type, .. } => collect_type_unit(for_type, out),
-        Expr::Unary { expr, .. } => collect_expr_units(expr, out),
+        Expr::Unary { expr, .. } | Expr::Try(expr) => collect_expr_units(expr, out),
         Expr::Binary { left, right, .. } => {
             collect_expr_units(left, out);
             collect_expr_units(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_units(cond, out);
+            collect_expr_units(then_value, out);
+            collect_expr_units(else_value, out);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_expr_units(item, out);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {
@@ -686,7 +706,7 @@ fn statement_pattern(statement: &crate::ast::Stmt) -> Option<String> {
         Stmt::Return(Some(expr)) => Some(format!("R {}", crate::format::format_expr(expr))),
         Stmt::Return(None) => Some("R".to_string()),
         Stmt::Require(expr) => Some(format!("REQ {}", crate::format::format_expr(expr))),
-        Stmt::Assign { target, expr } => Some(format!(
+        Stmt::Assign { target, expr, .. } => Some(format!(
             "SET {} = {}",
             crate::format::format_expr(target),
             crate::format::format_expr(expr)
@@ -696,6 +716,7 @@ fn statement_pattern(statement: &crate::ast::Stmt) -> Option<String> {
         Stmt::Continue => Some("CN".to_string()),
         Stmt::If { .. }
         | Stmt::For { .. }
+        | Stmt::ForEach { .. }
         | Stmt::While { .. }
         | Stmt::Match { .. }
         | Stmt::Asm(_) => None,
@@ -813,13 +834,14 @@ fn replace_statement_parameter_leaf(
         | Stmt::Return(Some(expr))
         | Stmt::Require(expr)
         | Stmt::Expr(expr) => replace_parameter_leaf(expr, remaining, slot),
-        Stmt::Assign { target, expr } => replace_parameter_leaf(target, remaining, slot)
+        Stmt::Assign { target, expr, .. } => replace_parameter_leaf(target, remaining, slot)
             .or_else(|| replace_parameter_leaf(expr, remaining, slot)),
         Stmt::Return(None)
         | Stmt::Break
         | Stmt::Continue
         | Stmt::If { .. }
         | Stmt::For { .. }
+        | Stmt::ForEach { .. }
         | Stmt::While { .. }
         | Stmt::Match { .. }
         | Stmt::Asm(_) => None,
@@ -845,11 +867,22 @@ fn replace_parameter_leaf(
         return None;
     }
     match expr {
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Field { base: expr, .. } => {
-            replace_parameter_leaf(expr, remaining, slot)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::Try(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::Field { base: expr, .. } => replace_parameter_leaf(expr, remaining, slot),
         Expr::Binary { left, right, .. } => replace_parameter_leaf(left, remaining, slot)
             .or_else(|| replace_parameter_leaf(right, remaining, slot)),
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => replace_parameter_leaf(cond, remaining, slot)
+            .or_else(|| replace_parameter_leaf(then_value, remaining, slot))
+            .or_else(|| replace_parameter_leaf(else_value, remaining, slot)),
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => items
+            .iter_mut()
+            .find_map(|item| replace_parameter_leaf(item, remaining, slot)),
         Expr::Call { args, .. } => args
             .iter_mut()
             .find_map(|argument| replace_parameter_leaf(argument, remaining, slot)),

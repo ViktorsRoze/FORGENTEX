@@ -36,7 +36,9 @@ fn validate_loop_control(program: &Program) -> Vec<Diagnostic> {
                     walk(then_body, in_loop, id, out);
                     walk(else_body, in_loop, id, out);
                 }
-                Stmt::For { body, .. } | Stmt::While { body, .. } => walk(body, true, id, out),
+                Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+                    walk(body, true, id, out)
+                }
                 _ => {}
             }
         }
@@ -49,9 +51,25 @@ fn validate_loop_control(program: &Program) -> Vec<Diagnostic> {
 }
 
 pub fn check(program: &Program) -> Vec<Diagnostic> {
+    // A notebook's code cells are checked as functions over the session
+    // before them; everything below then sees ordinary functions.
+    let cells = crate::notebook::validate_cells(program);
+    let notebook;
+    let program = if crate::notebook::is_notebook(program) {
+        notebook = crate::notebook::with_cells_as_functions(program);
+        &notebook
+    } else {
+        program
+    };
     let mut checker = Checker::new(program);
     checker.check_program();
     let mut diagnostics = checker.diagnostics;
+    // A `return` in a cell is one mistake, reported as `return_in_cell`;
+    // checked as a function, the cell would also report its type.
+    diagnostics.retain(|diagnostic| {
+        !(diagnostic.code == "return_type_mismatch" && diagnostic.node.starts_with("@cell."))
+    });
+    diagnostics.extend(cells);
     diagnostics.extend(validate_loop_control(program));
     // The CFG dataflow borrow checker runs behind the staged rules as a
     // second net: it adds a diagnostic only when the staged checker found
@@ -99,6 +117,15 @@ pub fn check(program: &Program) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// The ids of the functions that join or order text with an operator. The
+/// native backends lower `+` and `<` as arithmetic, so they refuse these
+/// functions by name rather than emit something with another meaning.
+pub(crate) fn text_operator_functions(program: &Program) -> BTreeSet<String> {
+    let mut checker = Checker::new(program);
+    checker.check_program();
+    checker.text_operators
+}
+
 /// The `@function.name` prefix of a node ID, used to scope deduplication
 /// between the staged borrow rules and the CFG dataflow checker.
 fn function_prefix(node: &str) -> String {
@@ -120,7 +147,7 @@ impl<'a> TypeEnvironment<'a> {
             match item {
                 // Carried sections have no types to check; `section::validate`
                 // checks what they do have.
-                Item::Data(_) | Item::Blob(_) | Item::Note(_) => {}
+                Item::Data(_) | Item::Blob(_) | Item::Note(_) | Item::Cell(_) => {}
                 Item::Function(function) => {
                     functions.insert(function.name.clone(), function);
                 }
@@ -129,13 +156,26 @@ impl<'a> TypeEnvironment<'a> {
                 }
                 // Enums are looked up directly via `program.enums()`; named
                 // enum types are accepted leniently like other named types.
-                Item::Enum(_)
+                // A const is found by name through `program.find_const`.
+                Item::Const(_)
+                | Item::Enum(_)
                 | Item::Trait(_)
                 | Item::TraitImpl(_)
                 | Item::Test(_)
                 | Item::Capsule(_)
                 | Item::Share(_)
                 | Item::Pipeline(_) => {}
+            }
+        }
+        // The built-ins declared in `builtins.rs` are functions like any
+        // other to the checker. A program's own function, struct, or capsule of
+        // the same name is found first, so a built-in never takes a name away.
+        for builtin in crate::builtins::all() {
+            let name = &builtin.decl.name;
+            if !structs.contains_key(name)
+                && !program.capsules().any(|capsule| capsule.name == *name)
+            {
+                functions.entry(name.clone()).or_insert(&builtin.decl);
             }
         }
         Self {
@@ -180,6 +220,33 @@ impl LocalTypeEnv {
 
     fn get(&self, name: &str) -> Option<&Type> {
         self.bindings.get(name)
+    }
+
+    /// Whether `ty` is one of the function's type parameters.
+    fn names_type_param(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Named(name) if self.type_params.contains(name))
+    }
+
+    /// Whether `ty` is one of the function's type parameters bound by the
+    /// closed bound `bound`: `T: Ord`. `Num` admits only numbers, which are
+    /// ordered and shown, and `Ord` only what is shown, so a `Num` parameter
+    /// is `Ord` and `Show` too, and an `Ord` one is `Show`.
+    fn bound_by(&self, ty: &Type, bound: &str) -> bool {
+        let Type::Named(name) = ty else {
+            return false;
+        };
+        if !self.type_params.contains(name) {
+            return false;
+        }
+        let Some(bounds) = self.trait_bounds.get(name) else {
+            return false;
+        };
+        match bound {
+            "Num" => bounds.contains("Num"),
+            "Ord" => bounds.contains("Ord") || bounds.contains("Num"),
+            "Show" => bounds.contains("Show") || bounds.contains("Ord") || bounds.contains("Num"),
+            _ => false,
+        }
     }
 
     fn insert(&mut self, name: String, ty: Type) {
@@ -462,6 +529,18 @@ struct Checker<'a> {
     program: &'a Program,
     type_env: TypeEnvironment<'a>,
     diagnostics: Vec<Diagnostic>,
+    /// The declared return type of the function being checked, which a `?`
+    /// returns its `None` or `Err` as.
+    return_type: Option<Type>,
+    /// How many closure bodies enclose the expression being checked. A `?`
+    /// returns from the enclosing function, so it cannot appear in one.
+    lambda_depth: usize,
+    /// The structs marked `@copy`, whose values are copied rather than moved.
+    copy_structs: BTreeSet<String>,
+    /// The functions that join or order text with an operator (`a + b`,
+    /// `a < b` on strings). Only a type tells these from arithmetic, so the
+    /// native backends ask here which functions they must refuse.
+    text_operators: BTreeSet<String>,
 }
 
 impl<'a> Checker<'a> {
@@ -470,11 +549,58 @@ impl<'a> Checker<'a> {
             program,
             type_env: TypeEnvironment::from_program(program),
             diagnostics: Vec::new(),
+            return_type: None,
+            lambda_depth: 0,
+            text_operators: BTreeSet::new(),
+            copy_structs: program
+                .structs()
+                .filter(|decl| decl.is_copy())
+                .map(|decl| decl.name.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether a value of this type moves when it is used: everything that is
+    /// not copied (numbers, bools, strings, function values, `@copy` structs)
+    /// and not a borrow.
+    fn moves_into_type(&self, ty: &Type) -> bool {
+        let copied =
+            is_copy_type(ty) || matches!(ty, Type::Named(name) if self.copy_structs.contains(name));
+        !copied && !is_borrow_type(ty)
+    }
+
+    /// A `@copy` struct is copied wherever it is used, so every field must be
+    /// copied too: a moving field would be duplicated by the copy. A borrow
+    /// is refused as well, since a copy would outlive what it borrows from
+    /// without the checker seeing it.
+    fn validate_copy_structs(&mut self) {
+        for decl in self.program.structs().filter(|decl| decl.is_copy()) {
+            for field in &decl.fields {
+                let copied = (is_copy_type(&field.ty) && !type_contains_borrow(&field.ty))
+                    || matches!(&field.ty, Type::Named(name) if self.copy_structs.contains(name));
+                if !copied {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "copy_struct_field",
+                            &decl.id,
+                            format!(
+                                "struct '{}' is marked @copy, but its field '{}' is {}, which is not copied; a @copy struct holds only numbers, bools, strings, function values, and other @copy structs",
+                                decl.name,
+                                field.name,
+                                field.ty.to_human()
+                            ),
+                        )
+                        .suggest("remove_copy_attribute"),
+                    );
+                }
+            }
         }
     }
 
     fn check_program(&mut self) {
+        self.check_consts();
         self.validate_builtin_type_names();
+        self.validate_copy_structs();
         self.validate_traits();
         for function in self.program.functions() {
             self.check_function(function);
@@ -483,6 +609,115 @@ impl<'a> Checker<'a> {
             self.check_safety_function(function);
         }
         self.check_effects();
+    }
+
+    /// A const has a written scalar or text type and a value known before the
+    /// program runs, and its name is its own: no other const, function, local,
+    /// or parameter has it.
+    fn check_consts(&mut self) {
+        let program = self.program;
+        let mut seen = BTreeSet::new();
+        for decl in program.consts() {
+            let node = decl.id.as_str();
+            let name = decl.name.as_str();
+            if !seen.insert(name) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "const_name_taken",
+                        node,
+                        format!("const '{name}' is declared twice"),
+                    )
+                    .suggest("rename_const"),
+                );
+            } else if program.find_function(name).is_some()
+                || crate::builtins::lookup(name).is_some()
+            {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "const_name_taken",
+                        node,
+                        format!("const '{name}' has the name of a function"),
+                    )
+                    .suggest("rename_const"),
+                );
+            }
+            let ty = &decl.ty;
+            if !(ty.is_integer() || ty.is_float() || *ty == Type::Bool || is_text(ty)) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "const_type",
+                        node,
+                        format!(
+                            "a const is an integer, a float, a bool, or str, not {}",
+                            ty.to_human()
+                        ),
+                    )
+                    .suggest("change_const_type"),
+                );
+                continue;
+            }
+            if let Some(part) = non_constant_part(&decl.expr, program) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "const_not_constant",
+                        node,
+                        format!(
+                            "a const's value is known before the program runs, made of literals, other consts, and operators; `{part}` is not"
+                        ),
+                    )
+                    .suggest("compute_it_in_a_function"),
+                );
+                continue;
+            }
+            if let Some(cycle) = const_cycle(decl, program) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "const_cycle",
+                        node,
+                        format!(
+                            "const '{name}' is defined by itself: {}",
+                            cycle.join(" -> ")
+                        ),
+                    )
+                    .suggest("break_the_cycle"),
+                );
+                continue;
+            }
+            let found = self.infer_expr(&decl.expr, &LocalTypeEnv::default(), node);
+            self.check_expr_assignable(
+                ty,
+                &decl.expr,
+                &found,
+                node,
+                TypeDiagnostic::new(
+                    "const_type_mismatch",
+                    format!("const '{name}' has incompatible type"),
+                    &["change_const_type"],
+                ),
+            );
+        }
+        // A local or parameter with a const's name would make `NAME` mean two
+        // things in one function.
+        if seen.is_empty() {
+            return;
+        }
+        for function in program.functions() {
+            let mut bound = Vec::new();
+            bound.extend(function.params.iter().map(|param| param.name.clone()));
+            collect_bound_names(&function.body, &mut bound);
+            for name in bound {
+                if seen.contains(name.as_str()) {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "const_shadowed",
+                            &function.id,
+                            format!("'{name}' is a const; a local or parameter takes another name"),
+                        )
+                        .suggest("rename_local"),
+                    );
+                }
+            }
+        }
     }
 
     fn validate_builtin_type_names(&mut self) {
@@ -1113,7 +1348,9 @@ impl<'a> Checker<'a> {
             let normalized = self.normalize_associated_type_projections(&param.ty, &locals);
             locals.insert(param.name.clone(), normalized);
         }
+        let enclosing = self.return_type.replace(function.ret.clone());
         self.check_body(&function.body, &function.ret, &mut locals, function);
+        self.return_type = enclosing;
     }
 
     fn validate_type_param_bounds(&mut self, function: &FunctionDecl) {
@@ -1161,8 +1398,9 @@ impl<'a> Checker<'a> {
             }
             let mut traits = BTreeSet::new();
             for trait_name in &bound.traits {
-                if trait_name != "Eq" && !self.program.traits().any(|decl| decl.name == *trait_name)
-                {
+                // A program's traits, `Eq`, and the closed bounds the
+                // built-ins use: `Show`, `Ord`, and `Num`.
+                if !is_known_trait(self.program, trait_name) {
                     self.diagnostics.push(
                         Diagnostic::new(
                             "unknown_trait",
@@ -1301,37 +1539,109 @@ impl<'a> Checker<'a> {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
             } => {
                 let start_ty = self.infer_expr(start, locals, &function.id);
                 let end_ty = self.infer_expr(end, locals, &function.id);
-                let usize_ty = Type::Primitive("usize".to_string());
+                let counter = Type::loop_counter(var_ty.as_ref());
+                // A bound of another integer type names the counter type that
+                // would fit it: `for i: i64 in 0 .. n:`.
+                let header = format!(
+                    "{} .. {}",
+                    crate::format::format_expr(start),
+                    crate::format::format_expr(end)
+                );
+                let bound_message = |which: &str, bound: &Expr, found: &Type| match (var_ty, found)
+                {
+                    (None, Type::Primitive(name)) if found.is_integer() && name != "usize" => {
+                        format!(
+                            "for {which} must be usize; count in {name} with `for {var}: {name} in {header}:`, or convert with `usize({})`",
+                            crate::format::format_expr(bound)
+                        )
+                    }
+                    _ => format!("for {which} must be {}", counter.to_human()),
+                };
                 self.check_expr_assignable(
-                    &usize_ty,
+                    &counter,
                     start,
                     &start_ty,
                     &function.id,
                     TypeDiagnostic::new(
                         "for_start_type",
-                        "for start must be usize",
+                        bound_message("start", start, &start_ty),
                         &["insert_explicit_cast", "replace_for_start"],
                     ),
                 );
                 self.check_expr_assignable(
-                    &usize_ty,
+                    &counter,
                     end,
                     &end_ty,
                     &function.id,
                     TypeDiagnostic::new(
                         "for_end_type",
-                        "for end must be usize",
+                        bound_message("end", end, &end_ty),
                         &["insert_explicit_cast", "replace_for_end"],
                     ),
                 );
                 let mut loop_locals = locals.clone();
-                loop_locals.insert(var.clone(), usize_ty);
+                loop_locals.insert(var.clone(), counter);
+                self.check_body(body, ret, &mut loop_locals, function);
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                let found = self.infer_expr(iterable, locals, &function.id);
+                let found = self.normalize_associated_type_projections(&found, locals);
+                let (key_ty, element) = match (
+                    map_entry_types(&found),
+                    found.iterable_element_type(),
+                ) {
+                    (Some((key_ty, value_ty)), _) => {
+                        if key.is_none() {
+                            let map = crate::format::format_expr(iterable);
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "for_each_map_one_name",
+                                    &function.id,
+                                    format!(
+                                        "a map is walked as `for key, value in {map}:`, or its keys as `for key in {map}.keys():`"
+                                    ),
+                                )
+                                .suggest("name_the_key_and_the_value"),
+                            );
+                        }
+                        (key_ty, value_ty)
+                    }
+                    (None, Some(element)) => (Type::Primitive("usize".to_string()), element),
+                    (None, None) => {
+                        if found != Type::Unknown {
+                            let found_text = describe_value_type(&found);
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "for_each_not_iterable",
+                                    &function.id,
+                                    format!(
+                                        "for-each iterates a Vec[T], [T; N], &[T], or Map[K, V], not {found_text}"
+                                    ),
+                                )
+                                .with_types(&Type::Unknown, &found)
+                                .suggest("replace_for_each_iterable"),
+                            );
+                        }
+                        (Type::Unknown, Type::Unknown)
+                    }
+                };
+                let mut loop_locals = locals.clone();
+                if let Some(key) = key {
+                    loop_locals.insert(key.clone(), key_ty);
+                }
+                loop_locals.insert(var.clone(), element);
                 self.check_body(body, ret, &mut loop_locals, function);
             }
             Stmt::While { cond, body } => {
@@ -1350,20 +1660,21 @@ impl<'a> Checker<'a> {
                 let mut loop_locals = locals.clone();
                 self.check_body(body, ret, &mut loop_locals, function);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 let scrut_ty = self.infer_expr(scrutinee, locals, &function.id);
-                // Resolve the scrutinee's enum, if any, for variant and
-                // exhaustiveness checks. Unknown types stay lenient.
-                let enum_decl = match &scrut_ty {
-                    Type::Named(name) => self.program.enums().find(|e| &e.name == name),
-                    _ => None,
-                };
-                if enum_decl.is_none() && scrut_ty != Type::Unknown {
+                let scrut_ty = self.normalize_associated_type_projections(&scrut_ty, locals);
+                let shape = MatchShape::of(&scrut_ty, self.program);
+                if matches!(shape, MatchShape::Unmatchable) {
                     self.diagnostics.push(
                         Diagnostic::new(
                             "match_not_enum",
                             &function.id,
-                            "match scrutinee must be an enum value",
+                            format!(
+                                "match takes an enum, an Option, a Result, an integer, a string, or a bool, not {}",
+                                describe_value_type(&scrut_ty)
+                            ),
                         )
                         .with_types(&Type::Named("enum".to_string()), &scrut_ty)
                         .suggest("match_on_an_enum_value"),
@@ -1375,85 +1686,56 @@ impl<'a> Checker<'a> {
                     let mut arm_locals = locals.clone();
                     match &arm.pattern {
                         Pattern::Wildcard => has_wildcard = true,
-                        Pattern::Variant { path, binding } => {
-                            if let Some(decl) = enum_decl {
-                                let (en, variant_name) =
-                                    path.split_once("::").unwrap_or(("", path.as_str()));
-                                if en != decl.name {
-                                    self.diagnostics.push(
-                                        Diagnostic::new(
-                                            "pattern_type_mismatch",
-                                            &function.id,
-                                            format!(
-                                                "pattern '{path}' is not a variant of enum '{}'",
-                                                decl.name
-                                            ),
-                                        )
-                                        .suggest("use_a_variant_of_the_scrutinee_enum"),
-                                    );
-                                } else if let Some(variant) =
-                                    decl.variants.iter().find(|v| v.name == variant_name)
-                                {
-                                    covered.insert(variant_name.to_string());
-                                    // A binding introduces a local of the
-                                    // payload type into the arm body.
-                                    if let Some(bind_name) = binding {
-                                        match &variant.payload {
-                                            Some(ty) => {
-                                                arm_locals.insert(bind_name.clone(), ty.clone());
-                                            }
-                                            None => self.diagnostics.push(
-                                                Diagnostic::new(
-                                                    "binding_on_data_less_variant",
-                                                    &function.id,
-                                                    format!(
-                                                        "variant '{variant_name}' has no payload to bind"
-                                                    ),
-                                                )
-                                                .suggest("remove_the_binding"),
-                                            ),
-                                        }
+                        Pattern::Literal(literal) => match shape.literal_case(literal, &scrut_ty) {
+                            Ok(Some(case)) => {
+                                covered.insert(case);
+                            }
+                            Ok(None) => {}
+                            Err(message) => self.diagnostics.push(
+                                Diagnostic::new("pattern_type_mismatch", &function.id, message)
+                                    .suggest("use_a_variant_of_the_scrutinee_enum"),
+                            ),
+                        },
+                        Pattern::Variant { path, binding } => match shape.variant(path) {
+                            Ok(None) => {}
+                            Ok(Some((variant_name, payload))) => {
+                                covered.insert(variant_name.clone());
+                                // A binding introduces a local of the payload
+                                // type into the arm body.
+                                if let Some(bind_name) = binding {
+                                    match payload {
+                                        Some(ty) => arm_locals.insert(bind_name.clone(), ty),
+                                        None => self.diagnostics.push(
+                                            Diagnostic::new(
+                                                "binding_on_data_less_variant",
+                                                &function.id,
+                                                format!(
+                                                    "variant '{variant_name}' has no payload to bind"
+                                                ),
+                                            )
+                                            .suggest("remove_the_binding"),
+                                        ),
                                     }
-                                } else {
-                                    self.diagnostics.push(
-                                        Diagnostic::new(
-                                            "unknown_enum_variant",
-                                            &function.id,
-                                            format!(
-                                                "enum '{}' has no variant '{variant_name}'",
-                                                decl.name
-                                            ),
-                                        )
-                                        .suggest("choose_a_declared_variant"),
-                                    );
                                 }
                             }
-                        }
+                            Err((code, message)) => self.diagnostics.push(
+                                Diagnostic::new(code, &function.id, message)
+                                    .suggest("use_a_variant_of_the_scrutinee_enum"),
+                            ),
+                        },
                     }
                     self.check_body(&arm.body, ret, &mut arm_locals, function);
                 }
-                if let Some(decl) = enum_decl {
-                    if !has_wildcard {
-                        let missing: Vec<String> = decl
-                            .variants
-                            .iter()
-                            .map(|v| v.name.clone())
-                            .filter(|v| !covered.contains(v))
-                            .collect();
-                        if !missing.is_empty() {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "non_exhaustive_match",
-                                    &function.id,
-                                    format!("match does not cover: {}", missing.join(", ")),
-                                )
+                if !has_wildcard {
+                    if let Some(message) = shape.uncovered(&covered, &scrut_ty) {
+                        self.diagnostics.push(
+                            Diagnostic::new("non_exhaustive_match", &function.id, message)
                                 .suggest("add_missing_arms_or_a_wildcard"),
-                            );
-                        }
+                        );
                     }
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 let expected = self.infer_lvalue(target, locals, &function.id);
                 let found = self.infer_expr(expr, locals, &function.id);
                 self.check_expr_assignable(
@@ -1467,18 +1749,7 @@ impl<'a> Checker<'a> {
                         &["insert_explicit_cast", "change_target_type"],
                     ),
                 );
-                if matches!(target, Expr::Index { .. })
-                    && !self.is_mutable_index_target(target, locals)
-                {
-                    self.diagnostics.push(
-                        Diagnostic::new(
-                            "immutable_write",
-                            &function.id,
-                            "indexed writes require a Vec, mutable slice, or mutable pointer target",
-                        )
-                        .suggest("change_parameter_to_mutable_slice"),
-                    );
-                }
+                self.check_place_writable(target, locals, &function.id);
             }
             Stmt::Break | Stmt::Continue => {}
             Stmt::Expr(expr) => {
@@ -1681,6 +1952,17 @@ impl<'a> Checker<'a> {
     fn infer_lvalue(&mut self, expr: &Expr, locals: &LocalTypeEnv, node: &str) -> Type {
         match expr {
             Expr::Var(name) => locals.get(name).cloned().unwrap_or_else(|| {
+                if self.program.find_const(name).is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "const_assigned",
+                            node,
+                            format!("'{name}' is a const, which keeps its value; a `let` makes a local that can change"),
+                        )
+                        .suggest("use_a_local"),
+                    );
+                    return Type::Unknown;
+                }
                 self.diagnostics.push(
                     Diagnostic::new(
                         "unknown_symbol",
@@ -1740,7 +2022,9 @@ impl<'a> Checker<'a> {
                 for param in params.iter() {
                     lambda_locals.insert(param.name.clone(), param.ty.clone());
                 }
+                self.lambda_depth += 1;
                 let body_ty = self.infer_expr(body, &lambda_locals, node);
+                self.lambda_depth -= 1;
                 let effects = infer_expression_effects(self.program, body, &lambda_locals.bindings);
                 Type::function_type(
                     params.iter().map(|param| param.ty.clone()).collect(),
@@ -1780,9 +2064,26 @@ impl<'a> Checker<'a> {
                 }
             }
             Expr::Var(name) => locals.get(name).cloned().unwrap_or_else(|| {
+                // A const is read by name anywhere; no local takes its name.
+                if let Some(decl) = self.program.find_const(name) {
+                    return decl.ty.clone();
+                }
                 // A bare reference to a top-level function is a function value
                 // (lang.4), typed `Fn[P…, R]`. Locals shadow (checked above).
                 if let Some(function) = self.type_env.functions.get(name) {
+                    if self.table_builtin(name).is_some_and(|builtin| builtin.mutates) {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "builtin_not_a_value",
+                                node,
+                                format!(
+                                    "'{name}' changes its first argument in place, so it cannot be used as a function value; call it in a closure"
+                                ),
+                            )
+                            .suggest("wrap_in_closure"),
+                        );
+                        return Type::Unknown;
+                    }
                     return fn_value_type(function);
                 }
                 self.diagnostics.push(
@@ -1820,6 +2121,11 @@ impl<'a> Checker<'a> {
                 } else {
                     ty
                 }
+            }
+            Expr::Try(operand) => {
+                let found = self.infer_expr(operand, locals, node);
+                let found = self.normalize_associated_type_projections(&found, locals);
+                self.infer_try(&found, node)
             }
             Expr::Binary { op, left, right } => {
                 let left_ty = self.infer_expr(left, locals, node);
@@ -1863,20 +2169,29 @@ impl<'a> Checker<'a> {
                         Type::Bool
                     }
                     "<" | ">" | "<=" | ">=" => {
-                        if left_ty != Type::Unknown
+                        // Two strings order by code point; two numbers by value.
+                        let text = is_text(&left_ty) && is_text(&right_ty);
+                        // Two values of one `T: Ord` (or `Num`) order as their
+                        // type does.
+                        let ordered = left_ty == right_ty && locals.bound_by(&left_ty, "Ord");
+                        if text {
+                            self.text_operators.insert(function_prefix(node));
+                        } else if !ordered
+                            && left_ty != Type::Unknown
                             && right_ty != Type::Unknown
                             && (!left_ty.is_numeric()
                                 || !right_ty.is_numeric()
                                 || !numeric_operands_compatible(&left_ty, &right_ty))
                         {
+                            let message = if locals.names_type_param(&left_ty) || locals.names_type_param(&right_ty) {
+                                "an ordered comparison of a type parameter takes two values of it, bound by `Ord` or `Num`: `fn f[T: Ord](a: T, b: T)`"
+                            } else {
+                                "an ordered comparison takes two numbers of compatible types, or two strings"
+                            };
                             self.diagnostics.push(
-                                Diagnostic::new(
-                                    "comparison_type_mismatch",
-                                    node,
-                                    "ordered comparison operands must be compatible numeric types",
-                                )
-                                .with_types(&left_ty, &right_ty)
-                                .suggest("insert_explicit_cast"),
+                                Diagnostic::new("comparison_type_mismatch", node, message)
+                                    .with_types(&left_ty, &right_ty)
+                                    .suggest("insert_explicit_cast"),
                             );
                         }
                         Type::Bool
@@ -1906,7 +2221,48 @@ impl<'a> Checker<'a> {
                         }
                         Type::Bool
                     }
-                    "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" => {
+                    // `+` joins two strings.
+                    "+" if is_text(&left_ty) && is_text(&right_ty) => {
+                        self.text_operators.insert(function_prefix(node));
+                        Type::Primitive("str".to_string())
+                    }
+                    // Text and a number: the commonest slip from languages that
+                    // convert for you. Say what to write instead.
+                    "+" if (is_text(&left_ty) && right_ty.is_numeric())
+                        || (left_ty.is_numeric() && is_text(&right_ty)) =>
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "arithmetic_type_mismatch",
+                                node,
+                                "`+` joins two strings or adds two numbers, and does not convert; put a number in text with a format string, f\"{a}{b}\"",
+                            )
+                            .with_types(&left_ty, &right_ty)
+                            .suggest("use_format_string"),
+                        );
+                        Type::Unknown
+                    }
+                    // Two values of one `T: Num` compute as their type does.
+                    "+" | "-" | "*" | "/" | "%"
+                        if left_ty == right_ty && locals.bound_by(&left_ty, "Num") =>
+                    {
+                        left_ty.clone()
+                    }
+                    "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"
+                        if locals.names_type_param(&left_ty) || locals.names_type_param(&right_ty) =>
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "arithmetic_type_mismatch",
+                                node,
+                                "arithmetic on a type parameter takes two values of it, bound by `Num`, and gives one: `fn f[T: Num](a: T, b: T) -> T`; a literal is not a `T`",
+                            )
+                            .with_types(&left_ty, &right_ty)
+                            .suggest("replace_arithmetic_operand"),
+                        );
+                        Type::Unknown
+                    }
+                    "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^" => {
                         if !left_ty.is_numeric() || !right_ty.is_numeric() {
                             if !left_ty.is_numeric() && left_ty != Type::Unknown {
                                 self.diagnostics.push(
@@ -1949,7 +2305,101 @@ impl<'a> Checker<'a> {
                     _ => Type::Unknown,
                 }
             }
-            Expr::Call { name, args } => {
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => self.infer_conditional(cond, then_value, else_value, locals, node),
+            Expr::Array(items) => self.infer_array_literal(items, locals, node),
+            Expr::FormatString { values, specs, .. } => {
+                for (index, value) in values.iter().enumerate() {
+                    let found = self.infer_expr(value, locals, node);
+                    let found = self.normalize_associated_type_projections(&found, locals);
+                    // A spec asks for a kind of value: `x` an integer, a
+                    // precision a float, `0` a number.
+                    let spec = specs
+                        .get(index)
+                        .filter(|spec| !spec.is_empty())
+                        .and_then(|spec| crate::format_spec::FormatSpec::parse(spec).ok());
+                    if let Some(wanted) = spec.as_ref().and_then(|spec| spec.requires()) {
+                        let fits = match wanted {
+                            "an integer" => found.is_integer(),
+                            "a float" => found.is_float() || found.is_literal(),
+                            "a number" => found.is_numeric(),
+                            _ => is_text(&found),
+                        };
+                        if !fits && found != Type::Unknown && is_displayable(&found) {
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "format_spec_type",
+                                    node,
+                                    format!(
+                                        "the layout `{}` is for {wanted}, and `{}` is {}",
+                                        specs[index],
+                                        crate::format::format_expr(value),
+                                        describe_value_type(&found)
+                                    ),
+                                )
+                                .suggest("change_format_spec"),
+                            );
+                        }
+                    }
+                    if !is_displayable(&found) && !locals.bound_by(&found, "Show") {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "format_value_not_displayable",
+                                node,
+                                format!(
+                                    "a format string shows integers, floats, bools, and strings, not {}",
+                                    found.to_human()
+                                ),
+                            )
+                            .with_types(&Type::Primitive("str".to_string()), &found)
+                            .suggest("replace_format_value"),
+                        );
+                    }
+                }
+                Type::Primitive("str".to_string())
+            }
+            // A map literal, `{k: v, ...}`, is `map_of([keys], [values])`:
+            // its keys agree on one type and its values on another, said in
+            // those words.
+            Expr::Call {
+                name,
+                args,
+                method: false,
+                labels,
+            } if name == "map_of"
+                && labels.is_empty()
+                && self.table_builtin(name).is_some()
+                && matches!(args.as_slice(), [Expr::Array(keys), Expr::Array(values)] if keys.len() == values.len()) =>
+            {
+                let [Expr::Array(keys), Expr::Array(values)] = args.as_slice() else {
+                    unreachable!("matched above")
+                };
+                let key = self.infer_literal_items(keys, locals, node, ("key", "keys"));
+                let value = self.infer_literal_items(values, locals, node, ("value", "values"));
+                Type::Generic {
+                    name: "Map".to_string(),
+                    args: vec![key, value],
+                }
+            }
+            Expr::Call {
+                name,
+                args,
+                method,
+                labels,
+            } => {
+                self.check_argument_labels(name, *method, labels, locals, node);
+                if let Some(ty) = self.infer_option_result_constructor(name, args, locals, node) {
+                    return ty;
+                }
+                // The built-ins typed by hand that change their first argument.
+                if matches!(name.as_str(), "push" | "pop" | "map_set" | "map_remove") {
+                    if let Some(first) = args.first() {
+                        self.check_changed_argument(name, first, locals, node);
+                    }
+                }
                 if name == "pop" {
                     if args.len() != 1 {
                         self.diagnostics.push(
@@ -2033,6 +2483,13 @@ impl<'a> Checker<'a> {
                             &mut self.diagnostics,
                         ),
                     };
+                    // A payload that is an untyped literal, or unknown, takes
+                    // the fallback's type, as two list elements agree on one:
+                    // `unwrap_or(Some(7), fallback)` is whatever `fallback` is.
+                    let element = match &fallback {
+                        Some((_, found)) => unify_list_element(&element, found).unwrap_or(element),
+                        None => element,
+                    };
                     if let Some((fallback, found)) = fallback {
                         self.check_expr_assignable(
                             &element,
@@ -2050,6 +2507,88 @@ impl<'a> Checker<'a> {
                         self.infer_expr(arg, locals, node);
                     }
                     return element;
+                }
+                if let Some(ty) = self.infer_chart(name, args, locals, node) {
+                    return ty;
+                }
+                if name == "show" {
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "call_arity",
+                                node,
+                                "builtin 'show' expects 1 argument",
+                            )
+                            .suggest("fix_call_arguments"),
+                        );
+                    }
+                    for arg in args {
+                        self.infer_expr(arg, locals, node);
+                    }
+                    return Type::Void;
+                }
+                // `value.clone()`: a copy of an owned value, of the same type. The
+                // original is only read, so it stays usable.
+                if name == "clone" {
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "call_arity",
+                                node,
+                                "builtin 'clone' expects 1 argument",
+                            )
+                            .suggest("fix_call_arguments"),
+                        );
+                    }
+                    let mut types = args.iter().map(|arg| self.infer_expr(arg, locals, node));
+                    let cloned = types.next().unwrap_or(Type::Unknown);
+                    types.for_each(drop);
+                    return cloned;
+                }
+                // `option.ok_or(error)`: a `Some`'s payload as `Ok`, or the error
+                // as `Err` — how a missing value becomes a reason `?` returns.
+                if name == "ok_or" {
+                    if args.len() != 2 {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "call_arity",
+                                node,
+                                "builtin 'ok_or' expects 2 arguments",
+                            )
+                            .suggest("fix_call_arguments"),
+                        );
+                    }
+                    let option = args.first().map(|arg| self.infer_expr(arg, locals, node));
+                    let error = args
+                        .get(1)
+                        .map(|arg| self.infer_expr(arg, locals, node))
+                        .unwrap_or(Type::Unknown);
+                    let payload = match option {
+                        Some(Type::Generic { name, args })
+                            if name == "Option" && args.len() == 1 =>
+                        {
+                            args[0].clone()
+                        }
+                        Some(Type::Unknown) | None => Type::Unknown,
+                        Some(other) => {
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "argument_type_mismatch",
+                                    node,
+                                    format!("ok_or needs an Option, not {}", other.to_human()),
+                                )
+                                .suggest("replace_call_argument"),
+                            );
+                            Type::Unknown
+                        }
+                    };
+                    for arg in args.iter().skip(2) {
+                        self.infer_expr(arg, locals, node);
+                    }
+                    return Type::Generic {
+                        name: "Result".to_string(),
+                        args: vec![payload, error],
+                    };
                 }
                 if let Some(ty) = self.infer_concurrency_call(name, args, locals, node) {
                     return ty;
@@ -2199,6 +2738,39 @@ impl<'a> Checker<'a> {
                     }
                     return builtin_call_type(name).unwrap_or(Type::Unknown);
                 }
+                if let Some(ty) = self.infer_list_function(name, args, locals, node) {
+                    return ty;
+                }
+                if let Some((params, ret)) = string_builtin_signature(name) {
+                    if params.len() != args.len() {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "call_arity",
+                                node,
+                                format!("built-in '{name}' expects {} argument(s)", params.len()),
+                            )
+                            .suggest("fix_call_arguments"),
+                        );
+                    }
+                    for (param, arg) in params.iter().zip(args) {
+                        let found = self.infer_expr(arg, locals, node);
+                        self.check_expr_assignable(
+                            param,
+                            arg,
+                            &found,
+                            node,
+                            TypeDiagnostic::new(
+                                "argument_type_mismatch",
+                                format!("built-in '{name}' argument has wrong type"),
+                                &["insert_explicit_cast", "replace_call_argument"],
+                            ),
+                        );
+                    }
+                    for arg in args.iter().skip(params.len()) {
+                        self.infer_expr(arg, locals, node);
+                    }
+                    return ret;
+                }
                 if let Some(ty) = builtin_call_type(name) {
                     for arg in args {
                         self.infer_expr(arg, locals, node);
@@ -2207,8 +2779,15 @@ impl<'a> Checker<'a> {
                 }
                 // An indirect call through a local (lang.4): `f(x)` where `f`
                 // is a function value. Locals shadow constructors/capsules/
-                // functions, matching the interpreter's dispatch order.
-                if let Some(local_ty) = locals.get(name).cloned() {
+                // functions, matching the interpreter's dispatch order. In
+                // method form only a local that holds a function takes the call:
+                // after `let first: Option[i64] = xs.first()`, `ys.first()` is
+                // still the method.
+                let local = locals
+                    .get(name)
+                    .filter(|ty| !*method || ty.function_parts().is_some())
+                    .cloned();
+                if let Some(local_ty) = local {
                     let Some((params, ret, _effects)) = local_ty.function_parts() else {
                         self.diagnostics.push(
                             Diagnostic::new(
@@ -2446,16 +3025,75 @@ impl<'a> Checker<'a> {
                         _ => Type::Unknown,
                     };
                 }
+                if *method && !self.declares_function(name) {
+                    if let Some(ty) = self.infer_builtin_method(name, args, labels, locals, node) {
+                        return ty;
+                    }
+                    if let Some(ty) = self.infer_trait_method_form(name, args, locals, node) {
+                        return ty;
+                    }
+                }
+                // A method call whose name is both a function and a trait's
+                // method would mean one thing for one receiver and another for
+                // the next; the call says which instead.
+                if *method && self.declares_function(name) {
+                    let traits = self.program.traits_requiring(name);
+                    if !traits.is_empty() {
+                        let qualified = traits
+                            .iter()
+                            .map(|trait_name| format!("{trait_name}::{name}(...)"))
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "ambiguous_method",
+                                node,
+                                format!(
+                                    "'{name}' is both a function and a method of {}; call {name}(...) or {qualified} to choose",
+                                    traits.join(" and ")
+                                ),
+                            )
+                            .suggest("qualify_trait_method"),
+                        );
+                        // Checking it as either call would report the other's
+                        // mismatches as if they were the mistake.
+                        for arg in args {
+                            self.infer_expr(arg, locals, node);
+                        }
+                        return Type::Unknown;
+                    }
+                }
                 let Some(function) = self.type_env.functions.get(name) else {
+                    // In method form the receiver's type is known first, so a
+                    // `.len()` meant as `.len` can be named for what it is.
+                    let (message, rest) = match args.split_first() {
+                        Some((receiver, rest)) if *method => {
+                            let receiver_ty = self.infer_expr(receiver, locals, node);
+                            let receiver_ty =
+                                self.normalize_associated_type_projections(&receiver_ty, locals);
+                            let message = if self.has_property(&receiver_ty, name) {
+                                format!(
+                                    "unknown function '{name}': `.{name}` is a property of {}, read without parentheses",
+                                    receiver_ty.to_human()
+                                )
+                            } else {
+                                format!(
+                                    "unknown function '{name}', called as a method{}",
+                                    self.did_you_mean(name, Some(&receiver_ty))
+                                )
+                            };
+                            (message, rest)
+                        }
+                        _ => (
+                            format!("unknown function '{name}'{}", self.did_you_mean(name, None)),
+                            args.as_slice(),
+                        ),
+                    };
                     self.diagnostics.push(
-                        Diagnostic::new(
-                            "unknown_function",
-                            node,
-                            format!("unknown function '{name}'"),
-                        )
-                        .suggest("add_function_declaration"),
+                        Diagnostic::new("unknown_function", node, message)
+                            .suggest("add_function_declaration"),
                     );
-                    for arg in args {
+                    for arg in rest {
                         self.infer_expr(arg, locals, node);
                     }
                     return Type::Unknown;
@@ -2464,14 +3102,26 @@ impl<'a> Checker<'a> {
                 let ret = function.ret.clone();
                 let type_params = function.type_params.clone();
                 let type_bounds = function.type_bounds.clone();
+                // A built-in is named as its caller wrote it: `sort`, not
+                // `vec_sort`, for `xs.sort()`.
+                let builtin = self.table_builtin(name);
+                let spoken = if *method { method_spelling(name) } else { name.as_str() };
                 if params.len() != args.len() {
+                    let message = match builtin {
+                        Some(_) if *method => format!(
+                            "'{spoken}' takes {} argument(s) after its receiver, not {}",
+                            params.len().saturating_sub(1),
+                            args.len().saturating_sub(1)
+                        ),
+                        Some(_) => format!(
+                            "'{spoken}' takes {} argument(s), not {}",
+                            params.len(),
+                            args.len()
+                        ),
+                        None => format!("function '{name}' expects {} arguments", params.len()),
+                    };
                     self.diagnostics.push(
-                        Diagnostic::new(
-                            "call_arity",
-                            node,
-                            format!("function '{name}' expects {} arguments", params.len()),
-                        )
-                        .suggest("fix_call_arguments"),
+                        Diagnostic::new("call_arity", node, message).suggest("fix_call_arguments"),
                     );
                 }
                 // Infer all argument types once, then — for a generic callee
@@ -2488,19 +3138,24 @@ impl<'a> Checker<'a> {
                         unify_type_params(&param.ty, found, &type_params, &mut bindings);
                     }
                 }
+                // An argument of unknown type has been reported already, or
+                // cannot be judged; either way it is not a second mistake.
+                let argument_unknown = found_types.contains(&Type::Unknown);
                 for bound in &type_bounds {
                     let Some(found) = bindings.get(&bound.type_param) else {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "unresolved_trait_bound",
-                                node,
-                                format!(
-                                    "cannot infer bounded type parameter '{}' for function '{name}'",
-                                    bound.type_param
-                                ),
-                            )
-                            .suggest("add_typed_argument"),
-                        );
+                        if !argument_unknown {
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "unresolved_trait_bound",
+                                    node,
+                                    format!(
+                                        "cannot infer bounded type parameter '{}' for function '{spoken}'",
+                                        bound.type_param
+                                    ),
+                                )
+                                .suggest("add_typed_argument"),
+                            );
+                        }
                         continue;
                     };
                     for trait_name in &bound.traits {
@@ -2513,25 +3168,48 @@ impl<'a> Checker<'a> {
                                 &mut BTreeSet::new(),
                             )
                         {
+                            let message = match crate::builtins::bound_admits(trait_name) {
+                                Some(admits) => format!(
+                                    "'{spoken}' takes {admits}, not {}",
+                                    describe_value_type(found)
+                                ),
+                                None => format!(
+                                    "type '{}' does not satisfy {} required by function '{name}'",
+                                    found.to_human(),
+                                    trait_name
+                                ),
+                            };
                             self.diagnostics.push(
-                                Diagnostic::new(
-                                    "trait_bound_not_satisfied",
-                                    node,
-                                    format!(
-                                        "type '{}' does not satisfy {} required by function '{name}'",
-                                        found.to_human(),
-                                        trait_name
-                                    ),
-                                )
-                                .with_types(&Type::Named(trait_name.clone()), found)
-                                .suggest("pass_eq_value"),
+                                Diagnostic::new("trait_bound_not_satisfied", node, message)
+                                    .with_types(&Type::Named(trait_name.clone()), found)
+                                    .suggest("pass_eq_value"),
                             );
                         }
                     }
                 }
-                for ((param, arg), found) in params.iter().zip(args.iter()).zip(found_types.iter())
+                let mut first_reported = false;
+                if let (Some(builtin), Some(first)) = (builtin, args.first()) {
+                    if builtin.mutates {
+                        first_reported = self.check_changed_argument(spoken, first, locals, node);
+                    }
+                }
+                for (index, ((param, arg), found)) in params
+                    .iter()
+                    .zip(args.iter())
+                    .zip(found_types.iter())
+                    .enumerate()
                 {
+                    if first_reported && index == 0 {
+                        continue;
+                    }
                     let expected = substitute_type_params(&param.ty, &type_params, &bindings);
+                    // A built-in is lent a list in whatever form the caller
+                    // holds it: a fixed array where it reads a slice, and an
+                    // owned list or array where it changes one in place.
+                    let expected = match builtin {
+                        Some(builtin) => lent_form(expected, found, builtin.mutates && index == 0),
+                        None => expected,
+                    };
                     self.check_expr_assignable(
                         &expected,
                         arg,
@@ -2539,7 +3217,10 @@ impl<'a> Checker<'a> {
                         node,
                         TypeDiagnostic::new(
                             "argument_type_mismatch",
-                            format!("argument '{}' has wrong type", param.name),
+                            match builtin {
+                                Some(_) => format!("'{spoken}' argument '{}' has wrong type", param.name),
+                                None => format!("argument '{}' has wrong type", param.name),
+                            },
                             &["insert_explicit_cast", "replace_call_argument"],
                         ),
                     );
@@ -2551,14 +3232,15 @@ impl<'a> Checker<'a> {
                 self.validate_associated_type_projections(ty, locals, node);
                 let found = self.infer_expr(expr, locals, node);
                 if !is_castable(&found, ty) {
+                    let message = if is_text(ty) && is_displayable(&found) {
+                        "a cast does not make text; write the value's `.to_str()` or a format string, f\"{value}\""
+                    } else {
+                        "cast source and destination are incompatible"
+                    };
                     self.diagnostics.push(
-                        Diagnostic::new(
-                            "invalid_cast",
-                            node,
-                            "cast source and destination are incompatible",
-                        )
-                        .with_types(ty, &found)
-                        .suggest("replace_cast_target"),
+                        Diagnostic::new("invalid_cast", node, message)
+                            .with_types(ty, &found)
+                            .suggest("replace_cast_target"),
                     );
                 }
                 self.check_integer_literal_range(ty, expr, &found, node);
@@ -2592,11 +3274,17 @@ impl<'a> Checker<'a> {
                             .find(|candidate| candidate.name == *field)
                             .map(|candidate| candidate.ty.clone())
                             .unwrap_or_else(|| {
+                                let near = crate::suggest::nearest(
+                                    field,
+                                    struct_decl.fields.iter().map(|field| field.name.as_str()),
+                                )
+                                .map(|near| format!("; did you mean `{near}`?"))
+                                .unwrap_or_default();
                                 self.diagnostics.push(
                                     Diagnostic::new(
                                         "unknown_field",
                                         node,
-                                        format!("struct '{name}' has no field '{field}'"),
+                                        format!("struct '{name}' has no field '{field}'{near}"),
                                     )
                                     .suggest("add_struct_field"),
                                 );
@@ -2605,11 +3293,25 @@ impl<'a> Checker<'a> {
                     }
                     Type::Unknown => Type::Unknown,
                     _ => {
+                        // `.size` and `.length` are `.len` here; any other name
+                        // may be a method written without its parentheses.
+                        let hint = match crate::suggest::foreign_name(field, receiver_kind(&base_ty)) {
+                            Some(here) if here.contains(".len") => {
+                                format!("; did you mean {here}?")
+                            }
+                            _ if builtin_method_name(&base_ty, field).is_some() => {
+                                format!("; `{field}` is a method, called as `.{field}(...)`")
+                            }
+                            _ => String::new(),
+                        };
                         self.diagnostics.push(
                             Diagnostic::new(
                                 "field_access_type",
                                 node,
-                                format!("type '{}' has no field '{field}'", base_ty.to_agent()),
+                                format!(
+                                    "type '{}' has no field '{field}'{hint}",
+                                    base_ty.to_agent()
+                                ),
                             )
                             .suggest("replace_field_access"),
                         );
@@ -2679,6 +3381,17 @@ impl<'a> Checker<'a> {
                         }
                     }
                     Type::Unknown => Type::Unknown,
+                    ref text if is_text(text) => {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "slice_range_type",
+                                node,
+                                "a range takes a slice of a list; a string's is `text.slice(start, end)`, by byte offsets",
+                            )
+                            .suggest("replace_slice_range_base"),
+                        );
+                        Type::Unknown
+                    }
                     _ => {
                         self.diagnostics.push(
                             Diagnostic::new(
@@ -3569,6 +4282,602 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `bar_chart(title, labels, values)` and `line_chart(title, labels,
+    /// series)`: a title, a list of labels, and a list of numbers per label —
+    /// or, for a line chart, a map from each series' name to its list. `None`
+    /// for any other name.
+    fn infer_chart(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        if !matches!(name, "bar_chart" | "line_chart") {
+            return None;
+        }
+        let found = args
+            .iter()
+            .map(|arg| {
+                let ty = self.infer_expr(arg, locals, node);
+                self.normalize_associated_type_projections(&ty, locals)
+            })
+            .collect::<Vec<_>>();
+        let mut problem = |message: String| {
+            self.diagnostics.push(
+                Diagnostic::new("argument_type_mismatch", node, message)
+                    .suggest("replace_call_argument"),
+            );
+        };
+        if args.len() != 3 {
+            problem(format!("{name} expects a title, labels, and values"));
+            return Some(Type::Void);
+        }
+        let numeric = |ty: &Type| match ty {
+            Type::Primitive(type_name) => crate::ast::is_numeric_name(type_name),
+            Type::Unknown => true,
+            _ => false,
+        };
+        let numbers = |ty: &Type| {
+            ty == &Type::Unknown
+                || ty
+                    .iterable_element_type()
+                    .is_some_and(|elem| numeric(&elem))
+        };
+        if !matches!(&found[0], Type::Primitive(text) if text == "str") && found[0] != Type::Unknown
+        {
+            problem(format!(
+                "{name}'s title must be a str, not {}",
+                describe_found(&found[0])
+            ));
+        }
+        let labels_ok = found[1] == Type::Unknown
+            || found[1]
+                .iterable_element_type()
+                .is_some_and(|elem| matches!(elem, Type::Primitive(text) if text == "str"));
+        if !labels_ok {
+            problem(format!(
+                "{name}'s labels must be a list of str, not {}",
+                describe_found(&found[1])
+            ));
+        }
+        let series_ok = numbers(&found[2])
+            || (name == "line_chart"
+                && matches!(&found[2], Type::Generic { name: map, args }
+                    if map == "Map"
+                        && args.len() == 2
+                        && matches!(&args[0], Type::Primitive(text) if text == "str")
+                        && numbers(&args[1])));
+        if !series_ok {
+            let wanted = if name == "line_chart" {
+                "a list of numbers, or a Map[str, ...] of them"
+            } else {
+                "a list of numbers"
+            };
+            problem(format!(
+                "{name}'s values must be {wanted}, not {}",
+                describe_found(&found[2])
+            ));
+        }
+        Some(Type::Void)
+    }
+
+    /// The list functions, typed by the list and the function they are given:
+    /// `vec_map` over a `Vec[T]` with an `Fn[T, U]` is a `Vec[U]`, and
+    /// `vec_fold`'s function takes the accumulator and an element and returns
+    /// the accumulator. `None` for any other name.
+    fn infer_list_function(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        let arity = match name {
+            "vec_map" | "vec_filter" | "vec_any" | "vec_all" | "vec_find" | "vec_contains" => 2,
+            "vec_fold" => 3,
+            _ => return None,
+        };
+        let mismatch = |message: String| {
+            Diagnostic::new("argument_type_mismatch", node, message)
+                .suggest("replace_call_argument")
+        };
+        if args.len() != arity {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "call_arity",
+                    node,
+                    format!("built-in '{name}' expects {arity} argument(s)"),
+                )
+                .suggest("fix_call_arguments"),
+            );
+            for arg in args {
+                self.infer_expr(arg, locals, node);
+            }
+            return Some(Type::Unknown);
+        }
+        let list_ty = self.infer_expr(&args[0], locals, node);
+        let list_ty = self.normalize_associated_type_projections(&list_ty, locals);
+        let element = list_ty.iterable_element_type().unwrap_or_else(|| {
+            if list_ty != Type::Unknown {
+                self.diagnostics.push(mismatch(format!(
+                    "{name} needs a list, not {}",
+                    list_ty.to_human()
+                )));
+            }
+            Type::Unknown
+        });
+        if name == "vec_contains" {
+            let found = self.infer_expr(&args[1], locals, node);
+            self.check_expr_assignable(
+                &element,
+                &args[1],
+                &found,
+                node,
+                TypeDiagnostic::new(
+                    "argument_type_mismatch",
+                    format!("vec_contains looks for a {}", element.to_human()),
+                    &["replace_call_argument"],
+                ),
+            );
+            return Some(Type::Bool);
+        }
+        let initial = (name == "vec_fold").then(|| self.infer_expr(&args[1], locals, node));
+        let function_ty = self.infer_expr(&args[arity - 1], locals, node);
+        let vec_of = |elem: Type| Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![elem],
+        };
+        let Some((params, ret, _)) = function_ty.function_parts() else {
+            if function_ty != Type::Unknown {
+                self.diagnostics.push(mismatch(format!(
+                    "{name} needs a function, not {}",
+                    function_ty.to_human()
+                )));
+            }
+            return Some(Type::Unknown);
+        };
+        let (params, ret) = (params.to_vec(), ret.clone());
+        let expected = match &initial {
+            Some(accumulator) => vec![accumulator.clone(), element.clone()],
+            None => vec![element.clone()],
+        };
+        if params.len() != expected.len() {
+            self.diagnostics.push(mismatch(format!(
+                "{name}'s function takes {} argument(s), not {}",
+                expected.len(),
+                params.len()
+            )));
+        } else {
+            for (param, wanted) in params.iter().zip(&expected) {
+                if *wanted != Type::Unknown && !is_assignable(param, wanted) {
+                    self.diagnostics.push(mismatch(format!(
+                        "{name}'s function must take {}, not {}",
+                        describe_value_type(wanted),
+                        param.to_human()
+                    )));
+                }
+            }
+        }
+        Some(match name {
+            "vec_map" => vec_of(ret),
+            "vec_fold" => {
+                // The accumulator's type is the initial value's, which the
+                // function must hand back; an untyped literal takes the
+                // function's.
+                let accumulator = initial.unwrap_or(Type::Unknown);
+                if ret != Type::Unknown
+                    && accumulator != Type::Unknown
+                    && !is_assignable(&ret, &accumulator)
+                {
+                    let wanted = match &accumulator {
+                        Type::Primitive(name) if name == "$int" => "an integer".to_string(),
+                        Type::Primitive(name) if name == "$float" => "a float".to_string(),
+                        other => other.to_human(),
+                    };
+                    self.diagnostics.push(mismatch(format!(
+                        "vec_fold's function must return the accumulator, {wanted}, not {}",
+                        ret.to_human()
+                    )));
+                    // The fold's type is unknown, not the wrong return type, so
+                    // its use is not reported as a second mistake.
+                    return Some(Type::Unknown);
+                }
+                if accumulator.is_literal() || accumulator == Type::Unknown {
+                    ret
+                } else {
+                    accumulator
+                }
+            }
+            _ => {
+                if ret != Type::Bool && ret != Type::Unknown {
+                    self.diagnostics.push(mismatch(format!(
+                        "{name}'s function must return bool, not {}",
+                        ret.to_human()
+                    )));
+                }
+                match name {
+                    "vec_filter" => vec_of(element),
+                    "vec_find" => Type::Generic {
+                        name: "Option".to_string(),
+                        args: vec![element],
+                    },
+                    _ => Type::Bool,
+                }
+            }
+        })
+    }
+
+    /// A method call whose name reaches nothing else, read as the built-in
+    /// for its receiver's type: `line.split(",")` is `str_split(line, ",")`.
+    /// `None` when the receiver's type has no such built-in.
+    fn infer_builtin_method(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        labels: &[Option<String>],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        let receiver = args.first()?;
+        // The receiver is typed once here to choose the built-in and again as
+        // that built-in's argument; only the second reports anything.
+        let reported = self.diagnostics.len();
+        let receiver_ty = self.infer_expr(receiver, locals, node);
+        self.diagnostics.truncate(reported);
+        let receiver_ty = self.normalize_associated_type_projections(&receiver_ty, locals);
+        let builtin = builtin_method_name(&receiver_ty, name)?;
+        let call = Expr::Call {
+            name: builtin,
+            args: args.to_vec(),
+            method: true,
+            labels: labels.to_vec(),
+        };
+        Some(self.infer_expr(&call, locals, node))
+    }
+
+    /// A method call whose name reaches nothing else, read as the trait
+    /// method it names: `shape.area()` is `Shape::area(shape)`. `None` when no
+    /// trait requires such a method, so the caller reports an unknown function.
+    fn infer_trait_method_form(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        let traits = self
+            .program
+            .traits_requiring(name)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        match traits.as_slice() {
+            [] => None,
+            [trait_name] => {
+                self.infer_trait_method_call(&format!("{trait_name}::{name}"), args, locals, node)
+            }
+            several => {
+                let choices = several
+                    .iter()
+                    .map(|trait_name| format!("{trait_name}::{name}(...)"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "ambiguous_method",
+                        node,
+                        format!(
+                            "'{name}' is required by traits {}; call {choices} to choose",
+                            several.join(" and ")
+                        ),
+                    )
+                    .suggest("qualify_trait_method"),
+                );
+                for arg in args {
+                    self.infer_expr(arg, locals, node);
+                }
+                Some(Type::Unknown)
+            }
+        }
+    }
+
+    /// The type of `then_value if cond else else_value`: the branches' common
+    /// type, unified as a list's elements are, so an untyped literal in one
+    /// branch takes the other's type.
+    fn infer_conditional(
+        &mut self,
+        cond: &Expr,
+        then_value: &Expr,
+        else_value: &Expr,
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Type {
+        let cond_ty = self.infer_expr(cond, locals, node);
+        if cond_ty != Type::Bool && cond_ty != Type::Unknown {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "if_not_bool",
+                    node,
+                    "the condition of an `if` expression must be bool",
+                )
+                .with_types(&Type::Bool, &cond_ty)
+                .suggest("replace_if_condition"),
+            );
+        }
+        let then_ty = self.infer_expr(then_value, locals, node);
+        let else_ty = self.infer_expr(else_value, locals, node);
+        let Some(unified) = unify_list_element(&then_ty, &else_ty) else {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "conditional_branch_mismatch",
+                    node,
+                    format!(
+                        "the branches of an `if` expression disagree: {} and {}",
+                        describe_value_type(&then_ty),
+                        describe_value_type(&else_ty)
+                    ),
+                )
+                .with_types(&then_ty, &else_ty)
+                .suggest("insert_explicit_cast"),
+            );
+            return Type::Unknown;
+        };
+        // Which branch a borrow comes from is a runtime choice, and a borrow is
+        // tracked by the one place it was taken from.
+        if type_contains_borrow(&unified) {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "conditional_borrow",
+                    node,
+                    format!(
+                        "an `if` expression cannot choose between borrows ({}) yet; bind the borrow in each branch of an `if` statement",
+                        unified.to_human()
+                    ),
+                )
+                .suggest("use_if_statement"),
+            );
+        }
+        unified
+    }
+
+    /// Range-check the untyped integer literals an expression may produce
+    /// against the type its context gives it: the expression itself, or each
+    /// branch of a conditional.
+    fn check_literal_ranges(
+        &mut self,
+        expected: &Type,
+        expr: &Expr,
+        found: &Type,
+        node: &str,
+    ) -> bool {
+        match expr {
+            Expr::Conditional {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let then_ok = self.check_literal_ranges(expected, then_value, found, node);
+                let else_ok = self.check_literal_ranges(expected, else_value, found, node);
+                then_ok && else_ok
+            }
+            _ if integer_literal_value(expr).is_some() => self.check_integer_literal_range(
+                expected,
+                expr,
+                &Type::Primitive("$int".to_string()),
+                node,
+            ),
+            _ => self.check_integer_literal_range(expected, expr, found, node),
+        }
+    }
+
+    /// The type of `operand?` from the operand's: the payload of an `Option`
+    /// or a `Result`. The `None` or `Err` is returned as it is, so the
+    /// enclosing function must return the same kind — and a `Result` the same
+    /// error type.
+    fn infer_try(&mut self, found: &Type, node: &str) -> Type {
+        if *found == Type::Unknown {
+            return Type::Unknown;
+        }
+        let Some(payload) = found.try_payload_type() else {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "try_operand_type",
+                    node,
+                    format!("`?` needs an Option or a Result, not {}", found.to_human()),
+                )
+                .with_types(&Type::Unknown, found)
+                .suggest("replace_try_operand"),
+            );
+            return Type::Unknown;
+        };
+        if self.lambda_depth > 0 {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "try_in_closure",
+                    node,
+                    "`?` returns from the enclosing function, so it cannot appear in a closure",
+                )
+                .suggest("match_inside_closure"),
+            );
+            return payload;
+        }
+        let ret = self.return_type.clone().unwrap_or(Type::Unknown);
+        let message = match (found, &ret) {
+            (_, Type::Unknown) => None,
+            (Type::Generic { name, .. }, Type::Generic { name: ret_name, .. })
+                if name == "Option" && ret_name == "Option" =>
+            {
+                None
+            }
+            (Type::Generic { name, args }, Type::Generic { name: ret_name, args: ret_args })
+                if name == "Result" && ret_name == "Result" =>
+            {
+                let assignable = match (args.get(1), ret_args.get(1)) {
+                    (Some(found), Some(expected)) => is_assignable(expected, found),
+                    _ => false,
+                };
+                (!assignable).then(|| {
+                    format!(
+                        "`?` returns the Err as it is, so the function's error type must be {}, not {}",
+                        args[1].to_human(),
+                        ret_args.get(1).map(Type::to_human).unwrap_or_default()
+                    )
+                })
+            }
+            (Type::Generic { name, .. }, _) if name == "Option" => Some(format!(
+                "`?` on an Option returns None early, so the function must return an Option, not {}",
+                ret.to_human()
+            )),
+            (Type::Generic { args, .. }, _) => Some(format!(
+                "`?` on a Result returns its Err early, so the function must return a Result with error type {}, not {}",
+                args[1].to_human(),
+                ret.to_human()
+            )),
+            _ => None,
+        };
+        if let Some(message) = message {
+            self.diagnostics.push(
+                Diagnostic::new("try_return_mismatch", node, message)
+                    .with_types(&ret, found)
+                    .suggest("change_return_type"),
+            );
+        }
+        payload
+    }
+
+    /// Check each argument label against the name of the parameter (or
+    /// field, or capsule input) at its position. A callee whose parameters
+    /// have no names — a built-in, a function value, an enum variant — takes
+    /// no labels at all.
+    fn check_argument_labels(
+        &mut self,
+        name: &str,
+        method: bool,
+        labels: &[Option<String>],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) {
+        if labels.iter().all(Option::is_none) {
+            return;
+        }
+        match self.callee_param_names(name, method, locals) {
+            CalleeParams::Unresolved => {}
+            CalleeParams::Unnamed(what) => self.diagnostics.push(
+                Diagnostic::new(
+                    "argument_label_unsupported",
+                    node,
+                    format!("{what} takes no argument labels"),
+                )
+                .suggest("remove_argument_label"),
+            ),
+            CalleeParams::Named(names) => {
+                for (idx, label) in labels.iter().enumerate() {
+                    let (Some(label), Some(expected)) = (label, names.get(idx)) else {
+                        // An extra argument is the arity check's to report.
+                        continue;
+                    };
+                    if label == expected {
+                        continue;
+                    }
+                    let mut message = format!(
+                        "argument {} of '{name}' is labelled '{label}', but that parameter is '{expected}'",
+                        idx + 1
+                    );
+                    if let Some(other) = names.iter().position(|candidate| candidate == label) {
+                        message.push_str(&format!(
+                            "; '{label}' is argument {}, and labels do not reorder arguments",
+                            other + 1
+                        ));
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::new("argument_label_mismatch", node, message)
+                            .suggest("fix_argument_label"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The names of a callee's parameters in order, resolved in the same
+    /// order the call itself is: built-ins, trait methods, function values,
+    /// enum variants, struct constructors, capsules, then functions.
+    fn callee_param_names(&self, name: &str, method: bool, locals: &LocalTypeEnv) -> CalleeParams {
+        if let Some((trait_name, method_name)) = name.split_once("::") {
+            if let Some(method) = self
+                .program
+                .traits()
+                .find(|decl| decl.name == trait_name)
+                .and_then(|decl| {
+                    decl.methods
+                        .iter()
+                        .find(|method| method.name == method_name)
+                })
+            {
+                return CalleeParams::Named(
+                    method
+                        .params
+                        .iter()
+                        .map(|param| param.name.clone())
+                        .collect(),
+                );
+            }
+        }
+        if is_builtin_call(name) {
+            return CalleeParams::Unnamed(format!("the built-in '{name}'"));
+        }
+        if locals.get(name).is_some() {
+            return CalleeParams::Unnamed(format!("the function value '{name}'"));
+        }
+        if name.contains("::") {
+            return CalleeParams::Unnamed(format!("the variant '{name}'"));
+        }
+        if let Some(decl) = self.type_env.structs.get(name) {
+            return CalleeParams::Named(
+                decl.fields.iter().map(|field| field.name.clone()).collect(),
+            );
+        }
+        if let Some(capsule) = self.program.capsules().find(|capsule| capsule.name == name) {
+            return CalleeParams::Named(
+                capsule
+                    .inputs
+                    .iter()
+                    .map(|input| input.name.clone())
+                    .collect(),
+            );
+        }
+        if let Some(function) = self.type_env.functions.get(name) {
+            return CalleeParams::Named(
+                function
+                    .params
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect(),
+            );
+        }
+        // A method call that reaches nothing else may name a trait's method.
+        if method {
+            if let [trait_name] = self.program.traits_requiring(name).as_slice() {
+                return self.callee_param_names(&format!("{trait_name}::{name}"), false, locals);
+            }
+        }
+        CalleeParams::Unresolved
+    }
+
+    /// Whether `.name`, without parentheses, reads something on a value of
+    /// this type: the `len` of a list, string, or map, or a struct's field.
+    fn has_property(&self, ty: &Type, name: &str) -> bool {
+        let len_container = matches!(ty, Type::Slice { .. } | Type::Array { .. })
+            || matches!(ty, Type::Generic { name, .. } if name == "Vec" || name == "Map")
+            || matches!(ty, Type::Primitive(name) if name == "str");
+        (name == "len" && len_container)
+            || matches!(ty, Type::Named(struct_name) if self
+                .type_env
+                .structs
+                .get(struct_name)
+                .is_some_and(|decl| decl.fields.iter().any(|field| field.name == name)))
+    }
+
     fn infer_trait_method_call(
         &mut self,
         name: &str,
@@ -3901,22 +5210,183 @@ impl<'a> Checker<'a> {
         node: &str,
         diagnostic: TypeDiagnostic<'_>,
     ) -> bool {
+        if let Expr::Array(items) = expr {
+            if let Some(verdict) = self.check_array_literal_against(expected, items, found, node) {
+                return verdict;
+            }
+        }
         let empty_locals = LocalTypeEnv::default();
         let normalized_expected =
             self.normalize_associated_type_projections(expected, &empty_locals);
         let normalized_found = self.normalize_associated_type_projections(found, &empty_locals);
         if !is_assignable(&normalized_expected, &normalized_found) {
+            // Integers of two widths are never mixed silently; the fix is a
+            // checked conversion, so the message writes it.
+            let message = match (&normalized_expected, &normalized_found) {
+                (Type::Primitive(want), Type::Primitive(have))
+                    if crate::ast::is_integer_name(want)
+                        && crate::ast::is_integer_name(have)
+                        && !want.starts_with('$')
+                        && !have.starts_with('$')
+                        && !diagnostic.message.contains("convert") =>
+                {
+                    format!(
+                        "{}; convert with `{want}({})`",
+                        diagnostic.message,
+                        crate::format::format_expr(expr)
+                    )
+                }
+                _ => diagnostic.message,
+            };
             self.push_type_diagnostic(
                 diagnostic.code,
                 node,
-                diagnostic.message,
+                message,
                 &normalized_expected,
                 &normalized_found,
                 diagnostic.suggestions,
             );
             return false;
         }
-        self.check_integer_literal_range(expected, expr, found, node)
+        self.check_literal_ranges(expected, expr, found, node)
+    }
+
+    /// The type of a list literal from its elements alone: `Vec[T]`, where
+    /// every element agrees on `T`.
+    ///
+    /// An untyped number (`$int`, `$float`) takes the type of the first element
+    /// that fixes one, so `[1, x]` with `x: i64` is a `Vec[i64]`. Elements that
+    /// genuinely disagree are reported here, once, and the element type becomes
+    /// `Unknown` so the context check does not report the same thing again. An
+    /// empty literal is `Vec[Unknown]`: its context decides what it holds.
+    fn infer_array_literal(&mut self, items: &[Expr], locals: &LocalTypeEnv, node: &str) -> Type {
+        let element = self.infer_literal_items(items, locals, node, ("list element", "elements"));
+        Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![element],
+        }
+    }
+
+    /// The one type a literal's items agree on, a list's elements or a map
+    /// literal's keys or values; `words` names one item and all of them in
+    /// the message for a disagreement. `Unknown` when they disagree or there
+    /// are none.
+    fn infer_literal_items(
+        &mut self,
+        items: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+        words: (&str, &str),
+    ) -> Type {
+        let mut element: Option<Type> = None;
+        let mut disagreed = false;
+        for (index, item) in items.iter().enumerate() {
+            let found = self.infer_expr(item, locals, node);
+            element = match element {
+                None => Some(found),
+                Some(current) => match unify_list_element(&current, &found) {
+                    Some(unified) => Some(unified),
+                    None => {
+                        if !disagreed {
+                            self.diagnostics.push(
+                                Diagnostic::new(
+                                    "array_element_type_mismatch",
+                                    node,
+                                    format!(
+                                        "{} {index} has type {}, but the {} before it are {}",
+                                        words.0,
+                                        describe_list_element(&found),
+                                        words.1,
+                                        describe_list_element(&current)
+                                    ),
+                                )
+                                .with_types(&current, &found)
+                                .suggest("insert_explicit_cast"),
+                            );
+                        }
+                        disagreed = true;
+                        Some(current)
+                    }
+                },
+            };
+        }
+        if disagreed {
+            Type::Unknown
+        } else {
+            element.unwrap_or(Type::Unknown)
+        }
+    }
+
+    /// Check a list literal against the type its context expects.
+    ///
+    /// Answers `None` when the context is not a list type, so the general rule
+    /// applies. Otherwise the literal *is* the expected type if its element
+    /// type fits: a `Vec[T]`, a fixed `[T; N]` whose length must match, or a
+    /// shared `&[T]` lent for the expression. Integer elements are still range
+    /// checked one by one, so `300` in a `Vec[u8]` is caught where it is.
+    fn check_array_literal_against(
+        &mut self,
+        expected: &Type,
+        items: &[Expr],
+        found: &Type,
+        node: &str,
+    ) -> Option<bool> {
+        let (element, length) = match expected {
+            Type::Generic { name, args } if name == "Vec" && args.len() == 1 => (&args[0], None),
+            Type::Array { elem, len } => (elem.as_ref(), Some(*len)),
+            Type::Slice {
+                mutable: false,
+                elem,
+            } => (elem.as_ref(), None),
+            _ => return None,
+        };
+        let mut ok = true;
+        if let Some(len) = length {
+            if items.len() != len {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "array_literal_length_mismatch",
+                        node,
+                        format!(
+                            "a [{}; {len}] needs {len} elements, and this list has {}",
+                            element.to_human(),
+                            items.len()
+                        ),
+                    )
+                    .with_types(expected, found)
+                    .suggest("fix_list_length"),
+                );
+                ok = false;
+            }
+        }
+        let found_element = match found {
+            Type::Generic { name, args } if name == "Vec" && args.len() == 1 => &args[0],
+            _ => &Type::Unknown,
+        };
+        if !is_assignable(element, found_element) {
+            self.push_type_diagnostic(
+                "type_mismatch",
+                node,
+                format!(
+                    "a list of {} cannot be a {}",
+                    describe_list_element(found_element),
+                    expected.to_human()
+                ),
+                expected,
+                found,
+                &["insert_explicit_cast", "replace_local_type"],
+            );
+            return Some(false);
+        }
+        for item in items {
+            let item_found = if integer_literal_value(item).is_some() {
+                Type::Primitive("$int".to_string())
+            } else {
+                found_element.clone()
+            };
+            ok &= self.check_integer_literal_range(element, item, &item_found, node);
+        }
+        Some(ok)
     }
 
     fn check_integer_literal_range(
@@ -3996,18 +5466,16 @@ impl<'a> Checker<'a> {
                 );
             }
             for effect in &report.missing {
-                self.diagnostics.push(
-                    Diagnostic::new(
-                        "undeclared_effect",
-                        &report.id,
-                        format!("effect '{effect}' is inferred but not declared"),
-                    )
-                    .with_types(
-                        &Type::Named(effect.clone()),
-                        &Type::Named("inferred_effect".to_string()),
-                    )
-                    .suggest("add_effect_declaration"),
-                );
+                // What is missing is a declaration, not a value of some type,
+                // so only the expected effect is named.
+                let mut diagnostic = Diagnostic::new(
+                    "undeclared_effect",
+                    &report.id,
+                    format!("effect '{effect}' is inferred but not declared"),
+                )
+                .suggest("add_effect_declaration");
+                diagnostic.expected = Some(effect.clone());
+                self.diagnostics.push(diagnostic);
             }
             for effect in report.declared.iter().chain(report.inferred.iter()) {
                 if !report.unsafe_fn && effect_requires_unsafe(effect) {
@@ -4059,7 +5527,7 @@ impl<'a> Checker<'a> {
                     .as_ref()
                     .map(|ty| self.normalize_safety_type(ty))
                     .unwrap_or(expr_ty);
-                let value_use = if moves_into_type(&binding_ty) {
+                let value_use = if self.moves_into_type(&binding_ty) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4103,7 +5571,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Return(Some(expr)) => {
                 self.check_return_reference_safety(ret, expr, env, function);
-                let value_use = if moves_into_type(ret) {
+                let value_use = if self.moves_into_type(ret) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4166,6 +5634,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::For {
                 var,
+                var_ty,
                 start,
                 end,
                 body,
@@ -4196,12 +5665,100 @@ impl<'a> Checker<'a> {
                 let mut loop_env = env.clone();
                 loop_env.insert(
                     var.clone(),
-                    Type::Primitive("usize".to_string()),
+                    Type::loop_counter(var_ty.as_ref()),
                     ReferenceOrigin::Local,
                     None,
                     None,
                     None,
                 );
+                let outer_bindings = env.bindings.keys().cloned().collect::<BTreeSet<_>>();
+                let mut loop_future_uses = future_uses.clone();
+                let mut loop_carried_uses = collect_stmt_var_reads(body);
+                loop_carried_uses.retain(|name| outer_bindings.contains(name));
+                loop_future_uses.extend(loop_carried_uses);
+                self.check_safety_body(body, ret, &mut loop_env, function, &loop_future_uses);
+                env.merge_moved_from(&loop_env);
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                let mut current_uses = BTreeSet::new();
+                collect_expr_var_reads(iterable, &mut current_uses);
+                let liveness = BorrowLiveness {
+                    current: &current_uses,
+                    future: future_uses,
+                };
+                self.check_expr_ownership(
+                    iterable,
+                    env,
+                    function,
+                    &function.id,
+                    ValueUse::Read,
+                    liveness,
+                );
+                // Each element is bound the way `iterable[i]` would bind it, so a
+                // borrowed element keeps the collection's origin and borrow root.
+                // A map's key and value are bound the same way from the map; a
+                // list's position is a fresh `usize`.
+                let element = Expr::Index {
+                    base: Box::new(iterable.clone()),
+                    index: Box::new(Expr::Var(var.clone())),
+                };
+                let mut loop_env = env.clone();
+                let bindings = match map_entry_types(&self.safety_expr_type(iterable, env)) {
+                    Some((key_ty, value_ty)) => key
+                        .iter()
+                        .map(|key| (key, key_ty.clone()))
+                        .chain([(var, value_ty)])
+                        .collect::<Vec<_>>(),
+                    None => {
+                        if let Some(key) = key {
+                            loop_env.insert(
+                                key.clone(),
+                                Type::Primitive("usize".to_string()),
+                                ReferenceOrigin::Local,
+                                None,
+                                None,
+                                None,
+                            );
+                        }
+                        vec![(var, self.safety_expr_type(&element, env))]
+                    }
+                };
+                for (name, ty) in bindings {
+                    let carries_borrow = type_contains_borrow(&ty);
+                    let origin = if carries_borrow {
+                        self.reference_origin(iterable, env)
+                    } else {
+                        ReferenceOrigin::Local
+                    };
+                    let borrow_root = if carries_borrow {
+                        self.borrow_root(&element, env)
+                    } else {
+                        None
+                    };
+                    let borrow_place = if carries_borrow {
+                        self.borrow_place(&element, env)
+                    } else {
+                        None
+                    };
+                    let borrow_parent = if is_borrow_type(&ty) {
+                        self.borrow_parent(&element, env)
+                    } else {
+                        None
+                    };
+                    loop_env.insert(
+                        name.clone(),
+                        ty,
+                        origin,
+                        borrow_root,
+                        borrow_place,
+                        borrow_parent,
+                    );
+                }
                 let outer_bindings = env.bindings.keys().cloned().collect::<BTreeSet<_>>();
                 let mut loop_future_uses = future_uses.clone();
                 let mut loop_carried_uses = collect_stmt_var_reads(body);
@@ -4238,7 +5795,9 @@ impl<'a> Checker<'a> {
                 self.check_safety_body(body, ret, &mut loop_env, function, &loop_future_uses);
                 env.merge_moved_from(&loop_env);
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 let mut current_uses = BTreeSet::new();
                 collect_expr_var_reads(scrutinee, &mut current_uses);
                 let liveness = BorrowLiveness {
@@ -4272,12 +5831,22 @@ impl<'a> Checker<'a> {
                     } = &arm.pattern
                     {
                         let variant_name = path.rsplit("::").next().unwrap_or("");
-                        if let Some(payload) = enum_decl.and_then(|decl| {
-                            decl.variants
-                                .iter()
-                                .find(|v| v.name == variant_name)
-                                .and_then(|v| v.payload.clone())
-                        }) {
+                        let builtin_payload =
+                            builtin_variants(&scrut_ty).and_then(|(_, variants)| {
+                                variants
+                                    .into_iter()
+                                    .find(|(name, _)| *name == path.as_str())
+                                    .and_then(|(_, payload)| payload)
+                            });
+                        if let Some(payload) = enum_decl
+                            .and_then(|decl| {
+                                decl.variants
+                                    .iter()
+                                    .find(|v| v.name == variant_name)
+                                    .and_then(|v| v.payload.clone())
+                            })
+                            .or(builtin_payload)
+                        {
                             arm_env.insert(
                                 name.clone(),
                                 payload,
@@ -4293,9 +5862,9 @@ impl<'a> Checker<'a> {
                     env.merge_branch_borrows_from(&arm_env);
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 let expected = self.safety_expr_type(target, env);
-                let value_use = if moves_into_type(&expected) {
+                let value_use = if self.moves_into_type(&expected) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4390,7 +5959,7 @@ impl<'a> Checker<'a> {
                 self.check_move_path_available(name, &[], env, node);
                 if value_use == ValueUse::Move {
                     if let Some(binding) = env.get(name) {
-                        if moves_into_type(&binding.ty) {
+                        if self.moves_into_type(&binding.ty) {
                             env.mark_moved(name);
                         }
                     }
@@ -4399,11 +5968,66 @@ impl<'a> Checker<'a> {
             Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
                 self.check_expr_ownership(expr, env, function, node, ValueUse::Read, liveness);
             }
+            // `x?` hands on the payload of `x` itself, so it is used the way the `?`
+            // expression is: moving the payload moves the operand.
+            Expr::Try(expr) => {
+                self.check_expr_ownership(expr, env, function, node, value_use, liveness);
+            }
             Expr::Binary { left, right, .. } => {
                 self.check_expr_ownership(left, env, function, node, ValueUse::Read, liveness);
                 self.check_expr_ownership(right, env, function, node, ValueUse::Read, liveness);
             }
-            Expr::Call { name, args } => {
+            // Only one branch runs: each is checked from the same state, and a value
+            // moved in either counts as moved afterwards, as after an `if` statement.
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => {
+                self.check_expr_ownership(cond, env, function, node, ValueUse::Read, liveness);
+                let mut then_env = env.clone();
+                self.check_expr_ownership(
+                    then_value,
+                    &mut then_env,
+                    function,
+                    node,
+                    value_use,
+                    liveness,
+                );
+                let mut else_env = env.clone();
+                self.check_expr_ownership(
+                    else_value,
+                    &mut else_env,
+                    function,
+                    node,
+                    value_use,
+                    liveness,
+                );
+                env.merge_moved_from(&then_env);
+                env.merge_branch_borrows_from(&then_env);
+                env.merge_moved_from(&else_env);
+                env.merge_branch_borrows_from(&else_env);
+            }
+            // Each element is moved into the list, as a call argument is moved into
+            // its callee: a non-copy value cannot be used again once listed.
+            Expr::Array(items) => {
+                for item in items {
+                    let item_ty = self.safety_expr_type(item, env);
+                    let item_use = if self.moves_into_type(&item_ty) {
+                        ValueUse::Move
+                    } else {
+                        ValueUse::Read
+                    };
+                    self.check_expr_ownership(item, env, function, node, item_use, liveness);
+                }
+            }
+            // Each value is read to render it; none is moved into the text.
+            Expr::FormatString { values, .. } => {
+                for value in values {
+                    self.check_expr_ownership(value, env, function, node, ValueUse::Read, liveness);
+                }
+            }
+            Expr::Call { name, args, .. } => {
                 self.check_call_ownership(name, args, env, function, node, liveness);
             }
             Expr::Field { base, .. } => {
@@ -4411,7 +6035,7 @@ impl<'a> Checker<'a> {
                     self.check_move_path_available(&root, &path, env, node);
                     if value_use == ValueUse::Move {
                         let field_ty = self.safety_expr_type(expr, env);
-                        if moves_into_type(&field_ty) {
+                        if self.moves_into_type(&field_ty) {
                             env.mark_path_moved(&root, &path);
                         }
                     }
@@ -4496,7 +6120,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(input) = args.get(1) {
                 let input_ty = self.safety_expr_type(input, env);
-                let value_use = if moves_into_type(&input_ty) {
+                let value_use = if self.moves_into_type(&input_ty) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4580,7 +6204,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(input) = args.get(2) {
                 let input_ty = self.safety_expr_type(input, env);
-                let value_use = if moves_into_type(&input_ty) {
+                let value_use = if self.moves_into_type(&input_ty) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4605,7 +6229,7 @@ impl<'a> Checker<'a> {
             }
             if let Some(input) = args.get(2) {
                 let input_ty = self.safety_expr_type(input, env);
-                let value_use = if moves_into_type(&input_ty) {
+                let value_use = if self.moves_into_type(&input_ty) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4714,7 +6338,7 @@ impl<'a> Checker<'a> {
             let fields = struct_decl.fields.clone();
             for (field, arg) in fields.iter().zip(args.iter()) {
                 let field_ty = self.normalize_safety_type(&field.ty);
-                let value_use = if moves_into_type(&field_ty) {
+                let value_use = if self.moves_into_type(&field_ty) {
                     ValueUse::Move
                 } else {
                     ValueUse::Read
@@ -4750,7 +6374,15 @@ impl<'a> Checker<'a> {
             .collect::<Vec<_>>();
         self.check_call_borrow_aliases(name, &params, args, env, node);
         self.check_call_borrow_activations(name, &params, args, env, node, liveness);
+        // A built-in reads what it is given, as the built-ins typed by hand do:
+        // `m.keys()` leaves `m` usable, and a value inserted into a list is
+        // copied in.
+        let reads_all = self.table_builtin(name).is_some();
         for (param, arg) in params.iter().zip(args.iter()) {
+            if reads_all {
+                self.check_expr_ownership(arg, env, function, node, ValueUse::Read, liveness);
+                continue;
+            }
             if is_raw_pointer_type(&param.ty) && !function.unsafe_fn {
                 self.diagnostics.push(
                     Diagnostic::new(
@@ -4763,7 +6395,7 @@ impl<'a> Checker<'a> {
                     .suggest("replace_pointer_with_slice"),
                 );
             }
-            let value_use = if moves_into_type(&param.ty) {
+            let value_use = if self.moves_into_type(&param.ty) {
                 ValueUse::Move
             } else {
                 ValueUse::Read
@@ -5173,7 +6805,7 @@ impl<'a> Checker<'a> {
                 .get(name)
                 .map(|binding| binding.origin.clone())
                 .unwrap_or(ReferenceOrigin::Unknown),
-            Expr::Call { name, args } => self
+            Expr::Call { name, args, .. } => self
                 .returned_borrow_param_indices_by_name(name)
                 .and_then(|indices| {
                     if indices.iter().all(|idx| {
@@ -5224,19 +6856,31 @@ impl<'a> Checker<'a> {
             Expr::Field { .. } | Expr::Index { .. } | Expr::SliceRange { .. } => {
                 self.places_for_expr(expr, env)
             }
-            Expr::Call { name, args } => self
+            Expr::Array(_) | Expr::FormatString { .. } => Vec::new(),
+            Expr::Call { name, args, .. } => self
                 .returned_borrow_param_indices_by_name(name)
                 .and_then(|indices| single_borrow_param_index(&indices))
                 .and_then(|idx| args.get(idx))
                 .map(|arg| self.borrow_places(arg, env))
                 .unwrap_or_default(),
-            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => self.borrow_places(expr, env),
+            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Try(expr) => {
+                self.borrow_places(expr, env)
+            }
             Expr::Int(_)
             | Expr::Float(_)
             | Expr::Bool(_)
             | Expr::String(_)
             | Expr::TraitConst { .. } => Vec::new(),
             Expr::Binary { .. } => Vec::new(),
+            Expr::Conditional {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let mut places = self.borrow_places(then_value, env);
+                places.extend(self.borrow_places(else_value, env));
+                places
+            }
         }
     }
 
@@ -5290,14 +6934,27 @@ impl<'a> Checker<'a> {
                     place.with_projection(projection)
                 })
                 .collect(),
-            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => self.places_for_expr(expr, env),
+            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Try(expr) => {
+                self.places_for_expr(expr, env)
+            }
             Expr::Call { .. }
+            | Expr::Array(_)
+            | Expr::FormatString { .. }
             | Expr::TraitConst { .. }
             | Expr::Binary { .. }
             | Expr::Int(_)
             | Expr::Float(_)
             | Expr::Bool(_)
             | Expr::String(_) => Vec::new(),
+            Expr::Conditional {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let mut places = self.places_for_expr(then_value, env);
+                places.extend(self.places_for_expr(else_value, env));
+                places
+            }
         }
     }
 
@@ -5315,7 +6972,8 @@ impl<'a> Checker<'a> {
                         .map(|_| name.to_string())
                 })
             }
-            Expr::Call { name, args } => self
+            Expr::Array(_) | Expr::FormatString { .. } => None,
+            Expr::Call { name, args, .. } => self
                 .returned_borrow_param_indices_by_name(name)
                 .and_then(|indices| single_borrow_param_index(&indices))
                 .and_then(|idx| args.get(idx))
@@ -5323,19 +6981,197 @@ impl<'a> Checker<'a> {
                     self.borrow_parent(arg, env)
                         .or_else(|| root_var(arg).map(str::to_string))
                 }),
-            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => self.borrow_parent(expr, env),
+            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Try(expr) => {
+                self.borrow_parent(expr, env)
+            }
             Expr::Int(_)
             | Expr::Float(_)
             | Expr::Bool(_)
             | Expr::String(_)
             | Expr::TraitConst { .. } => None,
-            Expr::Binary { .. } => None,
+            Expr::Binary { .. } | Expr::Conditional { .. } => None,
         }
     }
 
     fn returned_borrow_param_indices_by_name(&self, name: &str) -> Option<BTreeSet<usize>> {
         let function = self.type_env.functions.get(name)?;
         lifetimes::returned_borrow_param_indices(function, &self.type_env.functions)
+    }
+
+    /// `Some(x)`, `None`, `Ok(x)`, `Ok()`, and `Err(e)`, typed by what they
+    /// hold: `Some(1)` is an `Option` of an integer and `Err("no")` a `Result`
+    /// whose error is a string. The side a constructor says nothing about is
+    /// unknown and takes its type from the context, so the usual rules check
+    /// a payload against a declared return type, binding, or parameter.
+    fn infer_option_result_constructor(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        let arity: &[usize] = match name {
+            "Some" | "Err" => &[1],
+            "None" => &[0],
+            // `Ok()` is the success of a `Result[void, E]`.
+            "Ok" => &[0, 1],
+            _ => return None,
+        };
+        let found = args
+            .iter()
+            .map(|arg| self.infer_expr(arg, locals, node))
+            .collect::<Vec<_>>();
+        if !arity.contains(&args.len()) {
+            let expected = match name {
+                "None" => "no arguments",
+                "Ok" => "one argument, or none for a void result",
+                _ => "1 argument",
+            };
+            self.diagnostics.push(
+                Diagnostic::new("call_arity", node, format!("'{name}' takes {expected}"))
+                    .suggest("fix_call_arguments"),
+            );
+        }
+        let payload = found.into_iter().next();
+        let generic = |name: &str, args: Vec<Type>| Type::Generic {
+            name: name.to_string(),
+            args,
+        };
+        Some(match name {
+            "Some" => generic("Option", vec![payload.unwrap_or(Type::Unknown)]),
+            "None" => generic("Option", vec![Type::Unknown]),
+            "Ok" => generic("Result", vec![payload.unwrap_or(Type::Void), Type::Unknown]),
+            _ => generic(
+                "Result",
+                vec![Type::Unknown, payload.unwrap_or(Type::Unknown)],
+            ),
+        })
+    }
+
+    /// A built-in that changes its first argument changes it where it is, so
+    /// that argument is a place — a variable, a field, or an element — and one
+    /// this code may change, all the way down. Returns whether it reported
+    /// anything, so the caller does not say the same thing as a type mismatch.
+    fn check_changed_argument(
+        &mut self,
+        name: &str,
+        arg: &Expr,
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> bool {
+        if !is_place_expr(arg) {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "changed_argument_not_a_place",
+                    node,
+                    format!(
+                        "'{name}' changes `{}` in place, so it needs a variable, a field, or an element; bind the value with `let` first",
+                        crate::format::format_expr(arg)
+                    ),
+                )
+                .suggest("bind_value_to_a_local"),
+            );
+            return true;
+        }
+        let before = self.diagnostics.len();
+        self.check_place_writable(arg, locals, node);
+        if self.diagnostics.len() > before {
+            return true;
+        }
+        let found = self.infer_expr(arg, locals, node);
+        self.diagnostics.truncate(before);
+        let found = self.normalize_associated_type_projections(&found, locals);
+        let place = crate::format::format_expr(arg);
+        // A list lent for reading cannot be grown or reordered.
+        if let Type::Slice { mutable: false, .. } = &found {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "immutable_write",
+                    node,
+                    format!(
+                        "'{name}' changes `{place}`, which is {}, lent for reading",
+                        found.to_human()
+                    ),
+                )
+                .suggest("change_parameter_to_mutable_slice"),
+            );
+            return true;
+        }
+        // A built-in declared in the table has its argument's type checked
+        // against its header. The ones typed by hand have none, so say here
+        // what they change: `push` and `pop` a `Vec`, the others a `Map`.
+        let wanted = match name {
+            "push" | "pop" => "Vec",
+            "map_set" | "map_remove" => "Map",
+            _ => return false,
+        };
+        let fits = found == Type::Unknown
+            || matches!(&found, Type::Generic { name, .. } if name == wanted);
+        if !fits {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "argument_type_mismatch",
+                    node,
+                    format!(
+                        "'{name}' changes a {wanted} in place, and `{place}` is {}",
+                        describe_value_type(&found)
+                    ),
+                )
+                .suggest("replace_call_argument"),
+            );
+        }
+        !fits
+    }
+
+    /// What an unknown name may have been meant as, as the end of a message:
+    /// the name another language uses for something here, or the nearest name
+    /// this call could have reached.
+    fn did_you_mean(&self, name: &str, receiver: Option<&Type>) -> String {
+        let kind = receiver.map(receiver_kind).unwrap_or("call");
+        if let Some(here) = crate::suggest::foreign_name(name, kind) {
+            return format!("; did you mean {here}?");
+        }
+        let everyday = crate::builtins::all()
+            .iter()
+            .map(|builtin| builtin.decl.name.as_str())
+            .chain(crate::builtins::HAND_TYPED.iter().copied());
+        let prefix = receiver.and_then(method_prefix);
+        let candidates = everyday
+            .filter_map(|builtin| match (receiver, prefix) {
+                // A method: the receiver type's own, and the built-ins any
+                // value can be the receiver of.
+                (Some(_), Some(prefix)) => builtin
+                    .strip_prefix(prefix)
+                    .or_else(|| (!has_method_prefix(builtin)).then_some(builtin)),
+                (Some(_), None) => (!has_method_prefix(builtin)).then_some(builtin),
+                (None, _) => Some(builtin),
+            })
+            .chain(
+                self.program
+                    .functions()
+                    .map(|function| function.name.as_str()),
+            );
+        crate::suggest::nearest(name, candidates)
+            .map(|near| format!("; did you mean `{near}`?"))
+            .unwrap_or_default()
+    }
+
+    /// Whether the program itself declares a function of this name, as
+    /// opposed to the name reaching a built-in from `builtins.rs`.
+    fn declares_function(&self, name: &str) -> bool {
+        self.program.find_function(name).is_some()
+    }
+
+    /// The table built-in a call by this name reaches, if the program has not
+    /// taken the name for a function, struct, or capsule of its own.
+    fn table_builtin(&self, name: &str) -> Option<&'static crate::builtins::Builtin> {
+        let builtin = crate::builtins::lookup(name)?;
+        let reached = self
+            .type_env
+            .functions
+            .get(name)
+            .is_some_and(|function| std::ptr::eq(*function, &builtin.decl));
+        reached.then_some(builtin)
     }
 
     fn mutated_borrow_param_indices_by_name(&self, name: &str) -> Option<BTreeSet<usize>> {
@@ -5392,6 +7228,10 @@ impl<'a> Checker<'a> {
                     self.safety_expr_type(expr, env)
                 }
             }
+            Expr::Try(expr) => self
+                .safety_expr_type(expr, env)
+                .try_payload_type()
+                .unwrap_or(Type::Unknown),
             Expr::Binary { op, left, right } => match op.as_str() {
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => Type::Bool,
                 _ => {
@@ -5404,6 +7244,26 @@ impl<'a> Checker<'a> {
                     }
                 }
             },
+            Expr::Conditional {
+                then_value,
+                else_value,
+                ..
+            } => {
+                let then_ty = self.safety_expr_type(then_value, env);
+                if then_ty.is_literal() || then_ty == Type::Unknown {
+                    self.safety_expr_type(else_value, env)
+                } else {
+                    then_ty
+                }
+            }
+            Expr::Array(items) => Type::Generic {
+                name: "Vec".to_string(),
+                args: vec![items
+                    .first()
+                    .map(|item| self.safety_expr_type(item, env))
+                    .unwrap_or(Type::Unknown)],
+            },
+            Expr::FormatString { .. } => Type::Primitive("str".to_string()),
             Expr::Call { name, .. } => {
                 if let Some(ty) = builtin_call_type(name) {
                     ty
@@ -5454,20 +7314,623 @@ impl<'a> Checker<'a> {
         self.normalize_safety_type(&ty)
     }
 
-    fn is_mutable_index_target(&mut self, expr: &Expr, locals: &LocalTypeEnv) -> bool {
-        match expr {
-            Expr::Index { base, .. } => match base.as_ref() {
-                Expr::Var(name) => locals
-                    .get(name)
-                    .map(|ty| self.normalize_associated_type_projections(ty, locals))
-                    .as_ref()
-                    .map(is_mutable_index_target_type)
-                    .unwrap_or(false),
-                _ => false,
-            },
-            _ => false,
+    /// Whether a value may be stored in this place. Every element step on the
+    /// way to it must go through a list the code may change — a `Vec`, a
+    /// `&mut [T]`, or a mutable pointer — so nothing is written through a
+    /// shared borrow, however deep the place is: `rows[0].name = x` needs
+    /// `rows` to be changeable just as `rows[0] = r` does.
+    fn check_place_writable(&mut self, target: &Expr, locals: &LocalTypeEnv, node: &str) {
+        let mut place = target;
+        loop {
+            let (base, element) = match place {
+                Expr::Field { base, .. } => (base.as_ref(), false),
+                Expr::Index { base, .. } => (base.as_ref(), true),
+                _ => return,
+            };
+            // Typed again only to judge the place; the assignment has already
+            // reported whatever is wrong with the expression itself.
+            let reported = self.diagnostics.len();
+            let base_ty = self.infer_expr(base, locals, node);
+            self.diagnostics.truncate(reported);
+            let base_ty = self.normalize_associated_type_projections(&base_ty, locals);
+            if element && base_ty != Type::Unknown && !is_mutable_index_target_type(&base_ty) {
+                let message = if matches!(base, Expr::Var(_)) && std::ptr::eq(place, target) {
+                    "indexed writes require a Vec, mutable slice, or mutable pointer target"
+                        .to_string()
+                } else {
+                    format!(
+                        "cannot store into `{}`: `{}` is {}, which this code may not change; indexed writes require a Vec, mutable slice, or mutable pointer target",
+                        crate::format::format_expr(target),
+                        crate::format::format_expr(base),
+                        base_ty.to_human()
+                    )
+                };
+                self.diagnostics.push(
+                    Diagnostic::new("immutable_write", node, message)
+                        .suggest("change_parameter_to_mutable_slice"),
+                );
+                return;
+            }
+            if let (false, Expr::Field { field, .. }) = (element, place) {
+                if field == "len"
+                    && self.has_property(&base_ty, "len")
+                    && !matches!(base_ty, Type::Named(_))
+                {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "invalid_lvalue",
+                            node,
+                            format!(
+                                "`{}` is the length of {}, which changes only as elements are added or removed",
+                                crate::format::format_expr(place),
+                                base_ty.to_human()
+                            ),
+                        )
+                        .suggest("replace_assignment_target"),
+                    );
+                    return;
+                }
+            }
+            place = base;
         }
     }
+}
+
+/// A list element type as a person reads it: the untyped `$int` and `$float`
+/// a literal has before context fixes it are internal names, not types a user
+/// wrote.
+/// The parameter and result types of the text built-ins added with built-in
+/// methods, checked like a function's. A list of strings to join may be a
+/// `Vec[str]` or a lent `&[str]`.
+fn string_builtin_signature(name: &str) -> Option<(Vec<Type>, Type)> {
+    let text = || Type::Primitive("str".to_string());
+    let option = |inner: &str| Type::Generic {
+        name: "Option".to_string(),
+        args: vec![Type::Primitive(inner.to_string())],
+    };
+    Some(match name {
+        "str_trim" | "str_to_upper" | "str_to_lower" => (vec![text()], text()),
+        "str_starts_with" | "str_ends_with" => (vec![text(), text()], Type::Bool),
+        "str_replace" => (vec![text(), text(), text()], text()),
+        "str_to_int" => (vec![text()], option("i64")),
+        "markdown" => (vec![text()], Type::Void),
+        "str_to_float" => (vec![text()], option("f64")),
+        "vec_join" => (
+            vec![
+                Type::Slice {
+                    mutable: false,
+                    elem: Box::new(text()),
+                },
+                text(),
+            ],
+            text(),
+        ),
+        _ => return None,
+    })
+}
+
+/// The built-in a method call on a value of this type reaches when its name
+/// reaches nothing else: `line.split(",")` is `str_split(line, ",")`, and
+/// `scores.get(name)` is `map_get(scores, name)`. Shared by every pass that
+/// resolves a method call, so they agree on what it means.
+pub(crate) fn builtin_method_name(receiver: &Type, method: &str) -> Option<String> {
+    let candidate = format!("{}{method}", method_prefix(receiver)?);
+    names_builtin(&candidate).then_some(candidate)
+}
+
+/// The prefix a receiver's type gives the built-in its methods reach.
+fn method_prefix(receiver: &Type) -> Option<&'static str> {
+    Some(match receiver {
+        Type::Primitive(name) if name == "str" => "str_",
+        Type::Primitive(name) if matches!(name.as_str(), "f32" | "f64" | "$float") => "float_",
+        Type::Primitive(name) if crate::ast::is_numeric_name(name) => "int_",
+        Type::Bool => "bool_",
+        Type::Generic { name, .. } if name == "Vec" => "vec_",
+        Type::Array { .. } | Type::Slice { .. } => "vec_",
+        Type::Generic { name, .. } if name == "Map" => "map_",
+        Type::Generic { name, .. } if name == "Option" => "option_",
+        Type::Generic { name, .. } if name == "Result" => "result_",
+        _ => return None,
+    })
+}
+
+/// A table built-in as its caller wrote it in method form: `sort` for
+/// `vec_sort`. Any other name is itself.
+fn method_spelling(name: &str) -> &str {
+    if crate::builtins::lookup(name).is_none() {
+        return name;
+    }
+    METHOD_PREFIXES
+        .iter()
+        .find_map(|prefix| name.strip_prefix(prefix))
+        .unwrap_or(name)
+}
+
+/// The prefixes a receiver's type gives the built-in a method call reaches.
+const METHOD_PREFIXES: [&str; 8] = [
+    "str_", "vec_", "map_", "int_", "float_", "bool_", "option_", "result_",
+];
+
+/// Whether some type has a built-in method of this name, so a method call on
+/// a value whose type is not yet known might reach one.
+pub(crate) fn names_builtin_method(method: &str) -> bool {
+    METHOD_PREFIXES
+        .iter()
+        .any(|prefix| names_builtin(&format!("{prefix}{method}")))
+}
+
+/// Whether this exact name is a built-in: one typed by hand here, or one
+/// declared in the table.
+fn names_builtin(name: &str) -> bool {
+    is_builtin_call(name) || crate::builtins::lookup(name).is_some()
+}
+
+/// Whether a call by this name is answered by a built-in, before any local,
+/// constructor, capsule, function, or trait method. The checker's own
+/// dispatch order, shared so that every pass resolving a method call to a
+/// trait agrees on what a built-in shadows.
+pub(crate) fn is_builtin_call(name: &str) -> bool {
+    const TYPED_INLINE: [&str; 8] = [
+        "pop",
+        "is_some",
+        "is_none",
+        "unwrap_or",
+        "section_text",
+        "section_bytes",
+        "str_len",
+        "str_contains",
+    ];
+    TYPED_INLINE.contains(&name) || builtin_call_type(name).is_some()
+}
+
+/// What a callee calls its parameters, for checking argument labels.
+enum CalleeParams {
+    Named(Vec<String>),
+    /// A callee whose parameters have no names, described for a message.
+    Unnamed(String),
+    /// Not a callee at all; the call itself reports that.
+    Unresolved,
+}
+
+/// One value's type as a person reads it: an untyped number is "an integer
+/// literal" rather than the checker's internal name for it.
+/// The part of a const's value that is not known before the program runs, if
+/// any: a call, a local, a list. Literals, other consts, operators, casts, and
+/// conditionals are.
+fn non_constant_part(expr: &Expr, program: &Program) -> Option<String> {
+    match expr {
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) => None,
+        Expr::Var(name) if program.find_const(name).is_some() => None,
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => non_constant_part(expr, program),
+        Expr::Binary { left, right, .. } => {
+            non_constant_part(left, program).or_else(|| non_constant_part(right, program))
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => non_constant_part(cond, program)
+            .or_else(|| non_constant_part(then_value, program))
+            .or_else(|| non_constant_part(else_value, program)),
+        other => Some(crate::format::format_expr(other)),
+    }
+}
+
+/// The consts a const's value reads.
+fn const_reads(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Var(name) => out.push(name.clone()),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => const_reads(expr, out),
+        Expr::Binary { left, right, .. } => {
+            const_reads(left, out);
+            const_reads(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            const_reads(cond, out);
+            const_reads(then_value, out);
+            const_reads(else_value, out);
+        }
+        _ => {}
+    }
+}
+
+/// The path by which a const reaches itself, `A -> B -> A`, if it does.
+fn const_cycle(start: &crate::ast::ConstDecl, program: &Program) -> Option<Vec<String>> {
+    fn walk(
+        name: &str,
+        start: &str,
+        program: &Program,
+        path: &mut Vec<String>,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        let Some(decl) = program.find_const(name) else {
+            return false;
+        };
+        let mut reads = Vec::new();
+        const_reads(&decl.expr, &mut reads);
+        for read in reads {
+            path.push(read.clone());
+            if read == start {
+                return true;
+            }
+            if visited.insert(read.clone()) && walk(&read, start, program, path, visited) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut path = vec![start.name.clone()];
+    let mut visited = BTreeSet::new();
+    walk(&start.name, &start.name, program, &mut path, &mut visited).then_some(path)
+}
+
+/// Every name a body binds: `let`s, loop names, and match payloads.
+fn collect_bound_names(body: &[Stmt], out: &mut Vec<String>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, .. } => out.push(name.clone()),
+            Stmt::For { var, body, .. } => {
+                out.push(var.clone());
+                collect_bound_names(body, out);
+            }
+            Stmt::ForEach { key, var, body, .. } => {
+                out.extend(key.iter().cloned());
+                out.push(var.clone());
+                collect_bound_names(body, out);
+            }
+            Stmt::While { body, .. } => collect_bound_names(body, out),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_bound_names(then_body, out);
+                collect_bound_names(else_body, out);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    if let Pattern::Variant {
+                        binding: Some(binding),
+                        ..
+                    } = &arm.pattern
+                    {
+                        out.push(binding.clone());
+                    }
+                    collect_bound_names(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `Map[K, V]`'s key and value types, which `for k, v in m:` binds.
+fn map_entry_types(ty: &Type) -> Option<(Type, Type)> {
+    match ty {
+        Type::Generic { name, args } if name == "Map" && args.len() == 2 => {
+            Some((args[0].clone(), args[1].clone()))
+        }
+        _ => None,
+    }
+}
+
+fn describe_value_type(ty: &Type) -> String {
+    match ty {
+        Type::Primitive(name) if name == "$int" => "an integer literal".to_string(),
+        Type::Primitive(name) if name == "$float" => "a float literal".to_string(),
+        other => other.to_human(),
+    }
+}
+
+/// A found type as a person reads it, including a list of untyped literals.
+fn describe_found(ty: &Type) -> String {
+    if let Type::Generic { name, args } = ty {
+        match (name.as_str(), args.first()) {
+            ("Vec", Some(Type::Primitive(elem))) if elem == "$int" => {
+                return "a list of integer literals".to_string();
+            }
+            ("Vec", Some(Type::Primitive(elem))) if elem == "$float" => {
+                return "a list of float literals".to_string();
+            }
+            _ => {}
+        }
+    }
+    describe_value_type(ty)
+}
+
+/// Whether a format string can show a value of this type. `Unknown` passes,
+/// since whatever made it unknown has already been reported.
+/// The kind of receiver a type is, for what its methods are called
+/// elsewhere: `"text"`, `"list"`, `"map"`, or `""`.
+fn receiver_kind(ty: &Type) -> &'static str {
+    match method_prefix(ty) {
+        Some("str_") => "text",
+        Some("vec_") => "list",
+        Some("map_") => "map",
+        _ => "",
+    }
+}
+
+/// Whether a built-in's name carries the prefix of a receiver type.
+fn has_method_prefix(name: &str) -> bool {
+    METHOD_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// What a `match` can take its scrutinee apart by.
+enum MatchShape<'a> {
+    /// A program's enum: its variants.
+    Enum(&'a crate::ast::EnumDecl),
+    /// `Option[T]` or `Result[T, E]`: their variants, written bare, with the
+    /// payload each carries.
+    Builtin(&'static str, Vec<(&'static str, Option<Type>)>),
+    /// `true` and `false`.
+    Bool,
+    /// An integer (`false`) or a string (`true`), matched by literals; only
+    /// `_` covers the rest.
+    Literals { text: bool },
+    /// Not known: any pattern is accepted, so one mistake is not reported twice.
+    Unknown,
+    /// Something a match does not take apart.
+    Unmatchable,
+}
+
+impl<'a> MatchShape<'a> {
+    fn of(ty: &Type, program: &'a Program) -> Self {
+        if let Some((kind, variants)) = builtin_variants(ty) {
+            return MatchShape::Builtin(kind, variants);
+        }
+        match ty {
+            Type::Unknown => MatchShape::Unknown,
+            Type::Bool => MatchShape::Bool,
+            Type::Primitive(name) if crate::ast::is_integer_name(name) || name == "str" => {
+                MatchShape::Literals {
+                    text: name == "str",
+                }
+            }
+            Type::Named(name) => program
+                .enums()
+                .find(|decl| decl.name == *name)
+                .map(MatchShape::Enum)
+                .unwrap_or(MatchShape::Unmatchable),
+            _ => MatchShape::Unmatchable,
+        }
+    }
+
+    /// The variant a pattern names and the payload it carries; `None` when
+    /// the scrutinee is unknown or unmatchable, which is reported elsewhere.
+    #[allow(clippy::type_complexity)]
+    fn variant(
+        &self,
+        path: &str,
+    ) -> Result<Option<(String, Option<Type>)>, (&'static str, String)> {
+        let bare = !path.contains("::");
+        match self {
+            MatchShape::Enum(decl) => {
+                let (enum_name, variant_name) = path.split_once("::").unwrap_or(("", path));
+                if bare || enum_name != decl.name {
+                    return Err((
+                        "pattern_type_mismatch",
+                        format!("pattern '{path}' is not a variant of enum '{}'", decl.name),
+                    ));
+                }
+                match decl
+                    .variants
+                    .iter()
+                    .find(|variant| variant.name == variant_name)
+                {
+                    Some(variant) => Ok(Some((variant.name.clone(), variant.payload.clone()))),
+                    None => Err((
+                        "unknown_enum_variant",
+                        format!("enum '{}' has no variant '{variant_name}'", decl.name),
+                    )),
+                }
+            }
+            MatchShape::Builtin(kind, variants) => {
+                match variants.iter().find(|(name, _)| *name == path) {
+                    Some((name, payload)) => Ok(Some((name.to_string(), payload.clone()))),
+                    None => Err((
+                        "pattern_type_mismatch",
+                        format!(
+                            "a {kind} is matched by {}, not '{path}'",
+                            variants
+                                .iter()
+                                .map(|(name, payload)| if payload.is_some() {
+                                    format!("{name}(x)")
+                                } else {
+                                    name.to_string()
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" and ")
+                        ),
+                    )),
+                }
+            }
+            MatchShape::Bool | MatchShape::Literals { .. } => Err((
+                "pattern_type_mismatch",
+                format!(
+                    "pattern '{path}' is a variant, and this match takes a value apart by literals"
+                ),
+            )),
+            MatchShape::Unknown | MatchShape::Unmatchable => Ok(None),
+        }
+    }
+
+    /// The case a literal pattern covers, if it is one this match counts.
+    fn literal_case(&self, literal: &Expr, ty: &Type) -> Result<Option<String>, String> {
+        let fits = match (self, literal) {
+            (MatchShape::Bool, Expr::Bool(_)) => true,
+            (MatchShape::Literals { text: false }, Expr::Int(_)) => true,
+            (MatchShape::Literals { text: true }, Expr::String(_)) => true,
+            (MatchShape::Unknown | MatchShape::Unmatchable, _) => return Ok(None),
+            _ => false,
+        };
+        if !fits {
+            return Err(format!(
+                "the literal pattern `{}` cannot match {}",
+                crate::format::format_expr(literal),
+                describe_value_type(ty)
+            ));
+        }
+        Ok(match literal {
+            Expr::Bool(value) => Some(value.to_string()),
+            _ => None,
+        })
+    }
+
+    /// What a match without `_` leaves uncovered, as a message.
+    fn uncovered(&self, covered: &BTreeSet<String>, ty: &Type) -> Option<String> {
+        let all: Vec<String> = match self {
+            MatchShape::Enum(decl) => decl.variants.iter().map(|v| v.name.clone()).collect(),
+            MatchShape::Builtin(_, variants) => {
+                variants.iter().map(|(name, _)| name.to_string()).collect()
+            }
+            MatchShape::Bool => vec!["true".to_string(), "false".to_string()],
+            MatchShape::Literals { .. } => {
+                return Some(format!(
+                    "a match on {} covers every value only with `case _:`",
+                    ty.to_human()
+                ))
+            }
+            MatchShape::Unknown | MatchShape::Unmatchable => return None,
+        };
+        let missing = all
+            .into_iter()
+            .filter(|case| !covered.contains(case))
+            .collect::<Vec<_>>();
+        (!missing.is_empty()).then(|| format!("match does not cover: {}", missing.join(", ")))
+    }
+}
+
+/// A built-in sum type's name, and its variants with what each carries.
+type BuiltinVariants = (&'static str, Vec<(&'static str, Option<Type>)>);
+
+/// The variants of an `Option` or a `Result` type, with what each carries.
+fn builtin_variants(ty: &Type) -> Option<BuiltinVariants> {
+    match ty {
+        Type::Generic { name, args } if name == "Option" && args.len() == 1 => Some((
+            "Option",
+            vec![("Some", Some(args[0].clone())), ("None", None)],
+        )),
+        Type::Generic { name, args } if name == "Result" && args.len() == 2 => Some((
+            "Result",
+            vec![
+                ("Ok", Some(args[0].clone())),
+                ("Err", Some(args[1].clone())),
+            ],
+        )),
+        _ => None,
+    }
+}
+
+/// Whether an expression names a place: a variable, a field of a place, or an
+/// element of a place.
+fn is_place_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(name) => !name.contains("::"),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => is_place_expr(base),
+        _ => false,
+    }
+}
+
+/// The form a built-in's list parameter takes for the argument it was given.
+/// A built-in reads a `&[T]` from a fixed array as well as from a list, and
+/// one that changes its first argument in place takes an owned list or array
+/// where its header says `&mut [T]`: it holds the list only for the call.
+fn lent_form(expected: Type, found: &Type, changed: bool) -> Type {
+    let Type::Slice { mutable, elem } = &expected else {
+        return expected;
+    };
+    match found {
+        Type::Array { len, .. } if changed || !mutable => Type::Array {
+            elem: elem.clone(),
+            len: *len,
+        },
+        Type::Generic { name, .. } if name == "Vec" && changed => Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![(**elem).clone()],
+        },
+        _ => expected,
+    }
+}
+
+fn is_text(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(name) if name == "str")
+}
+
+fn is_displayable(ty: &Type) -> bool {
+    match ty {
+        Type::Bool | Type::Unknown => true,
+        Type::Primitive(name) => crate::ast::is_numeric_name(name) || name == "str",
+        _ => false,
+    }
+}
+
+fn describe_list_element(ty: &Type) -> String {
+    match ty {
+        Type::Primitive(name) if name == "$int" => "integer literals".to_string(),
+        Type::Primitive(name) if name == "$float" => "float literals".to_string(),
+        other => other.to_human(),
+    }
+}
+
+/// Unify two list-literal element types, or `None` when they disagree.
+///
+/// An untyped `$int` or `$float` defers to a concrete numeric type it fits;
+/// `$int` and `$float` together are `$float`; `Unknown` defers to anything.
+fn unify_list_element(current: &Type, found: &Type) -> Option<Type> {
+    let untyped = |ty: &Type, name: &str| matches!(ty, Type::Primitive(n) if n == name);
+    if current == found || *found == Type::Unknown {
+        return Some(current.clone());
+    }
+    if *current == Type::Unknown {
+        return Some(found.clone());
+    }
+    if untyped(current, "$int")
+        && (found.is_integer() || found.is_float() || untyped(found, "$float"))
+    {
+        return Some(found.clone());
+    }
+    if untyped(found, "$int")
+        && (current.is_integer() || current.is_float() || untyped(current, "$float"))
+    {
+        return Some(current.clone());
+    }
+    if untyped(current, "$float") && found.is_float() {
+        return Some(found.clone());
+    }
+    if untyped(found, "$float") && current.is_float() {
+        return Some(current.clone());
+    }
+    // `Some(1)` and `None` agree on an `Option` of an integer: the same
+    // constructor, with each argument unified in turn.
+    if let (
+        Type::Generic { name, args },
+        Type::Generic {
+            name: found_name,
+            args: found_args,
+        },
+    ) = (current, found)
+    {
+        if name == found_name && args.len() == found_args.len() {
+            let args = args
+                .iter()
+                .zip(found_args)
+                .map(|(current, found)| unify_list_element(current, found))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Type::Generic {
+                name: name.clone(),
+                args,
+            });
+        }
+    }
+    None
 }
 
 fn is_assignable(expected: &Type, found: &Type) -> bool {
@@ -5684,7 +8147,11 @@ fn is_const_expr(expr: &Expr) -> bool {
         Expr::Var(_)
         | Expr::TraitConst { .. }
         | Expr::Call { .. }
+        | Expr::Array(_)
+        | Expr::FormatString { .. }
+        | Expr::Try(_)
         | Expr::Binary { .. }
+        | Expr::Conditional { .. }
         | Expr::Field { .. }
         | Expr::Index { .. }
         | Expr::SliceRange { .. }
@@ -5706,9 +8173,24 @@ fn unify_type_params(
     match (param, found) {
         // An Unknown argument type must not pin a type parameter.
         (Type::Named(name), _) if type_params.contains(name) && !matches!(found, Type::Unknown) => {
-            bindings
-                .entry(name.clone())
-                .or_insert_with(|| found.clone());
+            // The first argument names the type, except that an untyped
+            // literal gives way to a later argument that has one: in
+            // `max(0, count)` the `0` is whatever `count` is.
+            match bindings.get(name) {
+                Some(bound) if !bound.is_literal() || found.is_literal() => {}
+                _ => {
+                    bindings.insert(name.clone(), found.clone());
+                }
+            }
+        }
+        // A list lent to a `&[T]` parameter.
+        (Type::Slice { elem, .. }, Type::Generic { name, args })
+            if name == "Vec" && args.len() == 1 =>
+        {
+            unify_type_params(elem, &args[0], type_params, bindings);
+        }
+        (Type::Slice { elem: l, .. }, Type::Array { elem: r, .. }) => {
+            unify_type_params(l, r, type_params, bindings);
         }
         (
             Type::Generic {
@@ -5825,10 +8307,6 @@ fn is_approved_secret_api(name: &str) -> bool {
     )
 }
 
-fn moves_into_type(ty: &Type) -> bool {
-    !is_copy_type(ty) && !is_borrow_type(ty)
-}
-
 fn is_mutable_index_target_type(ty: &Type) -> bool {
     matches!(
         ty,
@@ -5870,13 +8348,21 @@ fn collect_stmt_var_reads_into(stmt: &Stmt, out: &mut BTreeSet<String>) {
                 collect_stmt_var_reads_into(stmt, out);
             }
         }
+        Stmt::ForEach { iterable, body, .. } => {
+            collect_expr_var_reads(iterable, out);
+            for stmt in body {
+                collect_stmt_var_reads_into(stmt, out);
+            }
+        }
         Stmt::While { cond, body } => {
             collect_expr_var_reads(cond, out);
             for stmt in body {
                 collect_stmt_var_reads_into(stmt, out);
             }
         }
-        Stmt::Match { scrutinee, arms } => {
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
             collect_expr_var_reads(scrutinee, out);
             for arm in arms {
                 for stmt in &arm.body {
@@ -5884,7 +8370,7 @@ fn collect_stmt_var_reads_into(stmt: &Stmt, out: &mut BTreeSet<String>) {
                 }
             }
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             collect_assignment_target_reads(target, out);
             collect_expr_var_reads(expr, out);
         }
@@ -5925,10 +8411,26 @@ fn collect_expr_var_reads(expr: &Expr, out: &mut BTreeSet<String>) {
         Expr::Var(name) => {
             out.insert(name.clone());
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_expr_var_reads(expr, out),
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
+            collect_expr_var_reads(expr, out)
+        }
         Expr::Binary { left, right, .. } => {
             collect_expr_var_reads(left, out);
             collect_expr_var_reads(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_expr_var_reads(cond, out);
+            collect_expr_var_reads(then_value, out);
+            collect_expr_var_reads(else_value, out);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_expr_var_reads(item, out);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {
@@ -6157,6 +8659,12 @@ fn single_borrow_param_index(indices: &BTreeSet<usize>) -> Option<usize> {
     }
 }
 
+/// What a built-in typed by hand returns, as far as its name says: enough to
+/// tell which built-in a method called on the result reaches.
+pub(crate) fn builtin_return_shape(name: &str) -> Option<Type> {
+    builtin_call_type(name)
+}
+
 fn builtin_call_type(name: &str) -> Option<Type> {
     if let Some(ty) = standard_builtin_call_type(name) {
         return Some(ty);
@@ -6186,6 +8694,20 @@ fn builtin_call_type(name: &str) -> Option<Type> {
         "str_len" => Some(Type::Primitive("usize".to_string())),
         "str_find" => Some(Type::Unknown),
         "str_contains" => Some(Type::Bool),
+        // Everyday text (lang.5): typed fully by `string_builtin_signature`.
+        "str_trim" | "str_replace" | "str_to_upper" | "str_to_lower" | "vec_join" => {
+            Some(Type::Primitive("str".to_string()))
+        }
+        "str_starts_with" | "str_ends_with" => Some(Type::Bool),
+        "ok_or" => Some(Type::Unknown),
+        // Notebook output: `show(value)` displays any value, `markdown(text)`
+        // displays prose. Neither touches the world outside the notebook.
+        "show" | "markdown" | "bar_chart" | "line_chart" => Some(Type::Void),
+        "clone" => Some(Type::Unknown),
+        // Lists and functions: typed by `infer_list_function`.
+        "vec_map" | "vec_filter" | "vec_any" | "vec_all" | "vec_find" | "vec_fold"
+        | "vec_contains" => Some(Type::Unknown),
+        "str_to_int" | "str_to_float" => Some(Type::Unknown),
         "str_split" => Some(Type::Generic {
             name: "Vec".to_string(),
             args: vec![Type::Primitive("str".to_string())],
@@ -6330,7 +8852,28 @@ fn are_comparable(left: &Type, right: &Type) -> bool {
 }
 
 fn is_known_trait(program: &Program, trait_name: &str) -> bool {
-    trait_name == "Eq" || program.traits().any(|decl| decl.name == trait_name)
+    trait_name == "Eq"
+        || program.traits().any(|decl| decl.name == trait_name)
+        || crate::builtins::is_bound(trait_name)
+}
+
+/// Whether a type is in one of the closed sets a built-in's type parameter may
+/// be bound by (`Show`, `Ord`, `Num`). A program's trait of the same name is
+/// asked first, by the caller.
+fn builtin_bound_admits(ty: &Type, bound: &str) -> bool {
+    match ty {
+        Type::Unknown => true,
+        Type::Bool => bound == "Show",
+        Type::Primitive(name) => {
+            let numeric = crate::ast::is_numeric_name(name);
+            match bound {
+                "Show" | "Ord" => numeric || name == "str",
+                "Num" => numeric,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn type_mentions_param(ty: &Type, param: &str) -> bool {
@@ -6543,6 +9086,11 @@ fn type_satisfies_trait(
         if locals.is_type_param(name) {
             return locals.has_trait_bound(name, trait_name);
         }
+    }
+    if crate::builtins::is_bound(trait_name)
+        && !program.traits().any(|decl| decl.name == trait_name)
+    {
+        return builtin_bound_admits(ty, trait_name);
     }
     if trait_name != "Eq" {
         let key = format!("{trait_name}:{}", ty.to_agent());

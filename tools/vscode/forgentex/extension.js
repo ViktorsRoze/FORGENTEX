@@ -6,6 +6,7 @@ const path = require("path");
 const vscode = require("vscode");
 
 const { registerProjectFilesystem } = require("./projectFs");
+const { registerNotebook } = require("./notebook");
 
 const FGX_LANGUAGES = [
   { language: "forgentex-fgx", extension: ".fgx" },
@@ -90,6 +91,7 @@ const DECLARATION_PATTERNS = [
 function activate(context) {
   const diagnostics = vscode.languages.createDiagnosticCollection("forgentex");
   context.subscriptions.push(diagnostics);
+  registerNotebook(context, vscode, runFgxFull);
 
   for (const selector of FGX_LANGUAGES) {
     context.subscriptions.push(
@@ -697,6 +699,22 @@ function workspaceRootFor(file) {
     return vscode.workspace.workspaceFolders[0].uri.fsPath;
   }
   return file ? path.dirname(file) : process.cwd();
+}
+
+// For the notebook: a command's exit code with both streams, since a notebook
+// that stops at a cell exits non-zero and still reports every cell. Rejects
+// only when the binary cannot be started.
+function runFgxFull(args, cwd) {
+  const command = config().get("fgxPath") || "fgx";
+  return new Promise((resolve, reject) => {
+    cp.execFile(command, args, { cwd, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== "number") {
+        reject(new Error(stderr || error.message));
+        return;
+      }
+      resolve({ code: error ? error.code : 0, stdout, stderr });
+    });
+  });
 }
 
 // `quiet` suppresses the error popup for background work such as check-on-type,

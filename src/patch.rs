@@ -1382,7 +1382,9 @@ fn stmt_by_path<'a>(body: &'a [Stmt], path: &str) -> Option<&'a Stmt> {
             "body" => {
                 let index = parts.next()?.parse::<usize>().ok()?;
                 match stmt {
-                    Stmt::For { body, .. } => stmt = body.get(index)?,
+                    Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
+                        stmt = body.get(index)?
+                    }
                     _ => return None,
                 }
             }
@@ -1392,7 +1394,7 @@ fn stmt_by_path<'a>(body: &'a [Stmt], path: &str) -> Option<&'a Stmt> {
     Some(stmt)
 }
 
-fn hash_text(value: &str) -> String {
+pub(crate) fn hash_text(value: &str) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in value.as_bytes() {
         hash ^= u64::from(*byte);
@@ -1438,7 +1440,7 @@ fn replace_first_return_expr(body: &mut [Stmt], expr: Expr) -> Option<()> {
                     return Some(());
                 }
             }
-            Stmt::For { body: nested, .. } => {
+            Stmt::For { body: nested, .. } | Stmt::ForEach { body: nested, .. } => {
                 let replaced = replace_first_return_expr(nested, expr.clone()).is_some();
                 if replaced {
                     return Some(());
@@ -1649,12 +1651,16 @@ fn build_fast_path(params: &[Param], call: &str, target_features: &str) -> Resul
     let mut cond = Expr::Call {
         name: feature_probe_name(target_features),
         args: Vec::new(),
+        method: false,
+        labels: Vec::new(),
     };
     for param in params {
         if matches!(param.ty, Type::Slice { .. }) {
             let aligned = Expr::Call {
                 name: "aligned".to_string(),
                 args: vec![Expr::Var(param.name.clone()), Expr::Int(32)],
+                method: false,
+                labels: Vec::new(),
             };
             cond = Expr::Binary {
                 op: "&&".to_string(),
@@ -1670,6 +1676,8 @@ fn build_fast_path(params: &[Param], call: &str, target_features: &str) -> Resul
     let call_expr = Expr::Call {
         name: call.to_string(),
         args,
+        method: false,
+        labels: Vec::new(),
     };
     Ok(Stmt::If {
         cond,
@@ -1757,6 +1765,8 @@ fn default_value_for_type(ty: &Type) -> Expr {
         Type::Named(name) => Expr::Call {
             name: name.clone(),
             args: Vec::new(),
+            method: false,
+            labels: Vec::new(),
         },
         _ => Expr::Int(0),
     }

@@ -450,17 +450,23 @@ impl RegionBuilder {
                 self.collect_expr_uses(end, node);
                 self.with_child_scope(|builder| builder.walk_statements(body));
             }
+            Stmt::ForEach { iterable, body, .. } => {
+                self.collect_expr_uses(iterable, node);
+                self.with_child_scope(|builder| builder.walk_statements(body));
+            }
             Stmt::While { cond, body } => {
                 self.collect_expr_uses(cond, node);
                 self.with_child_scope(|builder| builder.walk_statements(body));
             }
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 self.collect_expr_uses(scrutinee, node);
                 for arm in arms {
                     self.with_child_scope(|builder| builder.walk_statements(&arm.body));
                 }
             }
-            Stmt::Assign { target, expr } => {
+            Stmt::Assign { target, expr, .. } => {
                 self.collect_assign_target(target, node);
                 self.collect_expr_uses(expr, node);
                 if let Some(name) = target_var(target) {
@@ -522,14 +528,37 @@ impl RegionBuilder {
                     self.add_use(&binding.root, "read", name, node);
                 }
             }
-            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+            Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
                 self.collect_expr_uses(expr, node)
             }
             Expr::Binary { left, right, .. } => {
                 self.collect_expr_uses(left, node);
                 self.collect_expr_uses(right, node);
             }
-            Expr::Call { name, args } => {
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => {
+                self.collect_expr_uses(cond, node);
+                self.collect_expr_uses(then_value, node);
+                self.collect_expr_uses(else_value, node);
+            }
+            Expr::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    if let Some(root) = self.borrow_root(item) {
+                        self.add_use(&root, &format!("array_item:{idx}"), &expr_place(item), node);
+                    }
+                    self.collect_expr_uses(item, node);
+                }
+            }
+            // A format string renders its values into new text; it keeps none of them.
+            Expr::FormatString { values, .. } => {
+                for value in values {
+                    self.collect_expr_uses(value, node);
+                }
+            }
+            Expr::Call { name, args, .. } => {
                 for (idx, arg) in args.iter().enumerate() {
                     if let Some(root) = self.borrow_root(arg) {
                         self.add_use(
@@ -579,10 +608,15 @@ impl RegionBuilder {
             Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::SliceRange { base, .. } => {
                 self.borrow_root(base)
             }
-            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } => self.borrow_root(expr),
+            Expr::Cast { expr, .. } | Expr::Unary { expr, .. } | Expr::Try(expr) => {
+                self.borrow_root(expr)
+            }
             Expr::Call { .. }
+            | Expr::Array(_)
+            | Expr::FormatString { .. }
             | Expr::TraitConst { .. }
             | Expr::Binary { .. }
+            | Expr::Conditional { .. }
             | Expr::Int(_)
             | Expr::Float(_)
             | Expr::Bool(_)
@@ -707,10 +741,30 @@ fn expr_place(expr: &Expr) -> String {
             for_type,
         } => format!("{trait_name}::{name}[{}]", for_type.to_agent()),
         Expr::Unary { op, expr } => format!("{op}{}", expr_place(expr)),
+        Expr::Try(expr) => format!("{}?", expr_place(expr)),
         Expr::Binary { op, left, right } => {
             format!("({} {op} {})", expr_place(left), expr_place(right))
         }
-        Expr::Call { name, args } => {
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => format!(
+            "({} if {} else {})",
+            expr_place(then_value),
+            expr_place(cond),
+            expr_place(else_value)
+        ),
+        Expr::Array(items) => format!(
+            "[{}]",
+            items.iter().map(expr_place).collect::<Vec<_>>().join(", ")
+        ),
+        Expr::FormatString {
+            texts,
+            values,
+            specs,
+        } => crate::ast::format_string_source(texts, values, specs, expr_place),
+        Expr::Call { name, args, .. } => {
             let args = args.iter().map(expr_place).collect::<Vec<_>>().join(", ");
             format!("{name}({args})")
         }

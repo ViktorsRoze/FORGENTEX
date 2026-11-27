@@ -175,7 +175,7 @@ impl Builder {
                     inst.source = Some(stmt.clone());
                     self.push(current, inst);
                 }
-                Stmt::Assign { target, expr } => {
+                Stmt::Assign { target, expr, .. } => {
                     let mut inst = Inst::new(node, InstKind::Assign);
                     collect_uses(expr, &mut inst.uses);
                     match target {
@@ -277,6 +277,7 @@ impl Builder {
                     start,
                     end,
                     body,
+                    ..
                 } => {
                     let mut init = Inst::new(format!("{node}.range"), InstKind::LoopInit);
                     collect_uses(start, &mut init.uses);
@@ -291,6 +292,38 @@ impl Builder {
                     self.edge(current, header);
                     let mut iterate = Inst::new(format!("{node}.loop"), InstKind::LoopIterate);
                     iterate.defs.insert(var.clone());
+                    self.push(header, iterate);
+                    let body_entry = self.new_block(BlockKind::Body);
+                    let after = self.new_block(BlockKind::Join);
+                    self.edge(header, body_entry);
+                    self.edge(header, after);
+                    self.loop_targets.push((header, after));
+                    let body_exit =
+                        self.lower_body(body, body_entry, &format!("{node}.body"), exit);
+                    self.loop_targets.pop();
+                    if let Some(body_exit) = body_exit {
+                        // Loop back edge.
+                        self.edge(body_exit, header);
+                    }
+                    current = after;
+                }
+                Stmt::ForEach {
+                    key,
+                    var,
+                    iterable,
+                    body,
+                } => {
+                    // The collection is evaluated once, before the header, so its uses
+                    // belong to the init and not to every iteration.
+                    let mut init = Inst::new(format!("{node}.iterable"), InstKind::LoopInit);
+                    collect_uses(iterable, &mut init.uses);
+                    init.source = Some(Stmt::Expr(iterable.clone()));
+                    self.push(current, init);
+                    let header = self.new_block(BlockKind::LoopHeader);
+                    self.edge(current, header);
+                    let mut iterate = Inst::new(format!("{node}.loop"), InstKind::LoopIterate);
+                    iterate.defs.insert(var.clone());
+                    iterate.defs.extend(key.iter().cloned());
                     self.push(header, iterate);
                     let body_entry = self.new_block(BlockKind::Body);
                     let after = self.new_block(BlockKind::Join);
@@ -330,7 +363,9 @@ impl Builder {
                     }
                     current = after;
                 }
-                Stmt::Match { scrutinee, arms } => {
+                Stmt::Match {
+                    scrutinee, arms, ..
+                } => {
                     // An N-way branch: the scrutinee is read once, then each arm
                     // is its own block, all joining after. Like `if`/`else`
                     // generalized, so the borrow checker (which runs over the
@@ -401,10 +436,26 @@ pub fn collect_uses(expr: &Expr, uses: &mut BTreeSet<String>) {
         Expr::Var(name) => {
             uses.insert(name.clone());
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_uses(expr, uses),
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
+            collect_uses(expr, uses)
+        }
         Expr::Binary { left, right, .. } => {
             collect_uses(left, uses);
             collect_uses(right, uses);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_uses(cond, uses);
+            collect_uses(then_value, uses);
+            collect_uses(else_value, uses);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_uses(item, uses);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {

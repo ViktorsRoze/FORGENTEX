@@ -8,6 +8,17 @@ use crate::parser::parse_expr;
 use crate::stdlib::canonical_simd_intrinsic;
 use crate::targets::is_cpu_feature_probe;
 
+mod console;
+pub(crate) mod host;
+mod intrinsics;
+pub mod notebook;
+pub mod notebook_html;
+mod place;
+
+use console::Console;
+pub use console::ConsoleMode;
+pub use host::set_run_seed;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Int(i64),
@@ -275,6 +286,10 @@ fn run_demo_impl(program: &Program, fir: Option<&BackendIr>) -> Result<String, S
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     if program.find_function("mix_samples").is_some() {
         let dst = Value::Array(vec![
@@ -324,6 +339,168 @@ fn run_demo_impl(program: &Program, fir: Option<&BackendIr>) -> Result<String, S
     Err("no runnable demo entrypoint found; expected mix_samples or clamp_i16".to_string())
 }
 
+/// What a host grants a program it runs through `main`, beyond the console:
+/// the capsule effects it allows, and the filesystem and network scopes.
+pub struct LiveGrants {
+    pub capsule_effects: Option<Vec<String>>,
+    pub fs: Vec<String>,
+    pub net: Vec<String>,
+    /// The environment variables the program may read, by name.
+    pub env: Vec<String>,
+    pub policy: CapsulePolicy,
+}
+
+/// Run a program's `main` connected to the process's standard streams, and
+/// give back the exit status it asks for.
+///
+/// `main` takes no parameters, one `Vec[str]` that receives every argument,
+/// or one parameter per argument, each decoded by its declared type. It
+/// returns nothing, an integer exit status from 0 to 255, or a `Result` of
+/// either, whose `Err` is printed to standard error and exits with 1. Without
+/// `live` the run is the deterministic interpreter's: it can print and read
+/// its input, and reaches no file, network, or capsule.
+pub fn run_main(
+    program: &Program,
+    ir: &BackendIr,
+    arguments: &[String],
+    live: Option<LiveGrants>,
+) -> Result<i32, String> {
+    let function = program
+        .find_function("main")
+        .ok_or_else(|| "no `main` function to run".to_string())?;
+    let args = main_arguments(function, arguments)?;
+    check_main_result_type(&function.ret)?;
+    let (io, net, capsules, host) = match live {
+        Some(grants) => (
+            Some(IoContext::new(grants.fs)),
+            Some(NetContext::new(grants.net)),
+            Some(
+                match grants.capsule_effects {
+                    Some(allow) => CapsuleHost::with_effects(allow),
+                    None => CapsuleHost::new(),
+                }
+                .with_warm(grants.policy.warm)
+                .with_managed_policy(grants.policy.managed),
+            ),
+            host::Host::live(grants.env),
+        ),
+        None => (None, None, None, host::Host::default()),
+    };
+    let interpreter = Interpreter {
+        program,
+        int_widths: std::cell::RefCell::new(Vec::new()),
+        fir: Some(ir),
+        io,
+        net,
+        capsules,
+        concurrency: ConcurrencyTrace::default(),
+        tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::new(ConsoleMode::Live),
+        host,
+    };
+    let (value, _) = interpreter.execute_function(function, args)?;
+    main_exit_status(value)
+}
+
+/// The values `main` is called with, from the program's command line.
+fn main_arguments(function: &FunctionDecl, arguments: &[String]) -> Result<Vec<Value>, String> {
+    let takes_all = matches!(
+        function.params.as_slice(),
+        [param] if param.ty == Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![Type::Primitive("str".to_string())],
+        }
+    );
+    if takes_all {
+        return Ok(vec![Value::Array(
+            arguments.iter().cloned().map(Value::String).collect(),
+        )]);
+    }
+    if function.params.len() != arguments.len() {
+        let expected = if function.params.is_empty() {
+            "no arguments".to_string()
+        } else {
+            format!(
+                "{} argument(s) ({})",
+                function.params.len(),
+                function
+                    .params
+                    .iter()
+                    .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(format!(
+            "main takes {expected}, but {} were given",
+            arguments.len()
+        ));
+    }
+    function
+        .params
+        .iter()
+        .zip(arguments)
+        .enumerate()
+        .map(|(index, (param, source))| {
+            crate::application::parse_application_argument(index, param, source)
+        })
+        .collect()
+}
+
+/// `main` returns nothing, an integer exit status, or a `Result` of either.
+fn check_main_result_type(ret: &Type) -> Result<(), String> {
+    let status = |ty: &Type| *ty == Type::Void || ty.is_integer();
+    let supported = match ret {
+        Type::Generic { name, args } if name == "Result" => args.first().is_some_and(status),
+        other => status(other),
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(format!(
+            "main returns {}, but a program's result is nothing, an integer exit status, or a Result of either; print what the program should show",
+            ret.to_human()
+        ))
+    }
+}
+
+/// The exit status `main`'s result asks for. An `Err` is reported on standard
+/// error and exits with 1.
+fn main_exit_status(value: Value) -> Result<i32, String> {
+    match value {
+        Value::Void => Ok(0),
+        Value::Int(code) if (0..=255).contains(&code) => Ok(code as i32),
+        Value::UInt(code) if code <= 255 => Ok(code as i32),
+        Value::Int(_) | Value::UInt(_) => Err(format!(
+            "main returned exit status {}; an exit status is 0 to 255",
+            value_to_text(&value)
+        )),
+        Value::Variant {
+            enum_name,
+            variant,
+            value,
+        } if enum_name == "Result" => match (variant.as_str(), value) {
+            ("Ok", Some(value)) => main_exit_status(*value),
+            ("Ok", None) => Ok(0),
+            (_, payload) => {
+                let message = match payload.as_deref() {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => value_to_text(other),
+                    None => "main failed".to_string(),
+                };
+                eprintln!("error: {message}");
+                Ok(1)
+            }
+        },
+        other => Err(format!(
+            "main returned {}, which is not an exit status",
+            value_to_text(&other)
+        )),
+    }
+}
+
 pub fn run_entry_json(program: &Program, entry: &str, input: &str) -> Result<String, String> {
     let ir = lower_program_to_run_ir(program);
     run_entry_json_with_ir(program, &ir, entry, input)
@@ -357,6 +534,10 @@ pub(crate) fn run_entry_values(
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let function = program
         .find_function(entry)
@@ -382,6 +563,10 @@ pub fn run_entry_json_with_ir(
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let function = program
         .find_function(entry)
@@ -396,7 +581,7 @@ pub fn run_entry_json_with_ir(
         status,
     };
     Ok(append_concurrency_receipt(
-        run_result_to_json(&result),
+        append_console_output(run_result_to_json(&result), &interpreter.console),
         &interpreter.concurrency.events(),
     ))
 }
@@ -480,6 +665,10 @@ fn run_entry_with_io_context(
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = interpreter.execute_named(entry, args);
     let ops = interpreter
@@ -541,6 +730,10 @@ fn run_entry_with_net_impl(
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = interpreter.execute_named(entry, args);
     let ops = interpreter
@@ -564,6 +757,10 @@ pub fn eval_expr_for_test(program: &Program, expr: &Expr) -> Result<Value, Strin
         capsules: None,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let mut env = HashMap::new();
     interpreter.eval_expr(expr, &mut env)
@@ -614,6 +811,10 @@ fn run_entry_json_live_impl(
         }),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let function = program
         .find_function(entry)
@@ -849,6 +1050,7 @@ pub fn run_entry_json_hosted(
         capsule_allow,
         fs_grants,
         net_allow,
+        Vec::new(),
         CapsulePolicy {
             warm: false,
             ..CapsulePolicy::default()
@@ -865,6 +1067,7 @@ pub fn run_entry_json_hosted_with_ir(
     capsule_allow: Option<Vec<String>>,
     fs_grants: Vec<String>,
     net_allow: Vec<String>,
+    env_grants: Vec<String>,
     policy: CapsulePolicy,
 ) -> Result<String, String> {
     run_entry_json_hosted_impl(
@@ -875,6 +1078,7 @@ pub fn run_entry_json_hosted_with_ir(
         capsule_allow,
         fs_grants,
         net_allow,
+        env_grants,
         policy,
     )
 }
@@ -916,6 +1120,7 @@ fn run_entry_json_hosted_impl(
     capsule_allow: Option<Vec<String>>,
     fs_grants: Vec<String>,
     net_allow: Vec<String>,
+    env_grants: Vec<String>,
     policy: CapsulePolicy,
 ) -> Result<String, String> {
     let input = RunInput::parse(input)?;
@@ -935,6 +1140,10 @@ fn run_entry_json_hosted_impl(
         ),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::live(env_grants),
     };
     let function = program
         .find_function(entry)
@@ -1000,7 +1209,7 @@ fn run_entry_json_hosted_impl(
         capsule_calls_json(&calls)
     );
     Ok(append_concurrency_receipt(
-        json,
+        append_console_output(json, &interpreter.console),
         &interpreter.concurrency.events(),
     ))
 }
@@ -1021,6 +1230,10 @@ pub fn run_entry_with_warm_capsules(
         capsules: Some(CapsuleHost::new().with_warm(true)),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = interpreter.execute_named(entry, args);
     let calls = interpreter
@@ -1052,6 +1265,10 @@ pub fn run_entry_with_capsules(
         capsules: Some(CapsuleHost::new()),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = interpreter.execute_named(entry, args);
     let calls = interpreter
@@ -1084,6 +1301,10 @@ pub fn run_entry_with_capsule_effects(
         capsules: Some(CapsuleHost::with_effects(allow)),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = interpreter.execute_named(entry, args);
     let calls = interpreter
@@ -1166,6 +1387,10 @@ fn invoke_capsule_live_args_inner(
         }),
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let result = match program
         .capsules()
@@ -1247,7 +1472,34 @@ struct Interpreter<'a> {
     // target). `None` on normal runs — zero tracing cost.
     concurrency: ConcurrencyTrace,
     tracer: Option<std::cell::RefCell<DebugTracer>>,
+    /// The `None` or `Err` a `?` met, on its way out of the expression that
+    /// held it to the statement running that expression, which returns it.
+    early_return: std::cell::RefCell<Option<Value>>,
+    /// What `show` and `markdown` displayed, in order, for whoever ran the
+    /// program to present: a notebook run gathers them per cell.
+    displays: std::cell::RefCell<Vec<Display>>,
+    /// Where `print` goes and `read_line` comes from.
+    console: Console,
+    /// The clock, the environment, and random numbers (`host.rs`).
+    host: host::Host,
 }
+
+/// One thing a program displayed: a MIME type and its data as JSON. A table
+/// is `application/vnd.forgentex.table+json` with `columns` and `rows`.
+///
+/// `also` holds other renderings of the same thing — a chart's SVG and its
+/// text — for whoever shows it to pick the richest it can, as a notebook
+/// front end picks among a display's MIME types.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    pub mime: String,
+    pub data: String,
+    pub also: Vec<Display>,
+}
+
+/// The error a `?` raises to leave its expression; never shown to anyone,
+/// since the statement around the expression turns it into a return.
+const TRY_RETURN: &str = "\u{0}forgentex:try-return\u{0}";
 
 impl Interpreter<'_> {
     fn record_concurrency(
@@ -1462,7 +1714,7 @@ fn stmt_write_targets(stmt: &Stmt) -> std::collections::BTreeSet<String> {
             names.insert(name.clone());
             collect_call_receivers(expr, &mut names);
         }
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             if let Some(root) = place_root(target) {
                 names.insert(root);
             }
@@ -1488,24 +1740,42 @@ fn place_root(expr: &Expr) -> Option<String> {
     }
 }
 
-/// Bare-variable arguments of every call in an expression. These are the only
-/// arguments a callee can copy back into. Lambda bodies are not descended into:
+/// The variables under the arguments of every call in an expression: a callee
+/// can copy back into a variable it was lent, and a built-in such as `push` can
+/// change any place it is given, `bag.items` as well as `items`. Over-reported
+/// rather than missed. Lambda bodies are not descended into:
 /// captures are by value, so a call inside one writes the closure's own
 /// environment, never this statement's.
 fn collect_call_receivers(expr: &Expr, out: &mut std::collections::BTreeSet<String>) {
     match expr {
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_call_receivers(item, out);
+            }
+        }
         Expr::Call { args, .. } => {
             for arg in args {
-                if let Expr::Var(name) = arg {
-                    out.insert(name.clone());
+                if let Some(root) = place_root(arg) {
+                    out.insert(root);
                 }
                 collect_call_receivers(arg, out);
             }
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_call_receivers(expr, out),
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
+            collect_call_receivers(expr, out)
+        }
         Expr::Binary { left, right, .. } => {
             collect_call_receivers(left, out);
             collect_call_receivers(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_call_receivers(cond, out);
+            collect_call_receivers(then_value, out);
+            collect_call_receivers(else_value, out);
         }
         Expr::Field { base, .. } => collect_call_receivers(base, out),
         Expr::Index { base, index } => {
@@ -1527,6 +1797,36 @@ fn collect_call_receivers(expr: &Expr, out: &mut std::collections::BTreeSet<Stri
     }
 }
 
+/// How a format string shows a value: integers in decimal, floats as their
+/// literal is written (`2.0`, not `2`), bools as `true`/`false`, and strings
+/// as themselves. The checker admits nothing else.
+/// A value laid out by a format spec, `{price:.2}` (see `format_spec.rs`).
+fn display_with_spec(value: &Value, spec: &str) -> Result<String, String> {
+    let spec =
+        crate::format_spec::FormatSpec::parse(spec).map_err(|error| trap("format_spec", error))?;
+    let (shown, number) = match value {
+        Value::Int(value) => (spec.integer(i128::from(*value)), true),
+        Value::UInt(value) => (spec.integer(i128::from(*value)), true),
+        Value::Float(value) => (spec.float(*value), true),
+        other => (display_value(other)?, false),
+    };
+    Ok(spec.apply(&shown, number))
+}
+
+fn display_value(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Int(value) => Ok(value.to_string()),
+        Value::UInt(value) => Ok(value.to_string()),
+        Value::Float(value) => Ok(crate::format::float_text(*value)),
+        Value::Bool(value) => Ok(value.to_string()),
+        Value::String(value) => Ok(value.clone()),
+        _ => Err(trap(
+            "type_error",
+            "a format string shows integers, floats, bools, and strings",
+        )),
+    }
+}
+
 fn stmt_kind(stmt: &Stmt) -> &'static str {
     match stmt {
         Stmt::Let { .. } => "let",
@@ -1534,6 +1834,7 @@ fn stmt_kind(stmt: &Stmt) -> &'static str {
         Stmt::Require(_) => "require",
         Stmt::If { .. } => "if",
         Stmt::For { .. } => "for",
+        Stmt::ForEach { .. } => "for_each",
         Stmt::While { .. } => "while",
         Stmt::Match { .. } => "match",
         Stmt::Assign { .. } => "assign",
@@ -1560,9 +1861,18 @@ fn stmt_summary(stmt: &Stmt) -> String {
             format_expr(start),
             format_expr(end)
         ),
+        Stmt::ForEach {
+            key: Some(key),
+            var,
+            iterable,
+            ..
+        } => format!("for {key}, {var} in {}", format_expr(iterable)),
+        Stmt::ForEach { var, iterable, .. } => {
+            format!("for {var} in {}", format_expr(iterable))
+        }
         Stmt::While { cond, .. } => format!("while {}", format_expr(cond)),
         Stmt::Match { scrutinee, .. } => format!("match {}", format_expr(scrutinee)),
-        Stmt::Assign { target, expr } => {
+        Stmt::Assign { target, expr, .. } => {
             format!("{} = {}", format_expr(target), format_expr(expr))
         }
         Stmt::Break => "break".to_string(),
@@ -2100,6 +2410,10 @@ fn debug_entry_impl(
             }
             tracer
         })),
+        early_return: Default::default(),
+        displays: Default::default(),
+        console: Console::default(),
+        host: host::Host::default(),
     };
     let function = program
         .find_function(entry)
@@ -3639,14 +3953,19 @@ impl<'a> Interpreter<'a> {
     fn require_io(&self) -> Result<&IoContext, String> {
         self.io
             .as_ref()
-            .ok_or_else(|| trap("io_unavailable", "core_io builtins require `fgx io-run`"))
+            .ok_or_else(|| {
+                trap(
+                    "io_unavailable",
+                    "this run may not reach files; grant them with `fgx run --live --grant-fs fs.read,fs.write` (or `fgx io-run`)",
+                )
+            })
     }
 
     fn require_net(&self) -> Result<&NetContext, String> {
         self.net.as_ref().ok_or_else(|| {
             trap(
                 "net_unavailable",
-                "core_socket builtins require `fgx net-run`",
+                "this run may not reach the network; grant endpoints with `fgx run --live --grant-net host:port` (or `fgx net-run`)",
             )
         })
     }
@@ -4204,7 +4523,11 @@ impl<'a> Interpreter<'a> {
         // the bindings they created or changed.
         let is_container = matches!(
             stmt,
-            Stmt::If { .. } | Stmt::For { .. } | Stmt::While { .. } | Stmt::Match { .. }
+            Stmt::If { .. }
+                | Stmt::For { .. }
+                | Stmt::ForEach { .. }
+                | Stmt::While { .. }
+                | Stmt::Match { .. }
         );
         if is_container {
             let mut t = tracer.borrow_mut();
@@ -4438,7 +4761,138 @@ impl<'a> Interpreter<'a> {
             .collect()
     }
 
+    /// Call a function value or a closure with these arguments, as a list
+    /// function does with the function it is given.
+    fn apply_value(&self, callable: &Value, args: Vec<Value>) -> Result<Value, String> {
+        match callable {
+            Value::Function(target) => {
+                let Some(function) = self.program.find_function(target) else {
+                    return self.call_builtin_with_values(target, args);
+                };
+                if function.params.len() != args.len() {
+                    return Err(trap(
+                        "call_arity",
+                        format!(
+                            "'{target}' expects {} argument(s), got {}",
+                            function.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                self.execute_function(function, args)
+                    .map(|(value, _)| value)
+            }
+            Value::Closure {
+                params,
+                body,
+                captured,
+            } => {
+                if params.len() != args.len() {
+                    return Err(trap(
+                        "call_arity",
+                        format!(
+                            "closure expects {} argument(s), got {}",
+                            params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                let mut call_env = captured.clone();
+                for (param, value) in params.iter().zip(args) {
+                    call_env.insert(param.clone(), value);
+                }
+                self.eval_closure_body(body, &mut call_env)
+            }
+            _ => Err(trap(
+                "not_callable",
+                "a list function needs a function or a closure",
+            )),
+        }
+    }
+
+    /// A method call on a temporary — `make().trim()` — whose receiver must be
+    /// evaluated before its type can choose the built-in. Every argument is
+    /// evaluated once, in order, into a name no program can write, and the
+    /// call runs on those names; the names are gone again however it ends.
+    fn eval_method_on_temporary(
+        &self,
+        name: &str,
+        args: &[Expr],
+        env: &mut HashMap<String, Value>,
+    ) -> Result<Value, String> {
+        let mut bound = Vec::with_capacity(args.len());
+        let mut failed = None;
+        for (index, arg) in args.iter().enumerate() {
+            match self.eval_expr(arg, env) {
+                Ok(value) => {
+                    let temporary = format!("\u{0}arg{index}@{:p}", args.as_ptr());
+                    env.insert(temporary.clone(), value);
+                    bound.push(temporary);
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        let result = match failed {
+            Some(error) => Err(error),
+            None => {
+                let call = Expr::Call {
+                    name: name.to_string(),
+                    args: bound.iter().cloned().map(Expr::Var).collect(),
+                    method: true,
+                    labels: Vec::new(),
+                };
+                self.eval_expr(&call, env)
+            }
+        };
+        for temporary in &bound {
+            env.remove(temporary);
+        }
+        result
+    }
+
+    /// Evaluate a closure's body. A `?` cannot return from a closure — the
+    /// checker rejects one — so if an unchecked program has one, it traps here
+    /// rather than returning from whichever function called the closure.
+    fn eval_closure_body(
+        &self,
+        body: &Expr,
+        env: &mut HashMap<String, Value>,
+    ) -> Result<Value, String> {
+        self.eval_expr(body, env).map_err(|error| {
+            if error == TRY_RETURN {
+                self.early_return.borrow_mut().take();
+                trap("try_in_closure", "`?` cannot return from a closure")
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Run one statement. A `?` anywhere in it that met a `None` or an `Err`
+    /// arrives here, and the statement returns that value from the function.
     fn exec_stmt_inner(
+        &self,
+        stmt: &Stmt,
+        env: &mut HashMap<String, Value>,
+        node: &str,
+    ) -> Result<Control, String> {
+        match self.exec_stmt_kind(stmt, env, node) {
+            Err(error) if error == TRY_RETURN => {
+                let value = self
+                    .early_return
+                    .borrow_mut()
+                    .take()
+                    .ok_or_else(|| trap("internal", "a `?` returned early without a value"))?;
+                Ok(Control::Return(value))
+            }
+            other => other,
+        }
+    }
+
+    fn exec_stmt_kind(
         &self,
         stmt: &Stmt,
         env: &mut HashMap<String, Value>,
@@ -4455,7 +4909,9 @@ impl<'a> Interpreter<'a> {
             Stmt::Return(None) => Ok(Control::Return(Value::Void)),
             Stmt::Break => Ok(Control::Break),
             Stmt::Continue => Ok(Control::LoopContinue),
-            Stmt::Match { scrutinee, arms } => {
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
                 let value = self.eval_expr(scrutinee, env)?;
                 for (arm_idx, arm) in arms.iter().enumerate() {
                     if let Some(bindings) = match_pattern(&arm.pattern, &value) {
@@ -4516,6 +4972,7 @@ impl<'a> Interpreter<'a> {
                 start,
                 end,
                 body,
+                ..
             } => {
                 let start = self.eval_expr(start, env)?.as_i64()?;
                 let end = self.eval_expr(end, env)?.as_i64()?;
@@ -4527,6 +4984,49 @@ impl<'a> Interpreter<'a> {
                 }
                 for index in start..end {
                     env.insert(var.clone(), Value::Int(index));
+                    match self.run_body(body, env, &format!("{node}.body"))? {
+                        Control::Return(value) => return Ok(Control::Return(value)),
+                        Control::Break => break,
+                        Control::Continue | Control::LoopContinue => {}
+                    }
+                }
+                Ok(Control::Continue)
+            }
+            Stmt::ForEach {
+                key,
+                var,
+                iterable,
+                body,
+            } => {
+                // Evaluated once: the loop visits the elements as they were when it
+                // started, so a body that reassigns the collection does not change
+                // what is visited. A list's key is the position; a map's is the
+                // key, in the order the keys were first set.
+                let entries = match (self.eval_expr(iterable, env)?, key) {
+                    (Value::Array(items), _) => items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| (Value::Int(index as i64), item))
+                        .collect::<Vec<_>>(),
+                    (Value::Map(entries), Some(_)) => entries,
+                    (Value::Map(_), None) => {
+                        return Err(trap(
+                            "type_error",
+                            "a map is walked as `for key, value in map:`",
+                        ));
+                    }
+                    _ => {
+                        return Err(trap(
+                            "type_error",
+                            "for-each needs a Vec, array, slice, or map to iterate",
+                        ));
+                    }
+                };
+                for (position, item) in entries {
+                    if let Some(key) = key {
+                        env.insert(key.clone(), position);
+                    }
+                    env.insert(var.clone(), item);
                     match self.run_body(body, env, &format!("{node}.body"))? {
                         Control::Return(value) => return Ok(Control::Return(value)),
                         Control::Break => break,
@@ -4557,9 +5057,26 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Control::Continue)
             }
-            Stmt::Assign { target, expr } => {
-                let value = self.eval_expr(expr, env)?;
-                self.assign(target, value, env)?;
+            Stmt::Assign {
+                target,
+                expr,
+                compound,
+            } => {
+                match expr {
+                    // `target op= value`: the target is resolved once, read,
+                    // and stored into, so an index in it is evaluated once.
+                    Expr::Binary { op, right, .. } if *compound => {
+                        let place = self.place(target, env)?;
+                        let current = place.get_mut(env)?.clone();
+                        let value = self.eval_expr(right, env)?;
+                        let value = self.apply_binary(expr, op, current, value)?;
+                        place.set(env, value)?;
+                    }
+                    _ => {
+                        let value = self.eval_expr(expr, env)?;
+                        self.assign(target, value, env)?;
+                    }
+                }
                 Ok(Control::Continue)
             }
             Stmt::Expr(expr) => {
@@ -4573,50 +5090,42 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Store a value in a place: a variable, a field, or an element, in any
+    /// combination (see `place.rs`).
     fn assign(
         &self,
         target: &Expr,
         value: Value,
         env: &mut HashMap<String, Value>,
     ) -> Result<(), String> {
-        match target {
-            Expr::Var(name) => {
-                env.insert(name.clone(), value);
-                Ok(())
+        self.place(target, env)?.set(env, value)
+    }
+
+    /// Apply a binary operator to two values. Integer arithmetic is checked at
+    /// the width `node` was typed at, so a sum that fits an `i64` but not the
+    /// `i32` it was written at is an error rather than a value no `i32` holds.
+    fn apply_binary(
+        &self,
+        node: &Expr,
+        op: &str,
+        left: Value,
+        right: Value,
+    ) -> Result<Value, String> {
+        let width = self.integer_width(node);
+        // The shift amount is checked against the shifted type's width before
+        // the shift happens: `eval_binary` only knows about 64, so `1 << 40`
+        // on an `i32` would otherwise succeed.
+        if let Some(width) = &width {
+            match op {
+                "<<" | ">>" => check_shift_amount(&right, width)?,
+                "/" | "%" => check_division(op, &left, &right, width)?,
+                _ => {}
             }
-            Expr::Index { base, index } => {
-                let index = checked_index(self.eval_expr(index, env)?.as_i64()?)?;
-                let Expr::Var(name) = base.as_ref() else {
-                    return Err(trap(
-                        "unsupported_assignment",
-                        "only direct slice index assignment is supported",
-                    ));
-                };
-                let array = env.get_mut(name).ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown array target '{name}'"))
-                })?;
-                let Value::Array(values) = array else {
-                    return Err(trap(
-                        "type_error",
-                        format!("target '{name}' is not an array"),
-                    ));
-                };
-                if index >= values.len() {
-                    return Err(trap(
-                        "index_out_of_bounds",
-                        format!(
-                            "index {index} out of bounds for '{name}' length {}",
-                            values.len()
-                        ),
-                    ));
-                }
-                values[index] = value;
-                Ok(())
-            }
-            _ => Err(trap(
-                "unsupported_assignment",
-                "unsupported assignment target in interpreter",
-            )),
+        }
+        let value = eval_binary(op, left, right)?;
+        match width {
+            Some(width) => narrow_to_width(op, value, &width),
+            None => Ok(value),
         }
     }
 
@@ -4671,9 +5180,25 @@ impl<'a> Interpreter<'a> {
             }
             Expr::Var(name) => match env.get(name) {
                 Some(value) => Ok(value.clone()),
+                // A const's value, at its declared width: no local takes a
+                // const's name, so one that is not a local is the const.
+                None if self.program.find_const(name).is_some() => {
+                    let decl = self.program.find_const(name).expect("checked above");
+                    if decl.ty.is_integer() || decl.ty.is_float() {
+                        let cast = Expr::Cast {
+                            ty: decl.ty.clone(),
+                            expr: Box::new(decl.expr.clone()),
+                        };
+                        self.eval_expr(&cast, env)
+                    } else {
+                        self.eval_expr(&decl.expr, env)
+                    }
+                }
                 // A bare reference to a top-level function is a function value
                 // (lang.4). Locals shadow, so this only fires for non-locals.
-                None if self.program.find_function(name).is_some() => {
+                None if self.program.find_function(name).is_some()
+                    || crate::builtins::lookup(name).is_some() =>
+                {
                     Ok(Value::Function(name.clone()))
                 }
                 None => Err(trap("unknown_symbol", format!("unknown symbol '{name}'"))),
@@ -4713,133 +5238,83 @@ impl<'a> Interpreter<'a> {
                     )),
                 }
             }
+            Expr::Try(operand) => {
+                let value = self.eval_expr(operand, env)?;
+                let Value::Variant {
+                    enum_name,
+                    variant,
+                    value: payload,
+                } = &value
+                else {
+                    return Err(trap("type_error", "`?` needs an Option or a Result"));
+                };
+                match (enum_name.as_str(), variant.as_str()) {
+                    ("Option", "Some") | ("Result", "Ok") => {
+                        Ok(payload.as_deref().cloned().unwrap_or(Value::Void))
+                    }
+                    // The `None` or `Err` is the function's result, as it is; the
+                    // statement running this expression returns it.
+                    ("Option", "None") | ("Result", "Err") => {
+                        *self.early_return.borrow_mut() = Some(value.clone());
+                        Err(TRY_RETURN.to_string())
+                    }
+                    _ => Err(trap("type_error", "`?` needs an Option or a Result")),
+                }
+            }
             Expr::Binary { op, left, right } => {
-                let width = self.integer_width(expr);
+                // `&&` and `||` decide on their left operand when it settles
+                // the answer, and then do not evaluate the right one: in
+                // `i < xs.len && xs[i] > 0` the index is only reached in range.
+                if op == "&&" || op == "||" {
+                    let left = self.eval_expr(left, env)?.as_bool()?;
+                    if left == (op == "||") {
+                        return Ok(Value::Bool(left));
+                    }
+                    return Ok(Value::Bool(self.eval_expr(right, env)?.as_bool()?));
+                }
                 let left = self.eval_expr(left, env)?;
                 let right = self.eval_expr(right, env)?;
-                // The shift amount is checked against the shifted type's width
-                // before the shift happens: `eval_binary` only knows about 64,
-                // so `1 << 40` on an `i32` would otherwise succeed.
-                if let Some(width) = &width {
-                    match op.as_str() {
-                        "<<" | ">>" => check_shift_amount(&right, width)?,
-                        "/" | "%" => check_division(op, &left, &right, width)?,
-                        _ => {}
-                    }
-                }
-                let value = eval_binary(op, left, right)?;
-                // Integer arithmetic is checked at the declared width, so a sum
-                // that fits an `i64` but not the `i32` it was written at is an
-                // error rather than a value no `i32` could hold.
-                match width {
-                    Some(width) => narrow_to_width(op, value, &width),
-                    None => Ok(value),
+                self.apply_binary(expr, op, left, right)
+            }
+            Expr::Conditional {
+                cond,
+                then_value,
+                else_value,
+            } => {
+                if self.eval_expr(cond, env)?.as_bool()? {
+                    self.eval_expr(then_value, env)
+                } else {
+                    self.eval_expr(else_value, env)
                 }
             }
-            Expr::Call { name, args } => {
-                if is_cpu_feature_probe(name) || name == "aligned" {
-                    return Ok(Value::Bool(false));
-                }
-                if let Some(value) = self.eval_runtime_intrinsic(name, args, env)? {
-                    return Ok(value);
-                }
-                if let Some((trait_name, method_name)) = name.split_once("::") {
-                    if self.program.traits().any(|decl| decl.name == trait_name) {
-                        let values = args
-                            .iter()
-                            .map(|arg| self.eval_expr(arg, env))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        return self.call_trait_method(trait_name, method_name, args, values, env);
-                    }
-                }
-                // A payload-carrying enum variant, e.g. `Shape::Circle(5)`.
-                if let Some((enum_name, variant)) = name.split_once("::") {
-                    let payload = match args.first() {
-                        Some(arg) => Some(Box::new(self.eval_expr(arg, env)?)),
-                        None => None,
-                    };
-                    return Ok(Value::Variant {
-                        enum_name: enum_name.to_string(),
-                        variant: variant.to_string(),
-                        value: payload,
-                    });
-                }
-                let values = args
+            // Elements evaluate left to right, as call arguments do.
+            Expr::Array(items) => Ok(Value::Array(
+                items
                     .iter()
-                    .map(|arg| self.eval_expr(arg, env))
-                    .collect::<Result<Vec<_>, _>>()?;
-                // Indirect call through a local (lang.4): `f(x)` where `f` is a
-                // function value or closure. Locals shadow capsules and
-                // program functions.
-                if let Some(bound) = env.get(name) {
-                    match bound.clone() {
-                        Value::Function(target) => {
-                            let Some(function) = self.program.find_function(&target) else {
-                                return Err(trap(
-                                    "unknown_function",
-                                    format!("function value names unknown function '{target}'"),
-                                ));
-                            };
-                            let (value, callee_env) = self.execute_function(function, values)?;
-                            propagate_mutable_args(function, args, &callee_env, env);
-                            return Ok(value);
-                        }
-                        Value::Closure {
-                            params,
-                            body,
-                            captured,
-                        } => {
-                            if params.len() != values.len() {
-                                return Err(trap(
-                                    "call_arity",
-                                    format!(
-                                        "closure '{name}' expects {} argument(s), got {}",
-                                        params.len(),
-                                        values.len()
-                                    ),
-                                ));
-                            }
-                            // The closure runs against its captured environment
-                            // plus its parameters — not the caller's scope.
-                            let mut call_env = captured;
-                            for (param, value) in params.iter().zip(values) {
-                                call_env.insert(param.clone(), value);
-                            }
-                            return self.eval_expr(&body, &mut call_env);
-                        }
-                        _ => {
-                            return Err(trap(
-                                "not_callable",
-                                format!("'{name}' is not a function value"),
-                            ));
+                    .map(|item| self.eval_expr(item, env))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
+            Expr::FormatString {
+                texts,
+                values,
+                specs,
+            } => {
+                let mut out = String::new();
+                for (idx, text) in texts.iter().enumerate() {
+                    out.push_str(text);
+                    if let Some(value) = values.get(idx) {
+                        let value = self.eval_expr(value, env)?;
+                        match specs.get(idx).filter(|spec| !spec.is_empty()) {
+                            Some(spec) => out.push_str(&display_with_spec(&value, spec)?),
+                            None => out.push_str(&display_value(&value)?),
                         }
                     }
                 }
-                if let Some(capsule) = self.program.capsules().find(|c| c.name == *name) {
-                    return self.call_capsule(capsule, args, values, env);
-                }
-                if self.program.structs().any(|decl| decl.name == *name) {
-                    let decl = self
-                        .program
-                        .structs()
-                        .find(|decl| decl.name == *name)
-                        .unwrap();
-                    let mut fields = HashMap::new();
-                    for (field, value) in decl.fields.iter().zip(values) {
-                        fields.insert(field.name.clone(), value);
-                    }
-                    return Ok(Value::Struct(name.clone(), fields));
-                }
-                let Some(function) = self.program.find_function(name) else {
-                    return Err(trap(
-                        "unknown_function",
-                        format!("unknown function '{name}'"),
-                    ));
-                };
-                let (value, callee_env) = self.execute_function(function, values)?;
-                propagate_mutable_args(function, args, &callee_env, env);
-                Ok(value)
+                Ok(Value::String(out))
             }
+            Expr::Call {
+                name, args, method, ..
+            } => self.eval_call(name, args, *method, env),
             Expr::Cast { ty, expr } => {
                 let value = self.eval_expr(expr, env)?;
                 cast_value(ty, value)
@@ -4941,6 +5416,219 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Evaluate a call: `name(args)`, or `args[0].name(args[1..])` when it was
+    /// written as a method call.
+    fn eval_call(
+        &self,
+        name: &str,
+        args: &[Expr],
+        method: bool,
+        env: &mut HashMap<String, Value>,
+    ) -> Result<Value, String> {
+        if is_cpu_feature_probe(name) || name == "aligned" {
+            return Ok(Value::Bool(false));
+        }
+        // A method call asks its receiver's type first: `xs.sort()` is
+        // `vec_sort(xs)`, whatever a top-level `sort` may be. A local, a
+        // function, a struct, or a capsule of the program's own by that name
+        // is found before either, as it is for any call.
+        // In method form a local takes the call only if it holds a function.
+        let local_takes = |env: &HashMap<String, Value>| match env.get(name) {
+            Some(Value::Function(_) | Value::Closure { .. }) => true,
+            Some(_) => !method,
+            None => false,
+        };
+        let frozen_args;
+        let mut args = args;
+        if method && !local_takes(env) && !self.declares(name) {
+            match args.first() {
+                // The built-in gets the variable itself, so one that changes
+                // its receiver (`m.set(k, v)`) changes the variable.
+                Some(Expr::Var(receiver)) => {
+                    // A const is read, never changed, so it is a temporary.
+                    if !env.contains_key(receiver)
+                        && self.program.find_const(receiver).is_some()
+                        && crate::typecheck::names_builtin_method(name)
+                    {
+                        return self.eval_method_on_temporary(name, args, env);
+                    }
+                    let builtin = env
+                        .get(receiver)
+                        .and_then(value_method_type)
+                        .and_then(|ty| crate::typecheck::builtin_method_name(&ty, name));
+                    if let Some(builtin) = builtin {
+                        return self.eval_call(&builtin, args, false, env);
+                    }
+                }
+                // A field or an element, `bag.items.sort()`: the built-in gets
+                // the place itself, so a change lands in the place and not in
+                // a copy. Its indices are evaluated here, once, and stand as
+                // numbers in the receiver from then on.
+                Some(receiver)
+                    if crate::typecheck::names_builtin_method(name)
+                        && place_root(receiver).is_some_and(|root| env.contains_key(&root)) =>
+                {
+                    let mut settled = args.to_vec();
+                    settled[0] = self.settle_place(receiver, env)?;
+                    let builtin = value_method_type(self.place(&settled[0], env)?.get_mut(env)?)
+                        .and_then(|ty| crate::typecheck::builtin_method_name(&ty, name));
+                    if let Some(builtin) = builtin {
+                        return self.eval_call(&builtin, &settled, false, env);
+                    }
+                    frozen_args = settled;
+                    args = &frozen_args;
+                }
+                // A method on a temporary, `make().trim()`: the receiver must
+                // be evaluated to learn its type, so every argument is, once.
+                Some(_) if crate::typecheck::names_builtin_method(name) => {
+                    return self.eval_method_on_temporary(name, args, env);
+                }
+                _ => {}
+            }
+        }
+        // A built-in from the table yields to anything of the program's own
+        // by its name, and in method form to a trait that requires the method.
+        let yields = crate::builtins::lookup(name).is_some()
+            && (local_takes(env)
+                || self.declares(name)
+                || (method && !self.program.traits_requiring(name).is_empty()));
+        if !yields {
+            if let Some(value) = self.eval_runtime_intrinsic(name, args, env)? {
+                return Ok(value);
+            }
+        }
+        if let Some((trait_name, method_name)) = name.split_once("::") {
+            if self.program.traits().any(|decl| decl.name == trait_name) {
+                let values = args
+                    .iter()
+                    .map(|arg| self.eval_expr(arg, env))
+                    .collect::<Result<Vec<_>, _>>()?;
+                return self.call_trait_method(trait_name, method_name, args, values, env);
+            }
+        }
+        // A payload-carrying enum variant, e.g. `Shape::Circle(5)`.
+        if let Some((enum_name, variant)) = name.split_once("::") {
+            let payload = match args.first() {
+                Some(arg) => Some(Box::new(self.eval_expr(arg, env)?)),
+                None => None,
+            };
+            return Ok(Value::Variant {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                value: payload,
+            });
+        }
+        let values = args
+            .iter()
+            .map(|arg| self.eval_expr(arg, env))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Indirect call through a local (lang.4): `f(x)` where `f` is a
+        // function value or closure. Locals shadow capsules and
+        // program functions.
+        if let Some(bound) = env.get(name).filter(|_| local_takes(env)) {
+            match bound.clone() {
+                Value::Function(target) => {
+                    let Some(function) = self.program.find_function(&target) else {
+                        return self.call_builtin_with_values(&target, values);
+                    };
+                    let (value, callee_env) = self.execute_function(function, values)?;
+                    propagate_mutable_args(function, args, &callee_env, env);
+                    return Ok(value);
+                }
+                Value::Closure {
+                    params,
+                    body,
+                    captured,
+                } => {
+                    if params.len() != values.len() {
+                        return Err(trap(
+                            "call_arity",
+                            format!(
+                                "closure '{name}' expects {} argument(s), got {}",
+                                params.len(),
+                                values.len()
+                            ),
+                        ));
+                    }
+                    // The closure runs against its captured environment
+                    // plus its parameters — not the caller's scope.
+                    let mut call_env = captured;
+                    for (param, value) in params.iter().zip(values) {
+                        call_env.insert(param.clone(), value);
+                    }
+                    return self.eval_closure_body(&body, &mut call_env);
+                }
+                _ => {
+                    return Err(trap(
+                        "not_callable",
+                        format!("'{name}' is not a function value"),
+                    ));
+                }
+            }
+        }
+        if let Some(capsule) = self.program.capsules().find(|c| c.name == *name) {
+            return self.call_capsule(capsule, args, values, env);
+        }
+        if self.program.structs().any(|decl| decl.name == *name) {
+            let decl = self
+                .program
+                .structs()
+                .find(|decl| decl.name == *name)
+                .unwrap();
+            let mut fields = HashMap::new();
+            for (field, value) in decl.fields.iter().zip(values) {
+                fields.insert(field.name.clone(), value);
+            }
+            return Ok(Value::Struct(name.to_string(), fields));
+        }
+        let Some(function) = self.program.find_function(name) else {
+            // A method call that reaches nothing else names a trait's
+            // method: `shape.area()` is `Shape::area(shape)`.
+            if method {
+                if let [trait_name] = self.program.traits_requiring(name).as_slice() {
+                    let trait_name = trait_name.to_string();
+                    return self.call_trait_method(&trait_name, name, args, values, env);
+                }
+            }
+            return Err(trap(
+                "unknown_function",
+                format!("unknown function '{name}'"),
+            ));
+        };
+        let (value, callee_env) = self.execute_function(function, values)?;
+        propagate_mutable_args(function, args, &callee_env, env);
+        Ok(value)
+    }
+
+    /// Whether the program declares something a call by this name reaches: a
+    /// function, a struct, or a capsule.
+    fn declares(&self, name: &str) -> bool {
+        self.program.find_function(name).is_some()
+            || self.program.capsules().any(|capsule| capsule.name == name)
+            || self.program.structs().any(|decl| decl.name == name)
+    }
+
+    /// Call a built-in that was passed around as a function value. Its
+    /// arguments are already values, so they are bound to names no program can
+    /// write for the built-in to read.
+    fn call_builtin_with_values(&self, name: &str, values: Vec<Value>) -> Result<Value, String> {
+        if crate::builtins::lookup(name).is_none() {
+            return Err(trap(
+                "unknown_function",
+                format!("function value names unknown function '{name}'"),
+            ));
+        }
+        let mut env = HashMap::new();
+        let mut args = Vec::with_capacity(values.len());
+        for (index, value) in values.into_iter().enumerate() {
+            let temporary = format!("\u{0}arg{index}");
+            env.insert(temporary.clone(), value);
+            args.push(Expr::Var(temporary));
+        }
+        self.eval_runtime_intrinsic(name, &args, &mut env)?
+            .ok_or_else(|| trap("unknown_function", format!("unknown function '{name}'")))
+    }
+
     fn call_trait_method(
         &self,
         trait_name: &str,
@@ -5018,4601 +5706,36 @@ impl<'a> Interpreter<'a> {
         args: &[Expr],
         env: &mut HashMap<String, Value>,
     ) -> Result<Option<Value>, String> {
-        match name {
-            "clock_new" => {
-                expect_arity(name, args, 0)?;
-                let id = self.concurrency.allocate_clock();
-                self.record_concurrency(
-                    "clock.new",
-                    &id.to_string(),
-                    "open",
-                    0,
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::AsyncClock {
-                    id,
-                    now: std::rc::Rc::new(std::cell::Cell::new(0)),
-                    timers: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
-                }))
+        // Built-ins live by domain in `intrinsics/`; each answers `Ok(None)` for a
+        // name it does not own, and every name has exactly one owner.
+        type Domain<'s, 'p> = fn(
+            &Interpreter<'p>,
+            &str,
+            &[Expr],
+            &mut HashMap<String, Value>,
+        ) -> Result<Option<Value>, String>;
+        let domains: [Domain<'_, '_>; 11] = [
+            Interpreter::eval_console_intrinsic,
+            Interpreter::eval_library_intrinsic,
+            Interpreter::eval_host_intrinsic,
+            Interpreter::eval_core_intrinsic,
+            Interpreter::eval_concurrency_intrinsic,
+            Interpreter::eval_files_intrinsic,
+            Interpreter::eval_network_intrinsic,
+            Interpreter::eval_crypto_intrinsic,
+            Interpreter::eval_serialize_intrinsic,
+            Interpreter::eval_agent_intrinsic,
+            Interpreter::eval_sections_intrinsic,
+        ];
+        for evaluate in domains {
+            if let Some(value) = evaluate(self, name, args, env)? {
+                return Ok(Some(value));
             }
-            "clock_now" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "clock_now expects an async-clock variable",
-                    ));
-                };
-                let now = match env.get(var) {
-                    Some(Value::AsyncClock { now, .. }) => now.get(),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("clock_now target '{var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{var}'"),
-                        ));
-                    }
-                };
-                self.record_concurrency("clock.now", var, "observed", now, None);
-                Ok(Some(Value::Int(now as i64)))
-            }
-            "timer_after" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "timer_after expects an async-clock variable",
-                    ));
-                };
-                match env.get(var) {
-                    Some(Value::AsyncClock { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_after target '{var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{var}'"),
-                        ));
-                    }
-                }
-                let delay = self.eval_expr(&args[1], env)?.as_i64()?;
-                let delay = usize::try_from(delay)
-                    .ok()
-                    .filter(|delay| *delay <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "timer_range",
-                            format!("timer delay must be between 0 and {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let (now, timers) = match env.get(var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.get(), timers.clone()),
-                    _ => unreachable!("async-clock binding changed type while evaluating delay"),
-                };
-                let deadline = now
-                    .checked_add(delay)
-                    .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!("timer deadline cannot exceed logical tick {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let scheduled = timers.borrow().len();
-                if delay > 0 && scheduled >= MAX_CLOCK_TIMERS {
-                    self.record_concurrency(
-                        "timer.after",
-                        var,
-                        "capacity_exhausted",
-                        scheduled,
-                        Some(MAX_CLOCK_TIMERS),
-                    );
-                    return Err(trap(
-                        "timer_capacity",
-                        format!(
-                            "async clock '{var}' cannot hold more than {MAX_CLOCK_TIMERS} timers"
-                        ),
-                    ));
-                }
-                let token_id = self.concurrency.allocate_wake_token();
-                let signaled = std::rc::Rc::new(std::cell::Cell::new(delay == 0));
-                let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-                let waiters = std::rc::Rc::new(std::cell::Cell::new(0));
-                let (decision, count) = if delay == 0 {
-                    ("ready", scheduled)
-                } else {
-                    let count = scheduled + 1;
-                    timers.borrow_mut().push(TimerRegistration {
-                        deadline,
-                        sequence: self.concurrency.allocate_timer_sequence(),
-                        token_id,
-                        signaled: signaled.clone(),
-                        cancelled: cancelled.clone(),
-                        waiters: waiters.clone(),
-                    });
-                    ("scheduled", count)
-                };
-                self.record_concurrency(
-                    "timer.after",
-                    var,
-                    decision,
-                    count,
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::WakeToken {
-                    id: token_id,
-                    signaled,
-                    cancelled,
-                    waiters,
-                    timer_queue: Some(timers),
-                }))
-            }
-            "timer_interval" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "timer_interval expects an async-clock variable",
-                    ));
-                };
-                match env.get(var) {
-                    Some(Value::AsyncClock { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_interval target '{var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{var}'"),
-                        ));
-                    }
-                }
-                let period = self.eval_expr(&args[1], env)?.as_i64()?;
-                let period = usize::try_from(period)
-                    .ok()
-                    .filter(|period| (1..=MAX_CLOCK_TICK).contains(period))
-                    .ok_or_else(|| {
-                        trap(
-                            "timer_interval_range",
-                            format!("timer interval period must be between 1 and {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let (now, timers) = match env.get(var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    _ => unreachable!("async-clock binding changed type while evaluating period"),
-                };
-                let first_deadline = now
-                    .get()
-                    .checked_add(period)
-                    .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!(
-                                "first interval deadline cannot exceed logical tick {MAX_CLOCK_TICK}"
-                            ),
-                        )
-                    })?;
-                let id = self.concurrency.allocate_interval();
-                self.record_concurrency(
-                    "timer.interval.open",
-                    &id.to_string(),
-                    "open",
-                    period,
-                    Some(MAX_CLOCK_TICK),
-                );
-                Ok(Some(Value::IntervalTimer {
-                    id,
-                    now,
-                    timers,
-                    period,
-                    next_deadline: std::rc::Rc::new(std::cell::Cell::new(Some(first_deadline))),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                }))
-            }
-            "timer_interval_next" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "timer_interval_target",
-                        "timer_interval_next expects an interval-timer variable",
-                    ));
-                };
-                let (id, now, timers, period, next_deadline, open) = match env.get(var) {
-                    Some(Value::IntervalTimer {
-                        id,
-                        now,
-                        timers,
-                        period,
-                        next_deadline,
-                        open,
-                    }) => (
-                        *id,
-                        now.clone(),
-                        timers.clone(),
-                        *period,
-                        next_deadline.clone(),
-                        open.clone(),
-                    ),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_interval_next target '{var}' is not an interval timer"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown interval timer '{var}'"),
-                        ));
-                    }
-                };
-                if !open.get() {
-                    return Err(trap(
-                        "timer_interval_closed",
-                        format!("interval timer '{var}' is closed"),
-                    ));
-                }
-                let deadline = next_deadline.get().ok_or_else(|| {
-                    trap(
-                        "timer_interval_exhausted",
-                        format!(
-                            "interval timer '{var}' has no deadline at or below logical tick {MAX_CLOCK_TICK}"
-                        ),
-                    )
-                })?;
-                let scheduled = timers.borrow().len();
-                let ready = deadline <= now.get();
-                if !ready && scheduled >= MAX_CLOCK_TIMERS {
-                    self.record_concurrency(
-                        "timer.interval.next",
-                        &id.to_string(),
-                        "capacity_exhausted",
-                        scheduled,
-                        Some(MAX_CLOCK_TIMERS),
-                    );
-                    return Err(trap(
-                        "timer_capacity",
-                        format!(
-                            "interval timer '{var}' cannot reserve more than {MAX_CLOCK_TIMERS} clock timers"
-                        ),
-                    ));
-                }
-                let token_id = self.concurrency.allocate_wake_token();
-                let signaled = std::rc::Rc::new(std::cell::Cell::new(ready));
-                let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
-                let waiters = std::rc::Rc::new(std::cell::Cell::new(0));
-                if !ready {
-                    timers.borrow_mut().push(TimerRegistration {
-                        deadline,
-                        sequence: self.concurrency.allocate_timer_sequence(),
-                        token_id,
-                        signaled: signaled.clone(),
-                        cancelled: cancelled.clone(),
-                        waiters: waiters.clone(),
-                    });
-                }
-                next_deadline.set(
-                    deadline
-                        .checked_add(period)
-                        .filter(|tick| *tick <= MAX_CLOCK_TICK),
-                );
-                let count = timers.borrow().len();
-                self.record_concurrency(
-                    "timer.interval.next",
-                    &id.to_string(),
-                    if ready { "ready" } else { "scheduled" },
-                    count,
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::WakeToken {
-                    id: token_id,
-                    signaled,
-                    cancelled,
-                    waiters,
-                    timer_queue: Some(timers),
-                }))
-            }
-            "timer_interval_cancel" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "timer_interval_target",
-                        "timer_interval_cancel expects an interval-timer variable",
-                    ));
-                };
-                let (id, timers, open) = match env.get(var) {
-                    Some(Value::IntervalTimer {
-                        id, timers, open, ..
-                    }) => (*id, timers.clone(), open.clone()),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!(
-                                "timer_interval_cancel target '{var}' is not an interval timer"
-                            ),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown interval timer '{var}'"),
-                        ));
-                    }
-                };
-                let did_cancel = open.replace(false);
-                self.record_concurrency(
-                    "timer.interval.cancel",
-                    &id.to_string(),
-                    if did_cancel {
-                        "closed"
-                    } else {
-                        "already_closed"
-                    },
-                    timers.borrow().len(),
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::Bool(did_cancel)))
-            }
-            "timer_cancel" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "timer_target",
-                        "timer_cancel expects a timer wake-token variable",
-                    ));
-                };
-                let (id, signaled, cancelled, waiters, timers) = match env.get(var) {
-                    Some(Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        waiters,
-                        timer_queue: Some(timers),
-                    }) => (
-                        *id,
-                        signaled.clone(),
-                        cancelled.clone(),
-                        waiters.clone(),
-                        timers.clone(),
-                    ),
-                    Some(Value::WakeToken { .. }) => {
-                        return Err(trap(
-                            "timer_source",
-                            format!("timer_cancel target '{var}' is not a logical timer token"),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_cancel target '{var}' is not a wake token"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown timer token '{var}'"),
-                        ));
-                    }
-                };
-                let active = timers.borrow().iter().any(|timer| timer.token_id == id);
-                let (decision, did_cancel) = if signaled.get() {
-                    timers.borrow_mut().retain(|timer| timer.token_id != id);
-                    ("already_fired", false)
-                } else if cancelled.get() {
-                    timers.borrow_mut().retain(|timer| timer.token_id != id);
-                    ("already_cancelled", false)
-                } else if !active {
-                    ("already_closed", false)
-                } else {
-                    if waiters.get() != 0 {
-                        return Err(trap(
-                            "timer_cancel_waiters",
-                            format!(
-                                "timer token '{var}' has {} parked waiter(s); cancel the tasks first",
-                                waiters.get()
-                            ),
-                        ));
-                    }
-                    cancelled.set(true);
-                    timers.borrow_mut().retain(|timer| timer.token_id != id);
-                    ("cancelled", true)
-                };
-                let count = timers.borrow().len();
-                self.record_concurrency(
-                    "timer.cancel",
-                    &id.to_string(),
-                    decision,
-                    count,
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::Bool(did_cancel)))
-            }
-            "timer_reschedule" => {
-                expect_arity(name, args, 3)?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "timer_reschedule expects an async-clock variable",
-                    ));
-                };
-                let Expr::Var(token_var) = &args[1] else {
-                    return Err(trap(
-                        "timer_target",
-                        "timer_reschedule expects a timer wake-token variable",
-                    ));
-                };
-                match env.get(clock_var) {
-                    Some(Value::AsyncClock { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_reschedule target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                }
-                match env.get(token_var) {
-                    Some(Value::WakeToken { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("timer_reschedule target '{token_var}' is not a wake token"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown timer token '{token_var}'"),
-                        ));
-                    }
-                }
-                let delay = self.eval_expr(&args[2], env)?.as_i64()?;
-                let delay = usize::try_from(delay)
-                    .ok()
-                    .filter(|delay| *delay <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "timer_range",
-                            format!("timer delay must be between 0 and {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.get(), timers.clone()),
-                    _ => unreachable!("async-clock binding changed type while evaluating delay"),
-                };
-                let (id, signaled, cancelled, timers) = match env.get(token_var) {
-                    Some(Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        timer_queue: Some(timers),
-                        ..
-                    }) => (*id, signaled.clone(), cancelled.clone(), timers.clone()),
-                    Some(Value::WakeToken { .. }) => {
-                        return Err(trap(
-                            "timer_source",
-                            format!(
-                                "timer_reschedule target '{token_var}' is not a logical timer token"
-                            ),
-                        ));
-                    }
-                    _ => unreachable!("timer-token binding changed type while evaluating delay"),
-                };
-                if !std::rc::Rc::ptr_eq(&timers, &clock_timers) {
-                    return Err(trap(
-                        "timer_reschedule_clock",
-                        format!("timer token '{token_var}' belongs to a different async clock"),
-                    ));
-                }
-                let deadline = now
-                    .checked_add(delay)
-                    .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!("timer deadline cannot exceed logical tick {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let active = timers.borrow().iter().any(|timer| timer.token_id == id);
-                if signaled.get() || cancelled.get() || !active {
-                    timers.borrow_mut().retain(|timer| timer.token_id != id);
-                    let decision = if signaled.get() {
-                        "already_fired"
-                    } else if cancelled.get() {
-                        "already_cancelled"
-                    } else {
-                        "already_closed"
-                    };
-                    let count = timers.borrow().len();
-                    self.record_concurrency(
-                        "timer.reschedule",
-                        &id.to_string(),
-                        decision,
-                        count,
-                        Some(MAX_CLOCK_TIMERS),
-                    );
-                    return Ok(Some(Value::Bool(false)));
-                }
-                let registration = {
-                    let mut scheduled = timers.borrow_mut();
-                    let index = scheduled
-                        .iter()
-                        .position(|timer| timer.token_id == id)
-                        .expect("active timer registration was observed above");
-                    scheduled.remove(index)
-                };
-                let decision = if delay == 0 {
-                    signaled.set(true);
-                    "ready"
-                } else {
-                    timers.borrow_mut().push(TimerRegistration {
-                        deadline,
-                        sequence: self.concurrency.allocate_timer_sequence(),
-                        token_id: id,
-                        signaled: registration.signaled,
-                        cancelled: registration.cancelled,
-                        waiters: registration.waiters,
-                    });
-                    "rescheduled"
-                };
-                let count = timers.borrow().len();
-                self.record_concurrency(
-                    "timer.reschedule",
-                    &id.to_string(),
-                    decision,
-                    count,
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::Bool(true)))
-            }
-            "clock_advance" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "clock_advance expects an async-clock variable",
-                    ));
-                };
-                match env.get(var) {
-                    Some(Value::AsyncClock { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("clock_advance target '{var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{var}'"),
-                        ));
-                    }
-                }
-                let ticks = self.eval_expr(&args[1], env)?.as_i64()?;
-                let ticks = usize::try_from(ticks)
-                    .ok()
-                    .filter(|ticks| *ticks <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!("clock advance must be between 0 and {MAX_CLOCK_TICK} ticks"),
-                        )
-                    })?;
-                let (now, timers) = match env.get(var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    _ => unreachable!("async-clock binding changed type while evaluating ticks"),
-                };
-                let new_now = now
-                    .get()
-                    .checked_add(ticks)
-                    .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!("logical clock cannot exceed tick {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                now.set(new_now);
-                let mut due = Vec::new();
-                {
-                    let mut scheduled = timers.borrow_mut();
-                    let mut pending = Vec::with_capacity(scheduled.len());
-                    for timer in scheduled.drain(..) {
-                        if timer.deadline <= new_now {
-                            due.push(timer);
-                        } else {
-                            pending.push(timer);
-                        }
-                    }
-                    *scheduled = pending;
-                }
-                due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                for timer in &due {
-                    if timer.cancelled.get() {
-                        continue;
-                    }
-                    let decision = if timer.signaled.replace(true) {
-                        "already_signaled"
-                    } else {
-                        "signaled"
-                    };
-                    self.record_concurrency(
-                        "timer.fire",
-                        &timer.token_id.to_string(),
-                        decision,
-                        timer.waiters.get(),
-                        Some(MAX_WAKE_TOKEN_WAITERS),
-                    );
-                }
-                self.record_concurrency(
-                    "clock.advance",
-                    var,
-                    "advanced",
-                    due.len(),
-                    Some(MAX_CLOCK_TIMERS),
-                );
-                Ok(Some(Value::Int(due.len() as i64)))
-            }
-            "wake_token_new" => {
-                expect_arity(name, args, 0)?;
-                let id = self.concurrency.allocate_wake_token();
-                self.record_concurrency(
-                    "wake_token.new",
-                    &id.to_string(),
-                    "open",
-                    0,
-                    Some(MAX_WAKE_TOKEN_WAITERS),
-                );
-                Ok(Some(Value::WakeToken {
-                    id,
-                    signaled: std::rc::Rc::new(std::cell::Cell::new(false)),
-                    cancelled: std::rc::Rc::new(std::cell::Cell::new(false)),
-                    waiters: std::rc::Rc::new(std::cell::Cell::new(0)),
-                    timer_queue: None,
-                }))
-            }
-            "wake_token_signal" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "wake_token_target",
-                        "wake_token_signal expects a wake-token variable",
-                    ));
-                };
-                let (decision, awakened, waiters) = match env.get(var) {
-                    Some(Value::WakeToken {
-                        signaled,
-                        cancelled,
-                        waiters,
-                        ..
-                    }) => {
-                        let waiters = waiters.get();
-                        if cancelled.get() {
-                            ("cancelled", 0, waiters)
-                        } else if signaled.replace(true) {
-                            ("already_signaled", 0, waiters)
-                        } else {
-                            ("signaled", waiters, waiters)
-                        }
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("wake_token_signal target '{var}' is not a wake token"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown wake token '{var}'"),
-                        ));
-                    }
-                };
-                self.record_concurrency(
-                    "wake_token.signal",
-                    var,
-                    decision,
-                    waiters,
-                    Some(MAX_WAKE_TOKEN_WAITERS),
-                );
-                Ok(Some(Value::Int(awakened as i64)))
-            }
-            "wake_token_select" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let Value::Array(arms) = value else {
-                    return Err(trap(
-                        "wake_token_select_type",
-                        "wake_token_select expects a Vec[WakeToken]",
-                    ));
-                };
-                if arms.len() > MAX_WAKE_TOKEN_SELECT_ARMS {
-                    self.record_concurrency(
-                        "wake_token.select",
-                        "set",
-                        "capacity_exhausted",
-                        arms.len(),
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "wake_token_select_capacity",
-                        format!(
-                            "wake_token_select cannot inspect more than {MAX_WAKE_TOKEN_SELECT_ARMS} arms"
-                        ),
-                    ));
-                }
-                let mut tokens = Vec::with_capacity(arms.len());
-                let mut ids = BTreeSet::new();
-                for arm in arms {
-                    let Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        waiters,
-                        timer_queue,
-                    } = arm
-                    else {
-                        return Err(trap(
-                            "wake_token_select_type",
-                            "wake_token_select expects every arm to be a WakeToken",
-                        ));
-                    };
-                    if !ids.insert(id) {
-                        return Err(trap(
-                            "wake_token_select_duplicate",
-                            format!("wake_token_select contains duplicate token {id}"),
-                        ));
-                    }
-                    if cancelled.get() {
-                        return Err(trap(
-                            "wake_token_select_cancelled",
-                            format!("wake_token_select arm {id} is already cancelled"),
-                        ));
-                    }
-                    if waiters.get() != 0 {
-                        return Err(trap(
-                            "wake_token_select_waiters",
-                            format!(
-                                "wake_token_select arm {id} already has {} parked waiter(s)",
-                                waiters.get()
-                            ),
-                        ));
-                    }
-                    tokens.push((id, signaled, cancelled, timer_queue));
-                }
-                let winner = tokens.iter().position(|(_, signaled, _, _)| signaled.get());
-                let Some(winner) = winner else {
-                    self.record_concurrency(
-                        "wake_token.select",
-                        "set",
-                        "pending",
-                        tokens.len(),
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Ok(Some(Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "None".to_string(),
-                        value: None,
-                    }));
-                };
-                let winner_id = tokens[winner].0;
-                if let Some(queue) = &tokens[winner].3 {
-                    queue
-                        .borrow_mut()
-                        .retain(|timer| timer.token_id != winner_id);
-                }
-                for (index, (id, _, cancelled, timer_queue)) in tokens.iter().enumerate() {
-                    if index == winner {
-                        continue;
-                    }
-                    cancelled.set(true);
-                    if let Some(queue) = timer_queue {
-                        queue.borrow_mut().retain(|timer| timer.token_id != *id);
-                    }
-                    self.record_concurrency(
-                        "wake_token.cancel",
-                        &id.to_string(),
-                        "select_loser",
-                        index,
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                }
-                self.record_concurrency(
-                    "wake_token.select",
-                    &winner_id.to_string(),
-                    "selected",
-                    winner,
-                    Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                );
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: "Some".to_string(),
-                    value: Some(Box::new(Value::Int(winner as i64))),
-                }))
-            }
-            "readiness_arm_token"
-            | "readiness_arm_task"
-            | "readiness_arm_channel"
-            | "readiness_arm_channel_send"
-            | "readiness_arm_file_read"
-            | "readiness_arm_file_create" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "readiness_target",
-                        format!("{name} expects a handle variable"),
-                    ));
-                };
-                let source = match (name, env.get(var)) {
-                    (
-                        "readiness_arm_token",
-                        Some(Value::WakeToken {
-                            id,
-                            signaled,
-                            cancelled,
-                            waiters,
-                            timer_queue,
-                        }),
-                    ) => {
-                        if cancelled.get() {
-                            return Err(trap(
-                                "readiness_arm_cancelled",
-                                format!("wake token '{var}' is already cancelled"),
-                            ));
-                        }
-                        if waiters.get() != 0 {
-                            return Err(trap(
-                                "readiness_arm_waiters",
-                                format!(
-                                    "wake token '{var}' already has {} parked waiter(s); adapt the task instead",
-                                    waiters.get()
-                                ),
-                            ));
-                        }
-                        ReadinessSource::Token {
-                            target: format!("token:{var}"),
-                            id: *id,
-                            signaled: signaled.clone(),
-                            cancelled: cancelled.clone(),
-                            waiters: waiters.clone(),
-                            timer_queue: timer_queue.clone(),
-                        }
-                    }
-                    (
-                        "readiness_arm_task",
-                        Some(Value::Task {
-                            state, ready, open, ..
-                        }),
-                    ) => {
-                        if !open.get() {
-                            return Err(trap(
-                                "readiness_arm_closed",
-                                format!("task '{var}' is already closed"),
-                            ));
-                        }
-                        ReadinessSource::Task {
-                            target: format!("task:{var}"),
-                            ready: ready.clone(),
-                            open: open.clone(),
-                            waiting: match state {
-                                TaskState::Waiting(registration) => Some(registration.clone()),
-                                _ => None,
-                            },
-                        }
-                    }
-                    ("readiness_arm_channel", Some(Value::Channel { readable, .. })) => {
-                        ReadinessSource::Channel {
-                            target: format!("channel:{var}"),
-                            readable: readable.clone(),
-                        }
-                    }
-                    ("readiness_arm_channel_send", Some(Value::Channel { writable, .. })) => {
-                        ReadinessSource::ChannelSend {
-                            target: format!("channel_send:{var}"),
-                            writable: writable.clone(),
-                        }
-                    }
-                    ("readiness_arm_file_read", Some(Value::String(path))) => {
-                        let resolved = self.require_io()?.resolve_file_readiness(path)?;
-                        ReadinessSource::FileRead {
-                            target: format!("file_read:{var}"),
-                            path: resolved,
-                        }
-                    }
-                    ("readiness_arm_file_create", Some(Value::String(path))) => {
-                        let resolved = self.require_io()?.resolve_file_create_readiness(path)?;
-                        ReadinessSource::FileCreate {
-                            target: format!("file_create:{var}"),
-                            path: resolved,
-                        }
-                    }
-                    ("readiness_arm_token", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_token target '{var}' is not a wake token"),
-                        ));
-                    }
-                    ("readiness_arm_task", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_task target '{var}' is not a task"),
-                        ));
-                    }
-                    ("readiness_arm_channel", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_channel target '{var}' is not a channel"),
-                        ));
-                    }
-                    ("readiness_arm_channel_send", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_channel_send target '{var}' is not a channel"),
-                        ));
-                    }
-                    ("readiness_arm_file_read", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_file_read target '{var}' is not a Path"),
-                        ));
-                    }
-                    ("readiness_arm_file_create", Some(_)) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("readiness_arm_file_create target '{var}' is not a Path"),
-                        ));
-                    }
-                    (_, None) => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown readiness source '{var}'"),
-                        ));
-                    }
-                    _ => unreachable!("readiness adapter name was matched above"),
-                };
-                self.record_concurrency(
-                    "readiness.arm",
-                    readiness_source_target(&source),
-                    if readiness_source_is_ready(&source) {
-                        "ready"
-                    } else {
-                        "pending"
-                    },
-                    usize::from(readiness_source_is_ready(&source)),
-                    None,
-                );
-                Ok(Some(Value::ReadinessArm { source }))
-            }
-            "readiness_wait" | "readiness_wait_timeout" => {
-                let has_timeout = name == "readiness_wait_timeout";
-                expect_arity(name, args, if has_timeout { 3 } else { 2 })?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        format!("{name} expects an async-clock variable"),
-                    ));
-                };
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("{name} target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                };
-                let value = self.eval_expr(&args[1], env)?;
-                let Value::Array(arms) = value else {
-                    return Err(trap(
-                        "readiness_wait_type",
-                        format!("{name} expects a Vec[ReadinessArm]"),
-                    ));
-                };
-                let timeout = if has_timeout {
-                    let delay = self.eval_expr(&args[2], env)?.as_i64()?;
-                    let delay = usize::try_from(delay)
-                        .ok()
-                        .filter(|delay| *delay <= MAX_CLOCK_TICK)
-                        .ok_or_else(|| {
-                            trap(
-                                "readiness_timeout_range",
-                                format!(
-                                    "readiness timeout must be between 0 and {MAX_CLOCK_TICK} ticks"
-                                ),
-                            )
-                        })?;
-                    let deadline = now
-                        .get()
-                        .checked_add(delay)
-                        .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                        .ok_or_else(|| {
-                            trap(
-                                "clock_range",
-                                format!(
-                                    "readiness timeout cannot exceed logical tick {MAX_CLOCK_TICK}"
-                                ),
-                            )
-                        })?;
-                    Some((delay, deadline))
-                } else {
-                    None
-                };
-                if arms.is_empty() && timeout.is_none() {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "stalled",
-                        0,
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "reactor_stalled",
-                        "readiness_wait has no readiness arms",
-                    ));
-                }
-                if arms.len() > MAX_WAKE_TOKEN_SELECT_ARMS {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "capacity_exhausted",
-                        arms.len(),
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "readiness_wait_capacity",
-                        format!(
-                            "{name} cannot inspect more than {MAX_WAKE_TOKEN_SELECT_ARMS} arms"
-                        ),
-                    ));
-                }
-                let mut sources = Vec::with_capacity(arms.len());
-                for arm in arms {
-                    let Value::ReadinessArm { source } = arm else {
-                        return Err(trap(
-                            "readiness_wait_type",
-                            format!("{name} expects every arm to be a ReadinessArm"),
-                        ));
-                    };
-                    if sources
-                        .iter()
-                        .any(|existing| readiness_sources_same(existing, &source))
-                    {
-                        return Err(trap(
-                            "readiness_wait_duplicate",
-                            format!(
-                                "{name} contains duplicate source '{}'",
-                                readiness_source_target(&source)
-                            ),
-                        ));
-                    }
-                    match &source {
-                        ReadinessSource::Token {
-                            id,
-                            cancelled,
-                            waiters,
-                            timer_queue,
-                            ..
-                        } => {
-                            if cancelled.get() {
-                                return Err(trap(
-                                    "readiness_arm_cancelled",
-                                    format!("readiness token arm {id} is already cancelled"),
-                                ));
-                            }
-                            if waiters.get() != 0 {
-                                return Err(trap(
-                                    "readiness_arm_waiters",
-                                    format!(
-                                        "readiness token arm {id} already has {} parked waiter(s)",
-                                        waiters.get()
-                                    ),
-                                ));
-                            }
-                            if let Some(queue) = timer_queue {
-                                if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                                    return Err(trap(
-                                        "readiness_wait_clock",
-                                        format!(
-                                            "readiness timer arm {id} belongs to a different async clock"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        ReadinessSource::Task { open, waiting, .. } => {
-                            if !open.get() {
-                                return Err(trap(
-                                    "readiness_arm_closed",
-                                    format!(
-                                        "readiness task arm '{}' is already closed",
-                                        readiness_source_target(&source)
-                                    ),
-                                ));
-                            }
-                            if let Some(WakeRegistration {
-                                token_id,
-                                timer_queue: Some(queue),
-                                ..
-                            }) = waiting
-                            {
-                                if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                                    return Err(trap(
-                                        "readiness_wait_clock",
-                                        format!(
-                                            "readiness task timer source {token_id} belongs to a different async clock"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                        ReadinessSource::Channel { .. }
-                        | ReadinessSource::ChannelSend { .. }
-                        | ReadinessSource::FileRead { .. }
-                        | ReadinessSource::FileCreate { .. } => {}
-                    }
-                    sources.push(source);
-                }
-
-                let mut winner = sources.iter().position(readiness_source_is_ready);
-                if winner.is_some() {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "ready",
-                        0,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                } else {
-                    let timer_ids = sources
-                        .iter()
-                        .filter_map(readiness_source_timer_id)
-                        .collect::<BTreeSet<_>>();
-                    let next_deadline = clock_timers
-                        .borrow()
-                        .iter()
-                        .filter(|timer| {
-                            timer_ids.contains(&timer.token_id) && !timer.cancelled.get()
-                        })
-                        .map(|timer| timer.deadline)
-                        .min();
-                    let (wait_deadline, arm_deadline_selected) = match (next_deadline, timeout) {
-                        (Some(deadline), Some((_, timeout_deadline)))
-                            if deadline <= timeout_deadline =>
-                        {
-                            (deadline, true)
-                        }
-                        (_, Some((_, timeout_deadline))) => (timeout_deadline, false),
-                        (Some(deadline), None) => (deadline, true),
-                        (None, None) => {
-                            self.record_concurrency(
-                                "reactor.wait",
-                                clock_var,
-                                "stalled",
-                                0,
-                                Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                            );
-                            return Err(trap(
-                                "reactor_stalled",
-                                "readiness_wait has no ready arm or scheduled timer that can make progress",
-                            ));
-                        }
-                    };
-                    let previous_now = now.get();
-                    now.set(wait_deadline);
-                    let mut due = Vec::new();
-                    {
-                        let mut scheduled = clock_timers.borrow_mut();
-                        let mut pending = Vec::with_capacity(scheduled.len());
-                        for timer in scheduled.drain(..) {
-                            if timer.deadline <= wait_deadline {
-                                due.push(timer);
-                            } else {
-                                pending.push(timer);
-                            }
-                        }
-                        *scheduled = pending;
-                    }
-                    due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                    for timer in &due {
-                        if timer.cancelled.get() {
-                            continue;
-                        }
-                        let decision = if timer.signaled.replace(true) {
-                            "already_signaled"
-                        } else {
-                            "signaled"
-                        };
-                        self.record_concurrency(
-                            "timer.fire",
-                            &timer.token_id.to_string(),
-                            decision,
-                            timer.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                    }
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "advanced",
-                        wait_deadline - previous_now,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    winner = sources.iter().position(readiness_source_is_ready);
-                    if arm_deadline_selected && winner.is_none() {
-                        return Err(trap(
-                            "reactor_stalled",
-                            format!("{name} advanced without making an arm ready"),
-                        ));
-                    }
-                }
-
-                let Some(winner) = winner else {
-                    let Some((delay, _)) = timeout else {
-                        return Err(trap(
-                            "reactor_stalled",
-                            "readiness_wait advanced without making an arm ready",
-                        ));
-                    };
-                    self.record_concurrency(
-                        "readiness.wait_timeout",
-                        clock_var,
-                        "timed_out",
-                        delay,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    return Ok(Some(option_none()));
-                };
-                match &sources[winner] {
-                    ReadinessSource::Token {
-                        id, timer_queue, ..
-                    } => {
-                        if let Some(queue) = timer_queue {
-                            queue.borrow_mut().retain(|timer| timer.token_id != *id);
-                        }
-                    }
-                    ReadinessSource::Task { ready, waiting, .. } => {
-                        ready.set(true);
-                        if let Some(WakeRegistration {
-                            token_id,
-                            timer_queue: Some(queue),
-                            ..
-                        }) = waiting
-                        {
-                            queue
-                                .borrow_mut()
-                                .retain(|timer| timer.token_id != *token_id);
-                        }
-                    }
-                    ReadinessSource::Channel { .. }
-                    | ReadinessSource::ChannelSend { .. }
-                    | ReadinessSource::FileRead { .. }
-                    | ReadinessSource::FileCreate { .. } => {}
-                }
-                for (index, source) in sources.iter().enumerate() {
-                    if index == winner {
-                        continue;
-                    }
-                    if let ReadinessSource::Token {
-                        id,
-                        cancelled,
-                        timer_queue,
-                        ..
-                    } = source
-                    {
-                        cancelled.set(true);
-                        if let Some(queue) = timer_queue {
-                            queue.borrow_mut().retain(|timer| timer.token_id != *id);
-                        }
-                        self.record_concurrency(
-                            "wake_token.cancel",
-                            &id.to_string(),
-                            "readiness_loser",
-                            index,
-                            Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                        );
-                    }
-                }
-                self.record_concurrency(
-                    if has_timeout {
-                        "readiness.wait_timeout"
-                    } else {
-                        "readiness.wait"
-                    },
-                    readiness_source_target(&sources[winner]),
-                    "selected",
-                    winner,
-                    Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                );
-                if has_timeout {
-                    Ok(Some(Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "Some".to_string(),
-                        value: Some(Box::new(Value::Int(winner as i64))),
-                    }))
-                } else {
-                    Ok(Some(Value::Int(winner as i64)))
-                }
-            }
-            "wake_token_wait" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "wake_token_wait expects an async-clock variable",
-                    ));
-                };
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("wake_token_wait target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                };
-                let value = self.eval_expr(&args[1], env)?;
-                let Value::Array(arms) = value else {
-                    return Err(trap(
-                        "wake_token_wait_type",
-                        "wake_token_wait expects a Vec[WakeToken]",
-                    ));
-                };
-                if arms.is_empty() {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "stalled",
-                        0,
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "reactor_stalled",
-                        "wake_token_wait has no readiness arms",
-                    ));
-                }
-                if arms.len() > MAX_WAKE_TOKEN_SELECT_ARMS {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "capacity_exhausted",
-                        arms.len(),
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "wake_token_wait_capacity",
-                        format!(
-                            "wake_token_wait cannot inspect more than {MAX_WAKE_TOKEN_SELECT_ARMS} arms"
-                        ),
-                    ));
-                }
-                let mut tokens = Vec::with_capacity(arms.len());
-                let mut ids = BTreeSet::new();
-                for arm in arms {
-                    let Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        waiters,
-                        timer_queue,
-                    } = arm
-                    else {
-                        return Err(trap(
-                            "wake_token_wait_type",
-                            "wake_token_wait expects every arm to be a WakeToken",
-                        ));
-                    };
-                    if !ids.insert(id) {
-                        return Err(trap(
-                            "wake_token_wait_duplicate",
-                            format!("wake_token_wait contains duplicate token {id}"),
-                        ));
-                    }
-                    if cancelled.get() {
-                        return Err(trap(
-                            "wake_token_wait_cancelled",
-                            format!("wake_token_wait arm {id} is already cancelled"),
-                        ));
-                    }
-                    if waiters.get() != 0 {
-                        return Err(trap(
-                            "wake_token_wait_waiters",
-                            format!(
-                                "wake_token_wait arm {id} already has {} parked waiter(s)",
-                                waiters.get()
-                            ),
-                        ));
-                    }
-                    if let Some(queue) = &timer_queue {
-                        if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                            return Err(trap(
-                                "wake_token_wait_clock",
-                                format!(
-                                    "wake_token_wait timer arm {id} belongs to a different async clock"
-                                ),
-                            ));
-                        }
-                    }
-                    tokens.push((id, signaled, cancelled, timer_queue));
-                }
-
-                let mut winner = tokens.iter().position(|(_, signaled, _, _)| signaled.get());
-                if winner.is_some() {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "ready",
-                        0,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                } else {
-                    let next_deadline = clock_timers
-                        .borrow()
-                        .iter()
-                        .filter(|timer| ids.contains(&timer.token_id) && !timer.cancelled.get())
-                        .map(|timer| timer.deadline)
-                        .min();
-                    let Some(next_deadline) = next_deadline else {
-                        self.record_concurrency(
-                            "reactor.wait",
-                            clock_var,
-                            "stalled",
-                            0,
-                            Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                        );
-                        return Err(trap(
-                            "reactor_stalled",
-                            "wake_token_wait has no ready arm or scheduled timer that can make progress",
-                        ));
-                    };
-                    let previous_now = now.get();
-                    now.set(next_deadline);
-                    let mut due = Vec::new();
-                    {
-                        let mut scheduled = clock_timers.borrow_mut();
-                        let mut pending = Vec::with_capacity(scheduled.len());
-                        for timer in scheduled.drain(..) {
-                            if timer.deadline <= next_deadline {
-                                due.push(timer);
-                            } else {
-                                pending.push(timer);
-                            }
-                        }
-                        *scheduled = pending;
-                    }
-                    due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                    for timer in &due {
-                        if timer.cancelled.get() {
-                            continue;
-                        }
-                        let decision = if timer.signaled.replace(true) {
-                            "already_signaled"
-                        } else {
-                            "signaled"
-                        };
-                        self.record_concurrency(
-                            "timer.fire",
-                            &timer.token_id.to_string(),
-                            decision,
-                            timer.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                    }
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "advanced",
-                        next_deadline - previous_now,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    winner = tokens.iter().position(|(_, signaled, _, _)| signaled.get());
-                }
-
-                let Some(winner) = winner else {
-                    return Err(trap(
-                        "reactor_stalled",
-                        "wake_token_wait advanced without making an arm ready",
-                    ));
-                };
-                let winner_id = tokens[winner].0;
-                if let Some(queue) = &tokens[winner].3 {
-                    queue
-                        .borrow_mut()
-                        .retain(|timer| timer.token_id != winner_id);
-                }
-                for (index, (id, _, cancelled, timer_queue)) in tokens.iter().enumerate() {
-                    if index == winner {
-                        continue;
-                    }
-                    cancelled.set(true);
-                    if let Some(queue) = timer_queue {
-                        queue.borrow_mut().retain(|timer| timer.token_id != *id);
-                    }
-                    self.record_concurrency(
-                        "wake_token.cancel",
-                        &id.to_string(),
-                        "wait_loser",
-                        index,
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                }
-                self.record_concurrency(
-                    "wake_token.wait",
-                    &winner_id.to_string(),
-                    "selected",
-                    winner,
-                    Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                );
-                Ok(Some(Value::Int(winner as i64)))
-            }
-            "task_spawn" | "task_spawn_parked" => {
-                expect_arity(name, args, 2)?;
-                let callable = self.eval_expr(&args[0], env)?;
-                if !matches!(callable, Value::Function(_) | Value::Closure { .. }) {
-                    return Err(trap(
-                        "task_not_callable",
-                        format!("{name} expects a one-argument function value"),
-                    ));
-                }
-                let input = self.eval_expr(&args[1], env)?;
-                let target = match &callable {
-                    Value::Function(name) => name.as_str(),
-                    Value::Closure { .. } => "closure",
-                    _ => unreachable!("task callable was validated"),
-                };
-                let (operation, decision, state) = if name == "task_spawn" {
-                    ("task.spawn", "pending", TaskState::Pending)
-                } else {
-                    ("task.spawn_parked", "parked", TaskState::Parked)
-                };
-                self.record_concurrency(operation, target, decision, 1, None);
-                Ok(Some(Value::Task {
-                    ready: std::rc::Rc::new(std::cell::Cell::new(matches!(
-                        state,
-                        TaskState::Pending
-                    ))),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    state,
-                    callable: Box::new(callable),
-                    input: Box::new(input),
-                    continuations: Vec::new(),
-                }))
-            }
-            "task_spawn_on" => {
-                expect_arity(name, args, 3)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "wake_token_target",
-                        "task_spawn_on expects a wake-token variable",
-                    ));
-                };
-                match env.get(var) {
-                    Some(Value::WakeToken { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_spawn_on target '{var}' is not a wake token"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown wake token '{var}'"),
-                        ));
-                    }
-                }
-                let callable = self.eval_expr(&args[1], env)?;
-                if !matches!(callable, Value::Function(_) | Value::Closure { .. }) {
-                    return Err(trap(
-                        "task_not_callable",
-                        "task_spawn_on expects a one-argument function value",
-                    ));
-                }
-                let input = self.eval_expr(&args[2], env)?;
-                let (id, signaled, cancelled, waiters, timer_queue) = match env.get(var) {
-                    Some(Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        waiters,
-                        timer_queue,
-                    }) => (
-                        *id,
-                        signaled.clone(),
-                        cancelled.clone(),
-                        waiters.clone(),
-                        timer_queue.clone(),
-                    ),
-                    _ => {
-                        unreachable!("wake-token binding changed type while evaluating task values")
-                    }
-                };
-                if cancelled.get() {
-                    return Err(trap(
-                        "wake_token_cancelled",
-                        format!("task_spawn_on target '{var}' is cancelled"),
-                    ));
-                }
-                let (state, decision, waiter_count) = if signaled.get() {
-                    (TaskState::Pending, "ready", waiters.get())
-                } else {
-                    let waiter_count = waiters.get();
-                    if waiter_count >= MAX_WAKE_TOKEN_WAITERS {
-                        self.record_concurrency(
-                            "task.spawn_on",
-                            var,
-                            "capacity_exhausted",
-                            waiter_count,
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                        return Err(trap(
-                            "wake_token_capacity",
-                            format!(
-                                "wake token '{var}' cannot register more than {MAX_WAKE_TOKEN_WAITERS} waiters"
-                            ),
-                        ));
-                    }
-                    let waiter_count = waiter_count + 1;
-                    waiters.set(waiter_count);
-                    (
-                        TaskState::Waiting(WakeRegistration {
-                            token_id: id,
-                            signaled,
-                            waiters,
-                            timer_queue,
-                        }),
-                        "parked",
-                        waiter_count,
-                    )
-                };
-                self.record_concurrency(
-                    "task.spawn_on",
-                    var,
-                    decision,
-                    waiter_count,
-                    Some(MAX_WAKE_TOKEN_WAITERS),
-                );
-                Ok(Some(Value::Task {
-                    ready: std::rc::Rc::new(std::cell::Cell::new(matches!(
-                        state,
-                        TaskState::Pending
-                    ))),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    state,
-                    callable: Box::new(callable),
-                    input: Box::new(input),
-                    continuations: Vec::new(),
-                }))
-            }
-            "task_then" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_then expects a task-handle variable",
-                    ));
-                };
-                match env.get(var) {
-                    Some(Value::Task {
-                        state: TaskState::Parked | TaskState::Waiting(_) | TaskState::Pending,
-                        ..
-                    }) => {}
-                    Some(Value::Task { .. }) => {
-                        return Err(trap(
-                            "task_already_consumed",
-                            format!("task '{var}' was already awaited, cancelled, or chained"),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_then target '{var}' is not a task"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task handle '{var}'"),
-                        ));
-                    }
-                }
-                let continuation = self.eval_expr(&args[1], env)?;
-                if !matches!(continuation, Value::Function(_) | Value::Closure { .. }) {
-                    return Err(trap(
-                        "task_not_callable",
-                        "task_then expects a one-argument continuation",
-                    ));
-                }
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    mut continuations,
-                } = task
-                else {
-                    return Err(trap(
-                        "type_error",
-                        format!("task_then target '{var}' is not a task"),
-                    ));
-                };
-                if !matches!(
-                    state,
-                    TaskState::Parked | TaskState::Waiting(_) | TaskState::Pending
-                ) {
-                    return Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was closed while evaluating its continuation"),
-                    ));
-                }
-                if continuations.len() >= MAX_TASK_CONTINUATIONS {
-                    self.record_concurrency(
-                        "task.then",
-                        var,
-                        "capacity_exhausted",
-                        continuations.len(),
-                        Some(MAX_TASK_CONTINUATIONS),
-                    );
-                    return Err(trap(
-                        "task_continuation_capacity",
-                        format!(
-                            "task '{var}' cannot contain more than {MAX_TASK_CONTINUATIONS} continuations"
-                        ),
-                    ));
-                }
-                open.set(false);
-                env.insert(
-                    var.clone(),
-                    Value::Task {
-                        state: TaskState::Consumed,
-                        ready: ready.clone(),
-                        open,
-                        callable: callable.clone(),
-                        input: input.clone(),
-                        continuations: continuations.clone(),
-                    },
-                );
-                continuations.push(continuation);
-                let depth = continuations.len();
-                self.record_concurrency(
-                    "task.then",
-                    var,
-                    "chained",
-                    depth,
-                    Some(MAX_TASK_CONTINUATIONS),
-                );
-                Ok(Some(Value::Task {
-                    state,
-                    ready: std::rc::Rc::new(std::cell::Cell::new(ready.get())),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    callable,
-                    input,
-                    continuations,
-                }))
-            }
-            "task_wait_on" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_wait_on expects a task-handle variable",
-                    ));
-                };
-                let Expr::Var(token_var) = &args[1] else {
-                    return Err(trap(
-                        "wake_token_target",
-                        "task_wait_on expects a wake-token variable",
-                    ));
-                };
-                let (token_id, signaled, cancelled, waiters, timer_queue) = match env.get(token_var)
-                {
-                    Some(Value::WakeToken {
-                        id,
-                        signaled,
-                        cancelled,
-                        waiters,
-                        timer_queue,
-                    }) => (
-                        *id,
-                        signaled.clone(),
-                        cancelled.clone(),
-                        waiters.clone(),
-                        timer_queue.clone(),
-                    ),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_wait_on target '{token_var}' is not a wake token"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown wake token '{token_var}'"),
-                        ));
-                    }
-                };
-                if cancelled.get() {
-                    return Err(trap(
-                        "wake_token_cancelled",
-                        format!("task_wait_on target '{token_var}' is cancelled"),
-                    ));
-                }
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    continuations,
-                } = task
-                else {
-                    return Err(trap(
-                        "type_error",
-                        format!("task_wait_on target '{var}' is not a task"),
-                    ));
-                };
-                if !matches!(
-                    state,
-                    TaskState::Parked | TaskState::Waiting(_) | TaskState::Pending
-                ) {
-                    return Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was already awaited, cancelled, or rebound"),
-                    ));
-                }
-                let reuses_registration = matches!(
-                    &state,
-                    TaskState::Waiting(registration) if registration.token_id == token_id
-                );
-                let available_waiters = waiters
-                    .get()
-                    .saturating_sub(usize::from(reuses_registration));
-                if !signaled.get() && available_waiters >= MAX_WAKE_TOKEN_WAITERS {
-                    self.record_concurrency(
-                        "task.wait_on",
-                        &format!("{var}@{token_var}"),
-                        "capacity_exhausted",
-                        waiters.get(),
-                        Some(MAX_WAKE_TOKEN_WAITERS),
-                    );
-                    return Err(trap(
-                        "wake_token_capacity",
-                        format!(
-                            "wake token '{token_var}' cannot register more than {MAX_WAKE_TOKEN_WAITERS} waiters"
-                        ),
-                    ));
-                }
-                if let TaskState::Waiting(registration) = &state {
-                    release_wake_registration(registration);
-                }
-                ready.set(false);
-                open.set(false);
-                env.insert(
-                    var.clone(),
-                    Value::Task {
-                        state: TaskState::Consumed,
-                        ready,
-                        open,
-                        callable: callable.clone(),
-                        input: input.clone(),
-                        continuations: continuations.clone(),
-                    },
-                );
-                let (state, decision, waiter_count) = if signaled.get() {
-                    (TaskState::Pending, "ready", waiters.get())
-                } else {
-                    let waiter_count = waiters.get() + 1;
-                    waiters.set(waiter_count);
-                    (
-                        TaskState::Waiting(WakeRegistration {
-                            token_id,
-                            signaled,
-                            waiters,
-                            timer_queue,
-                        }),
-                        "parked",
-                        waiter_count,
-                    )
-                };
-                self.record_concurrency(
-                    "task.wait_on",
-                    &format!("{var}@{token_var}"),
-                    decision,
-                    waiter_count,
-                    Some(MAX_WAKE_TOKEN_WAITERS),
-                );
-                Ok(Some(Value::Task {
-                    ready: std::rc::Rc::new(std::cell::Cell::new(matches!(
-                        state,
-                        TaskState::Pending
-                    ))),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    state,
-                    callable,
-                    input,
-                    continuations,
-                }))
-            }
-            "task_wake" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_wake expects a task-handle variable",
-                    ));
-                };
-                let (decision, woke) = match env.get_mut(var) {
-                    Some(Value::Task { state, ready, .. })
-                        if matches!(state, TaskState::Parked | TaskState::Waiting(_)) =>
-                    {
-                        if let TaskState::Waiting(registration) = state {
-                            release_wake_registration(registration);
-                        }
-                        *state = TaskState::Pending;
-                        ready.set(true);
-                        ("woken", true)
-                    }
-                    Some(Value::Task {
-                        state: TaskState::Pending,
-                        ..
-                    }) => ("already_ready", false),
-                    Some(Value::Task { .. }) => ("already_closed", false),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_wake target '{var}' is not a task"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task handle '{var}'"),
-                        ));
-                    }
-                };
-                self.record_concurrency("task.wake", var, decision, usize::from(woke), None);
-                Ok(Some(Value::Bool(woke)))
-            }
-            "task_await" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_await expects a task-handle variable",
-                    ));
-                };
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    mut state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    continuations,
-                } = task
-                else {
-                    return Err(trap(
-                        "type_error",
-                        format!("task_await target '{var}' is not a task"),
-                    ));
-                };
-                if let TaskState::Waiting(registration) = &state {
-                    if !registration.signaled.get() {
-                        return Err(trap(
-                            "task_waiting",
-                            format!(
-                                "task '{var}' is waiting for wake token {} to be signaled",
-                                registration.token_id
-                            ),
-                        ));
-                    }
-                    release_wake_registration(registration);
-                    self.record_concurrency(
-                        "task.wake_event",
-                        var,
-                        "woken",
-                        registration.waiters.get(),
-                        Some(MAX_WAKE_TOKEN_WAITERS),
-                    );
-                    state = TaskState::Pending;
-                    ready.set(true);
-                }
-                match state {
-                    TaskState::Parked => Err(trap(
-                        "task_parked",
-                        format!("task '{var}' must be woken before it can run"),
-                    )),
-                    TaskState::Cancelled => Err(trap(
-                        "task_cancelled",
-                        format!("task '{var}' was cancelled before it ran"),
-                    )),
-                    TaskState::Consumed => Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was already awaited or cancelled"),
-                    )),
-                    TaskState::Pending => {
-                        ready.set(false);
-                        open.set(false);
-                        env.insert(
-                            var.clone(),
-                            Value::Task {
-                                state: TaskState::Consumed,
-                                ready: ready.clone(),
-                                open: open.clone(),
-                                callable: callable.clone(),
-                                input: input.clone(),
-                                continuations: continuations.clone(),
-                            },
-                        );
-                        let result = self.execute_task_chain(*callable, *input, continuations, var);
-                        self.record_concurrency(
-                            "task.await",
-                            var,
-                            if result.is_ok() { "completed" } else { "error" },
-                            usize::from(result.is_ok()),
-                            None,
-                        );
-                        Ok(Some(result?))
-                    }
-                    TaskState::Waiting(_) => {
-                        unreachable!("waiting task state was resolved before execution")
-                    }
-                }
-            }
-            "task_poll" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_poll expects a task-handle variable",
-                    ));
-                };
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    mut state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    continuations,
-                } = task
-                else {
-                    return Err(trap(
-                        "type_error",
-                        format!("task_poll target '{var}' is not a task"),
-                    ));
-                };
-                if let TaskState::Waiting(registration) = &state {
-                    if !registration.signaled.get() {
-                        self.record_concurrency(
-                            "task.poll",
-                            var,
-                            "waiting",
-                            registration.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                        return Ok(Some(option_none()));
-                    }
-                    release_wake_registration(registration);
-                    self.record_concurrency(
-                        "task.wake_event",
-                        var,
-                        "woken",
-                        registration.waiters.get(),
-                        Some(MAX_WAKE_TOKEN_WAITERS),
-                    );
-                    state = TaskState::Pending;
-                    ready.set(true);
-                }
-                match state {
-                    TaskState::Parked => {
-                        self.record_concurrency("task.poll", var, "parked", 0, None);
-                        Ok(Some(option_none()))
-                    }
-                    TaskState::Cancelled => Err(trap(
-                        "task_cancelled",
-                        format!("task '{var}' was cancelled before it ran"),
-                    )),
-                    TaskState::Consumed => Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was already completed or cancelled"),
-                    )),
-                    TaskState::Pending => {
-                        ready.set(false);
-                        open.set(false);
-                        env.insert(
-                            var.clone(),
-                            Value::Task {
-                                state: TaskState::Consumed,
-                                ready: ready.clone(),
-                                open: open.clone(),
-                                callable: callable.clone(),
-                                input: input.clone(),
-                                continuations: continuations.clone(),
-                            },
-                        );
-                        let result = self.execute_task_chain(*callable, *input, continuations, var);
-                        self.record_concurrency(
-                            "task.poll",
-                            var,
-                            if result.is_ok() { "completed" } else { "error" },
-                            usize::from(result.is_ok()),
-                            None,
-                        );
-                        Ok(Some(Value::Variant {
-                            enum_name: "Option".to_string(),
-                            variant: "Some".to_string(),
-                            value: Some(Box::new(result?)),
-                        }))
-                    }
-                    TaskState::Waiting(_) => {
-                        unreachable!("waiting task state was resolved before polling")
-                    }
-                }
-            }
-            "task_wait" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "task_wait expects an async-clock variable",
-                    ));
-                };
-                let Expr::Var(var) = &args[1] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_wait expects a task-handle variable",
-                    ));
-                };
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_wait target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                };
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    mut state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    continuations,
-                } = task
-                else {
-                    return Err(trap(
-                        "type_error",
-                        format!("task_wait target '{var}' is not a task"),
-                    ));
-                };
-                let mut reactor_wait_recorded = false;
-                if let TaskState::Waiting(registration) = &state {
-                    if let Some(queue) = &registration.timer_queue {
-                        if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                            return Err(trap(
-                                "task_wait_clock",
-                                format!(
-                                    "task '{var}' timer source {} belongs to a different async clock",
-                                    registration.token_id
-                                ),
-                            ));
-                        }
-                    }
-                    if !registration.signaled.get() {
-                        let next_deadline = registration.timer_queue.as_ref().and_then(|queue| {
-                            queue
-                                .borrow()
-                                .iter()
-                                .filter(|timer| {
-                                    timer.token_id == registration.token_id
-                                        && !timer.cancelled.get()
-                                })
-                                .map(|timer| timer.deadline)
-                                .min()
-                        });
-                        let Some(next_deadline) = next_deadline else {
-                            self.record_concurrency(
-                                "reactor.wait",
-                                clock_var,
-                                "stalled",
-                                0,
-                                Some(MAX_CLOCK_TICK),
-                            );
-                            self.record_concurrency("task.wait", var, "stalled", 0, None);
-                            return Err(trap(
-                                "reactor_stalled",
-                                format!(
-                                    "task '{var}' has no ready or scheduled timer source that can make progress"
-                                ),
-                            ));
-                        };
-                        let previous_now = now.get();
-                        now.set(next_deadline);
-                        let mut due = Vec::new();
-                        {
-                            let mut scheduled = clock_timers.borrow_mut();
-                            let mut pending = Vec::with_capacity(scheduled.len());
-                            for timer in scheduled.drain(..) {
-                                if timer.deadline <= next_deadline {
-                                    due.push(timer);
-                                } else {
-                                    pending.push(timer);
-                                }
-                            }
-                            *scheduled = pending;
-                        }
-                        due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                        for timer in &due {
-                            if timer.cancelled.get() {
-                                continue;
-                            }
-                            let decision = if timer.signaled.replace(true) {
-                                "already_signaled"
-                            } else {
-                                "signaled"
-                            };
-                            self.record_concurrency(
-                                "timer.fire",
-                                &timer.token_id.to_string(),
-                                decision,
-                                timer.waiters.get(),
-                                Some(MAX_WAKE_TOKEN_WAITERS),
-                            );
-                        }
-                        self.record_concurrency(
-                            "reactor.wait",
-                            clock_var,
-                            "advanced",
-                            next_deadline - previous_now,
-                            Some(MAX_CLOCK_TICK),
-                        );
-                        reactor_wait_recorded = true;
-                    } else {
-                        self.record_concurrency(
-                            "reactor.wait",
-                            clock_var,
-                            "ready",
-                            0,
-                            Some(MAX_CLOCK_TICK),
-                        );
-                        reactor_wait_recorded = true;
-                    }
-                    if !registration.signaled.get() {
-                        return Err(trap(
-                            "reactor_stalled",
-                            format!("task_wait advanced without making task '{var}' ready"),
-                        ));
-                    }
-                    if let Some(queue) = &registration.timer_queue {
-                        queue
-                            .borrow_mut()
-                            .retain(|timer| timer.token_id != registration.token_id);
-                    }
-                    release_wake_registration(registration);
-                    self.record_concurrency(
-                        "task.wake_event",
-                        var,
-                        "woken",
-                        registration.waiters.get(),
-                        Some(MAX_WAKE_TOKEN_WAITERS),
-                    );
-                    state = TaskState::Pending;
-                    ready.set(true);
-                }
-                match state {
-                    TaskState::Parked => {
-                        self.record_concurrency(
-                            "reactor.wait",
-                            clock_var,
-                            "stalled",
-                            0,
-                            Some(MAX_CLOCK_TICK),
-                        );
-                        self.record_concurrency("task.wait", var, "stalled", 0, None);
-                        Err(trap(
-                            "reactor_stalled",
-                            format!("task '{var}' is parked without a represented wake source"),
-                        ))
-                    }
-                    TaskState::Cancelled => Err(trap(
-                        "task_cancelled",
-                        format!("task '{var}' was cancelled before it ran"),
-                    )),
-                    TaskState::Consumed => Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was already completed or cancelled"),
-                    )),
-                    TaskState::Pending => {
-                        if !reactor_wait_recorded {
-                            self.record_concurrency(
-                                "reactor.wait",
-                                clock_var,
-                                "ready",
-                                0,
-                                Some(MAX_CLOCK_TICK),
-                            );
-                        }
-                        ready.set(false);
-                        open.set(false);
-                        env.insert(
-                            var.clone(),
-                            Value::Task {
-                                state: TaskState::Consumed,
-                                ready: ready.clone(),
-                                open: open.clone(),
-                                callable: callable.clone(),
-                                input: input.clone(),
-                                continuations: continuations.clone(),
-                            },
-                        );
-                        let result = self.execute_task_chain(*callable, *input, continuations, var);
-                        self.record_concurrency(
-                            "task.wait",
-                            var,
-                            if result.is_ok() { "completed" } else { "error" },
-                            usize::from(result.is_ok()),
-                            None,
-                        );
-                        Ok(Some(result?))
-                    }
-                    TaskState::Waiting(_) => {
-                        unreachable!("waiting task state was resolved before blocking wait")
-                    }
-                }
-            }
-            "task_timeout" => {
-                expect_arity(name, args, 3)?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "task_timeout expects an async-clock variable",
-                    ));
-                };
-                let Expr::Var(var) = &args[1] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_timeout expects a task-handle variable",
-                    ));
-                };
-                match env.get(clock_var) {
-                    Some(Value::AsyncClock { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_timeout target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                }
-                match env.get(var) {
-                    Some(Value::Task { .. }) => {}
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_timeout target '{var}' is not a task"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task handle '{var}'"),
-                        ));
-                    }
-                }
-                let delay = self.eval_expr(&args[2], env)?.as_i64()?;
-                let delay = usize::try_from(delay)
-                    .ok()
-                    .filter(|delay| *delay <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "task_timeout_range",
-                            format!("task timeout must be between 0 and {MAX_CLOCK_TICK} ticks"),
-                        )
-                    })?;
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    _ => unreachable!("async-clock binding changed type while evaluating timeout"),
-                };
-                let timeout_deadline = now
-                    .get()
-                    .checked_add(delay)
-                    .filter(|tick| *tick <= MAX_CLOCK_TICK)
-                    .ok_or_else(|| {
-                        trap(
-                            "clock_range",
-                            format!("task timeout cannot exceed logical tick {MAX_CLOCK_TICK}"),
-                        )
-                    })?;
-                let task = env.get(var).cloned().ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown task handle '{var}'"))
-                })?;
-                let Value::Task {
-                    mut state,
-                    ready,
-                    open,
-                    callable,
-                    input,
-                    continuations,
-                } = task
-                else {
-                    unreachable!("task binding changed type while evaluating timeout")
-                };
-                if !open.get() || matches!(state, TaskState::Cancelled | TaskState::Consumed) {
-                    return Err(trap(
-                        "task_already_consumed",
-                        format!("task '{var}' was already completed or cancelled"),
-                    ));
-                }
-                if let TaskState::Waiting(registration) = &state {
-                    if let Some(queue) = &registration.timer_queue {
-                        if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                            return Err(trap(
-                                "task_timeout_clock",
-                                format!(
-                                    "task '{var}' timer source {} belongs to a different async clock",
-                                    registration.token_id
-                                ),
-                            ));
-                        }
-                    }
-                }
-
-                let mut task_won = matches!(state, TaskState::Pending)
-                    || matches!(
-                        &state,
-                        TaskState::Waiting(registration) if registration.signaled.get()
-                    );
-                if task_won {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "ready",
-                        0,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                } else {
-                    let task_deadline = match &state {
-                        TaskState::Waiting(registration) if registration.timer_queue.is_some() => {
-                            clock_timers
-                                .borrow()
-                                .iter()
-                                .filter(|timer| {
-                                    timer.token_id == registration.token_id
-                                        && !timer.cancelled.get()
-                                })
-                                .map(|timer| timer.deadline)
-                                .min()
-                        }
-                        _ => None,
-                    };
-                    let task_deadline =
-                        task_deadline.filter(|deadline| *deadline <= timeout_deadline);
-                    let wait_deadline = task_deadline.unwrap_or(timeout_deadline);
-                    let previous_now = now.get();
-                    now.set(wait_deadline);
-                    let mut due = Vec::new();
-                    {
-                        let mut scheduled = clock_timers.borrow_mut();
-                        let mut pending = Vec::with_capacity(scheduled.len());
-                        for timer in scheduled.drain(..) {
-                            if timer.deadline <= wait_deadline {
-                                due.push(timer);
-                            } else {
-                                pending.push(timer);
-                            }
-                        }
-                        *scheduled = pending;
-                    }
-                    due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                    for timer in &due {
-                        if timer.cancelled.get() {
-                            continue;
-                        }
-                        let decision = if timer.signaled.replace(true) {
-                            "already_signaled"
-                        } else {
-                            "signaled"
-                        };
-                        self.record_concurrency(
-                            "timer.fire",
-                            &timer.token_id.to_string(),
-                            decision,
-                            timer.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                    }
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "advanced",
-                        wait_deadline - previous_now,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    task_won = task_deadline.is_some()
-                        && matches!(
-                            &state,
-                            TaskState::Waiting(registration) if registration.signaled.get()
-                        );
-                    if task_deadline.is_some() && !task_won {
-                        return Err(trap(
-                            "reactor_stalled",
-                            format!("task_timeout advanced without making task '{var}' ready"),
-                        ));
-                    }
-                }
-
-                if task_won {
-                    if let TaskState::Waiting(registration) = &state {
-                        if let Some(queue) = &registration.timer_queue {
-                            queue
-                                .borrow_mut()
-                                .retain(|timer| timer.token_id != registration.token_id);
-                        }
-                        release_wake_registration(registration);
-                        self.record_concurrency(
-                            "task.wake_event",
-                            var,
-                            "woken",
-                            registration.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                        state = TaskState::Pending;
-                        ready.set(true);
-                    }
-                    debug_assert_eq!(state, TaskState::Pending);
-                    ready.set(false);
-                    open.set(false);
-                    env.insert(
-                        var.clone(),
-                        Value::Task {
-                            state: TaskState::Consumed,
-                            ready: ready.clone(),
-                            open: open.clone(),
-                            callable: callable.clone(),
-                            input: input.clone(),
-                            continuations: continuations.clone(),
-                        },
-                    );
-                    let result = self.execute_task_chain(*callable, *input, continuations, var);
-                    self.record_concurrency(
-                        "task.timeout",
-                        var,
-                        if result.is_ok() { "completed" } else { "error" },
-                        delay,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    Ok(Some(Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "Some".to_string(),
-                        value: Some(Box::new(result?)),
-                    }))
-                } else {
-                    if let TaskState::Waiting(registration) = &state {
-                        release_wake_registration(registration);
-                    }
-                    ready.set(false);
-                    open.set(false);
-                    env.insert(
-                        var.clone(),
-                        Value::Task {
-                            state: TaskState::Cancelled,
-                            ready,
-                            open,
-                            callable,
-                            input,
-                            continuations,
-                        },
-                    );
-                    self.record_concurrency("task.cancel", var, "timeout", 0, None);
-                    self.record_concurrency(
-                        "task.timeout",
-                        var,
-                        "timed_out",
-                        delay,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    Ok(Some(option_none()))
-                }
-            }
-            "task_race" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(clock_var) = &args[0] else {
-                    return Err(trap(
-                        "clock_target",
-                        "task_race expects an async-clock variable",
-                    ));
-                };
-                let Expr::Var(tasks_var) = &args[1] else {
-                    return Err(trap(
-                        "task_race_target",
-                        "task_race expects a task-vector variable",
-                    ));
-                };
-                let (now, clock_timers) = match env.get(clock_var) {
-                    Some(Value::AsyncClock { now, timers, .. }) => (now.clone(), timers.clone()),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_race target '{clock_var}' is not an async clock"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown async clock '{clock_var}'"),
-                        ));
-                    }
-                };
-                let tasks = env.get(tasks_var).cloned().ok_or_else(|| {
-                    trap(
-                        "unknown_symbol",
-                        format!("unknown task vector '{tasks_var}'"),
-                    )
-                })?;
-                let Value::Array(tasks) = tasks else {
-                    return Err(trap(
-                        "task_race_type",
-                        format!("task_race target '{tasks_var}' is not a task vector"),
-                    ));
-                };
-                if tasks.is_empty() {
-                    self.record_concurrency(
-                        "task.race",
-                        tasks_var,
-                        "empty",
-                        0,
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "task_race_empty",
-                        "task_race requires at least one task",
-                    ));
-                }
-                if tasks.len() > MAX_WAKE_TOKEN_SELECT_ARMS {
-                    self.record_concurrency(
-                        "task.race",
-                        tasks_var,
-                        "capacity_exhausted",
-                        tasks.len(),
-                        Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                    );
-                    return Err(trap(
-                        "task_race_capacity",
-                        format!(
-                            "task_race cannot inspect more than {MAX_WAKE_TOKEN_SELECT_ARMS} tasks"
-                        ),
-                    ));
-                }
-
-                let mut identities = Vec::with_capacity(tasks.len());
-                for (index, task) in tasks.iter().enumerate() {
-                    let Value::Task { state, open, .. } = task else {
-                        return Err(trap(
-                            "task_race_type",
-                            format!("task_race input {index} is not a task"),
-                        ));
-                    };
-                    if !open.get() || matches!(state, TaskState::Cancelled | TaskState::Consumed) {
-                        return Err(trap(
-                            "task_race_closed",
-                            format!("task_race input {index} is already closed"),
-                        ));
-                    }
-                    if identities
-                        .iter()
-                        .any(|identity| std::rc::Rc::ptr_eq(identity, open))
-                    {
-                        return Err(trap(
-                            "task_race_duplicate",
-                            format!("task_race input {index} duplicates an earlier task"),
-                        ));
-                    }
-                    identities.push(open.clone());
-                    if let TaskState::Waiting(registration) = state {
-                        if let Some(queue) = &registration.timer_queue {
-                            if !std::rc::Rc::ptr_eq(queue, &clock_timers) {
-                                return Err(trap(
-                                    "task_race_clock",
-                                    format!(
-                                        "task_race input {index} timer source {} belongs to a different async clock",
-                                        registration.token_id
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                let task_is_ready = |task: &Value| match task {
-                    Value::Task {
-                        state: TaskState::Pending,
-                        ..
-                    } => true,
-                    Value::Task {
-                        state: TaskState::Waiting(registration),
-                        ..
-                    } => registration.signaled.get(),
-                    _ => false,
-                };
-                let mut winner = tasks.iter().position(task_is_ready);
-                if winner.is_some() {
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "ready",
-                        0,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                } else {
-                    let timer_ids = tasks
-                        .iter()
-                        .filter_map(|task| match task {
-                            Value::Task {
-                                state: TaskState::Waiting(registration),
-                                ..
-                            } if !registration.signaled.get()
-                                && registration.timer_queue.is_some() =>
-                            {
-                                Some(registration.token_id)
-                            }
-                            _ => None,
-                        })
-                        .collect::<BTreeSet<_>>();
-                    let next_deadline = clock_timers
-                        .borrow()
-                        .iter()
-                        .filter(|timer| {
-                            timer_ids.contains(&timer.token_id) && !timer.cancelled.get()
-                        })
-                        .map(|timer| timer.deadline)
-                        .min();
-                    let Some(next_deadline) = next_deadline else {
-                        self.record_concurrency(
-                            "reactor.wait",
-                            clock_var,
-                            "stalled",
-                            0,
-                            Some(MAX_CLOCK_TICK),
-                        );
-                        self.record_concurrency(
-                            "task.race",
-                            tasks_var,
-                            "stalled",
-                            0,
-                            Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                        );
-                        return Err(trap(
-                            "reactor_stalled",
-                            "task_race has no ready task or scheduled timer that can make progress",
-                        ));
-                    };
-                    let previous_now = now.get();
-                    now.set(next_deadline);
-                    let mut due = Vec::new();
-                    {
-                        let mut scheduled = clock_timers.borrow_mut();
-                        let mut pending = Vec::with_capacity(scheduled.len());
-                        for timer in scheduled.drain(..) {
-                            if timer.deadline <= next_deadline {
-                                due.push(timer);
-                            } else {
-                                pending.push(timer);
-                            }
-                        }
-                        *scheduled = pending;
-                    }
-                    due.sort_by_key(|timer| (timer.deadline, timer.sequence));
-                    for timer in &due {
-                        if timer.cancelled.get() {
-                            continue;
-                        }
-                        let decision = if timer.signaled.replace(true) {
-                            "already_signaled"
-                        } else {
-                            "signaled"
-                        };
-                        self.record_concurrency(
-                            "timer.fire",
-                            &timer.token_id.to_string(),
-                            decision,
-                            timer.waiters.get(),
-                            Some(MAX_WAKE_TOKEN_WAITERS),
-                        );
-                    }
-                    self.record_concurrency(
-                        "reactor.wait",
-                        clock_var,
-                        "advanced",
-                        next_deadline - previous_now,
-                        Some(MAX_CLOCK_TICK),
-                    );
-                    winner = tasks.iter().position(task_is_ready);
-                }
-
-                let Some(winner) = winner else {
-                    return Err(trap(
-                        "reactor_stalled",
-                        "task_race advanced without making a task ready",
-                    ));
-                };
-                let task_count = tasks.len();
-                let mut closed_tasks = Vec::with_capacity(task_count);
-                let mut winner_work = None;
-                for (index, task) in tasks.into_iter().enumerate() {
-                    let Value::Task {
-                        state,
-                        ready,
-                        open,
-                        callable,
-                        input,
-                        continuations,
-                    } = task
-                    else {
-                        unreachable!("task_race inputs were validated before selection")
-                    };
-                    let target = format!("{tasks_var}[{index}]");
-                    if index == winner {
-                        if let TaskState::Waiting(registration) = &state {
-                            if let Some(queue) = &registration.timer_queue {
-                                queue
-                                    .borrow_mut()
-                                    .retain(|timer| timer.token_id != registration.token_id);
-                            }
-                            release_wake_registration(registration);
-                            self.record_concurrency(
-                                "task.wake_event",
-                                &target,
-                                "woken",
-                                registration.waiters.get(),
-                                Some(MAX_WAKE_TOKEN_WAITERS),
-                            );
-                        }
-                        ready.set(false);
-                        open.set(false);
-                        closed_tasks.push(Value::Task {
-                            state: TaskState::Consumed,
-                            ready,
-                            open,
-                            callable: callable.clone(),
-                            input: input.clone(),
-                            continuations: continuations.clone(),
-                        });
-                        winner_work = Some((callable, input, continuations, target));
-                    } else {
-                        if let TaskState::Waiting(registration) = &state {
-                            release_wake_registration(registration);
-                        }
-                        ready.set(false);
-                        open.set(false);
-                        closed_tasks.push(Value::Task {
-                            state: TaskState::Cancelled,
-                            ready,
-                            open,
-                            callable,
-                            input,
-                            continuations,
-                        });
-                        self.record_concurrency(
-                            "task.cancel",
-                            &target,
-                            "race_loser",
-                            index,
-                            Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                        );
-                    }
-                }
-                env.insert(tasks_var.clone(), Value::Array(closed_tasks));
-                let (callable, input, continuations, target) =
-                    winner_work.expect("task_race selected one validated task");
-                let result = self.execute_task_chain(*callable, *input, continuations, &target);
-                self.record_concurrency(
-                    "task.race",
-                    tasks_var,
-                    if result.is_ok() { "completed" } else { "error" },
-                    winner,
-                    Some(MAX_WAKE_TOKEN_SELECT_ARMS),
-                );
-                Ok(Some(result?))
-            }
-            "task_cancel" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_handle_target",
-                        "task_cancel expects a task-handle variable",
-                    ));
-                };
-                let (decision, cancelled) = match env.get_mut(var) {
-                    Some(Value::Task {
-                        state, ready, open, ..
-                    }) if matches!(
-                        state,
-                        TaskState::Parked | TaskState::Waiting(_) | TaskState::Pending
-                    ) =>
-                    {
-                        if let TaskState::Waiting(registration) = state {
-                            release_wake_registration(registration);
-                        }
-                        *state = TaskState::Cancelled;
-                        ready.set(false);
-                        open.set(false);
-                        ("cancelled", true)
-                    }
-                    Some(Value::Task { .. }) => ("already_closed", false),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_cancel target '{var}' is not a task"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task handle '{var}'"),
-                        ));
-                    }
-                };
-                self.record_concurrency("task.cancel", var, decision, usize::from(cancelled), None);
-                Ok(Some(Value::Bool(cancelled)))
-            }
-            "task_group_new" => {
-                expect_arity(name, args, 1)?;
-                let capacity = self.eval_expr(&args[0], env)?.as_i64()?;
-                let capacity = usize::try_from(capacity)
-                    .ok()
-                    .filter(|value| (1..=MAX_TASK_GROUP_TASKS).contains(value))
-                    .ok_or_else(|| {
-                        trap(
-                            "task_group_capacity",
-                            format!(
-                                "task group capacity must be between 1 and {MAX_TASK_GROUP_TASKS}"
-                            ),
-                        )
-                    })?;
-                self.record_concurrency("task_group.new", "", "active", 0, Some(capacity));
-                Ok(Some(Value::TaskGroup {
-                    state: TaskGroupState::Active,
-                    capacity,
-                    tasks: Vec::new(),
-                }))
-            }
-            "task_group_spawn" => {
-                expect_arity(name, args, 3)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_group_target",
-                        "task_group_spawn expects a task-group variable",
-                    ));
-                };
-                let capacity = match env.get(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        capacity,
-                        ..
-                    }) => *capacity,
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!("task group '{var}' was already awaited or cancelled"),
-                        ))
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_group_spawn target '{var}' is not a task group"),
-                        ))
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task group '{var}'"),
-                        ))
-                    }
-                };
-                let callable = self.eval_expr(&args[1], env)?;
-                if !matches!(callable, Value::Function(_) | Value::Closure { .. }) {
-                    return Err(trap(
-                        "task_not_callable",
-                        "task_group_spawn expects a one-argument function value",
-                    ));
-                }
-                let input = self.eval_expr(&args[2], env)?;
-                let (full, child_count) = match env.get(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        capacity,
-                        tasks,
-                    }) => (tasks.len() >= *capacity, tasks.len()),
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!(
-                                "task group '{var}' was awaited or cancelled while evaluating child values"
-                            ),
-                        ));
-                    }
-                    _ => unreachable!(
-                        "task group binding changed type while evaluating child values"
-                    ),
-                };
-                if full {
-                    self.record_concurrency(
-                        "task_group.spawn",
-                        var,
-                        "capacity_exhausted",
-                        child_count,
-                        Some(capacity),
-                    );
-                    return Ok(Some(Value::Bool(false)));
-                }
-                let Some(Value::TaskGroup { tasks, .. }) = env.get_mut(var) else {
-                    unreachable!("task group was validated before evaluating child values")
-                };
-                tasks.push(Value::Task {
-                    state: TaskState::Pending,
-                    ready: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    callable: Box::new(callable),
-                    input: Box::new(input),
-                    continuations: Vec::new(),
-                });
-                let child_count = tasks.len();
-                self.record_concurrency(
-                    "task_group.spawn",
-                    var,
-                    "accepted",
-                    child_count,
-                    Some(capacity),
-                );
-                Ok(Some(Value::Bool(true)))
-            }
-            "task_group_spawn_wait" => {
-                expect_arity(name, args, 3)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_group_target",
-                        "task_group_spawn_wait expects a task-group variable",
-                    ));
-                };
-                let capacity = match env.get(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        capacity,
-                        ..
-                    }) => *capacity,
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!("task group '{var}' was already awaited or cancelled"),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_group_spawn_wait target '{var}' is not a task group"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task group '{var}'"),
-                        ));
-                    }
-                };
-                let callable = self.eval_expr(&args[1], env)?;
-                if !matches!(callable, Value::Function(_) | Value::Closure { .. }) {
-                    return Err(trap(
-                        "task_not_callable",
-                        "task_group_spawn_wait expects a one-argument function value",
-                    ));
-                }
-                let input = self.eval_expr(&args[2], env)?;
-                let full = match env.get(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        capacity,
-                        tasks,
-                    }) => tasks.len() >= *capacity,
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!(
-                                "task group '{var}' was awaited or cancelled while evaluating child values"
-                            ),
-                        ));
-                    }
-                    _ => unreachable!(
-                        "task group binding changed type while evaluating child values"
-                    ),
-                };
-                let completed = if full {
-                    let oldest = match env.get_mut(var) {
-                        Some(Value::TaskGroup { tasks, .. }) => tasks.remove(0),
-                        _ => {
-                            unreachable!("task group was validated before evaluating child values")
-                        }
-                    };
-                    let Value::Task {
-                        state: TaskState::Pending,
-                        callable,
-                        input,
-                        ..
-                    } = oldest
-                    else {
-                        return Err(trap(
-                            "task_group_child_state",
-                            "task group contained a non-pending child",
-                        ));
-                    };
-                    let result = self.execute_task_callable(*callable, *input);
-                    if result.is_err() {
-                        let remaining = match env.get(var) {
-                            Some(Value::TaskGroup { tasks, .. }) => tasks.len(),
-                            _ => unreachable!("task group remained valid while advancing a child"),
-                        };
-                        self.record_concurrency(
-                            "task_group.spawn_wait",
-                            var,
-                            "error",
-                            remaining,
-                            Some(capacity),
-                        );
-                    }
-                    Some(result?)
-                } else {
-                    None
-                };
-                let Some(Value::TaskGroup { tasks, .. }) = env.get_mut(var) else {
-                    unreachable!("task group remained valid while applying backpressure")
-                };
-                tasks.push(Value::Task {
-                    state: TaskState::Pending,
-                    ready: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    open: std::rc::Rc::new(std::cell::Cell::new(true)),
-                    callable: Box::new(callable),
-                    input: Box::new(input),
-                    continuations: Vec::new(),
-                });
-                let child_count = tasks.len();
-                self.record_concurrency(
-                    "task_group.spawn_wait",
-                    var,
-                    if completed.is_some() {
-                        "capacity_released"
-                    } else {
-                        "accepted"
-                    },
-                    child_count,
-                    Some(capacity),
-                );
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: if completed.is_some() {
-                        "Some".to_string()
-                    } else {
-                        "None".to_string()
-                    },
-                    value: completed.map(Box::new),
-                }))
-            }
-            "task_group_await_all" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_group_target",
-                        "task_group_await_all expects a task-group variable",
-                    ));
-                };
-                let (capacity, tasks) = match env.get_mut(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        capacity,
-                        tasks,
-                    }) => {
-                        let tasks = std::mem::take(tasks);
-                        let capacity = *capacity;
-                        if let Some(Value::TaskGroup { state, .. }) = env.get_mut(var) {
-                            *state = TaskGroupState::Consumed;
-                        }
-                        (capacity, tasks)
-                    }
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!("task group '{var}' was already awaited or cancelled"),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_group_await_all target '{var}' is not a task group"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task group '{var}'"),
-                        ));
-                    }
-                };
-                let mut results = Vec::with_capacity(tasks.len());
-                for task in tasks {
-                    let Value::Task {
-                        state: TaskState::Pending,
-                        callable,
-                        input,
-                        ..
-                    } = task
-                    else {
-                        return Err(trap(
-                            "task_group_child_state",
-                            "task group contained a non-pending child",
-                        ));
-                    };
-                    results.push(self.execute_task_callable(*callable, *input)?);
-                }
-                self.record_concurrency(
-                    "task_group.await_all",
-                    var,
-                    "completed",
-                    results.len(),
-                    Some(capacity),
-                );
-                Ok(Some(Value::Array(results)))
-            }
-            "task_group_await_next" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_group_target",
-                        "task_group_await_next expects a task-group variable",
-                    ));
-                };
-                let (task, remaining, capacity) = match env.get_mut(var) {
-                    Some(Value::TaskGroup {
-                        state: TaskGroupState::Active,
-                        tasks,
-                        capacity,
-                    }) => {
-                        if tasks.is_empty() {
-                            self.record_concurrency(
-                                "task_group.await_next",
-                                var,
-                                "empty",
-                                0,
-                                Some(*capacity),
-                            );
-                            return Ok(Some(Value::Variant {
-                                enum_name: "Option".to_string(),
-                                variant: "None".to_string(),
-                                value: None,
-                            }));
-                        }
-                        let task = tasks.remove(0);
-                        (task, tasks.len(), *capacity)
-                    }
-                    Some(Value::TaskGroup { .. }) => {
-                        return Err(trap(
-                            "task_group_closed",
-                            format!("task group '{var}' was already awaited or cancelled"),
-                        ));
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_group_await_next target '{var}' is not a task group"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task group '{var}'"),
-                        ));
-                    }
-                };
-                let Value::Task {
-                    state: TaskState::Pending,
-                    callable,
-                    input,
-                    ..
-                } = task
-                else {
-                    return Err(trap(
-                        "task_group_child_state",
-                        "task group contained a non-pending child",
-                    ));
-                };
-                let result = self.execute_task_callable(*callable, *input);
-                self.record_concurrency(
-                    "task_group.await_next",
-                    var,
-                    if result.is_ok() { "completed" } else { "error" },
-                    remaining,
-                    Some(capacity),
-                );
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: "Some".to_string(),
-                    value: Some(Box::new(result?)),
-                }))
-            }
-            "task_group_cancel" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "task_group_target",
-                        "task_group_cancel expects a task-group variable",
-                    ));
-                };
-                let (decision, cancelled, capacity) = match env.get_mut(var) {
-                    Some(Value::TaskGroup {
-                        state,
-                        tasks,
-                        capacity,
-                    }) if *state == TaskGroupState::Active => {
-                        let mut cancelled = 0usize;
-                        for task in tasks {
-                            if let Value::Task {
-                                state, ready, open, ..
-                            } = task
-                            {
-                                if *state == TaskState::Pending {
-                                    *state = TaskState::Cancelled;
-                                    ready.set(false);
-                                    open.set(false);
-                                    cancelled += 1;
-                                }
-                            }
-                        }
-                        *state = TaskGroupState::Cancelled;
-                        ("cancelled", cancelled, *capacity)
-                    }
-                    Some(Value::TaskGroup { capacity, .. }) => ("already_closed", 0, *capacity),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("task_group_cancel target '{var}' is not a task group"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap(
-                            "unknown_symbol",
-                            format!("unknown task group '{var}'"),
-                        ));
-                    }
-                };
-                self.record_concurrency(
-                    "task_group.cancel",
-                    var,
-                    decision,
-                    cancelled,
-                    Some(capacity),
-                );
-                Ok(Some(Value::Int(cancelled as i64)))
-            }
-            "channel_new" => {
-                expect_arity(name, args, 1)?;
-                let capacity = self.eval_expr(&args[0], env)?.as_i64()?;
-                let capacity = usize::try_from(capacity)
-                    .ok()
-                    .filter(|value| *value > 0)
-                    .ok_or_else(|| {
-                        trap(
-                            "channel_capacity",
-                            "channel capacity must be greater than zero",
-                        )
-                    })?;
-                self.record_concurrency("channel.new", "", "open", 0, Some(capacity));
-                Ok(Some(Value::Channel {
-                    capacity,
-                    values: Vec::new(),
-                    closed: false,
-                    readable: std::rc::Rc::new(std::cell::Cell::new(false)),
-                    writable: std::rc::Rc::new(std::cell::Cell::new(true)),
-                }))
-            }
-            "channel_send" => {
-                expect_arity(name, args, 2)?;
-                let value = self.eval_expr(&args[1], env)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "channel_target",
-                        "channel_send expects a channel variable",
-                    ));
-                };
-                let (decision, count, capacity) = match env.get_mut(var) {
-                    Some(Value::Channel {
-                        capacity,
-                        values,
-                        closed,
-                        readable,
-                        writable,
-                    }) => {
-                        if *closed {
-                            writable.set(false);
-                            ("closed", values.len(), *capacity)
-                        } else if values.len() >= *capacity {
-                            writable.set(false);
-                            ("capacity_exhausted", values.len(), *capacity)
-                        } else {
-                            values.push(value);
-                            readable.set(true);
-                            writable.set(values.len() < *capacity);
-                            ("accepted", values.len(), *capacity)
-                        }
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("channel_send target '{var}' is not a channel"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap("unknown_symbol", format!("unknown channel '{var}'")));
-                    }
-                };
-                self.record_concurrency("channel.send", var, decision, count, Some(capacity));
-                Ok(Some(Value::Bool(decision == "accepted")))
-            }
-            "channel_recv" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "channel_target",
-                        "channel_recv expects a channel variable",
-                    ));
-                };
-                let (value, decision, count, capacity) = match env.get_mut(var) {
-                    Some(Value::Channel {
-                        values,
-                        capacity,
-                        closed,
-                        readable,
-                        writable,
-                    }) if !values.is_empty() => {
-                        let value = Value::Variant {
-                            enum_name: "Option".to_string(),
-                            variant: "Some".to_string(),
-                            value: Some(Box::new(values.remove(0))),
-                        };
-                        readable.set(!values.is_empty() || *closed);
-                        writable.set(!*closed && values.len() < *capacity);
-                        (value, "received", values.len(), *capacity)
-                    }
-                    Some(Value::Channel {
-                        values, capacity, ..
-                    }) => (
-                        Value::Variant {
-                            enum_name: "Option".to_string(),
-                            variant: "None".to_string(),
-                            value: None,
-                        },
-                        "empty",
-                        values.len(),
-                        *capacity,
-                    ),
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("channel_recv target '{var}' is not a channel"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap("unknown_symbol", format!("unknown channel '{var}'")));
-                    }
-                };
-                self.record_concurrency("channel.recv", var, decision, count, Some(capacity));
-                Ok(Some(value))
-            }
-            "channel_close" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "channel_target",
-                        "channel_close expects a channel variable",
-                    ));
-                };
-                let (decision, count, capacity) = match env.get_mut(var) {
-                    Some(Value::Channel {
-                        closed,
-                        values,
-                        capacity,
-                        readable,
-                        writable,
-                    }) => {
-                        let decision = if *closed { "already_closed" } else { "closed" };
-                        *closed = true;
-                        readable.set(true);
-                        writable.set(false);
-                        (decision, values.len(), *capacity)
-                    }
-                    Some(_) => {
-                        return Err(trap(
-                            "type_error",
-                            format!("channel_close target '{var}' is not a channel"),
-                        ));
-                    }
-                    None => {
-                        return Err(trap("unknown_symbol", format!("unknown channel '{var}'")));
-                    }
-                };
-                self.record_concurrency("channel.close", var, decision, count, Some(capacity));
-                Ok(Some(Value::Void))
-            }
-            "Some" | "core_option_some_u8" => {
-                expect_arity(name, args, 1)?;
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: "Some".to_string(),
-                    value: Some(Box::new(self.eval_expr(&args[0], env)?)),
-                }))
-            }
-            "None" | "core_option_none_u8" => {
-                expect_arity(name, args, 0)?;
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: "None".to_string(),
-                    value: None,
-                }))
-            }
-            // Growable Vec<T> (lang.3), backed by the array value. `push`/`pop`
-            // mutate the vec in place, so they take the vec as a variable.
-            "vec_new" => {
-                expect_arity(name, args, 0)?;
-                Ok(Some(Value::Array(Vec::new())))
-            }
-            "push" => {
-                expect_arity(name, args, 2)?;
-                let item = self.eval_expr(&args[1], env)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "push_target",
-                        "push expects a variable as its first argument",
-                    ));
-                };
-                match env.get_mut(var) {
-                    Some(Value::Array(items)) => {
-                        items.push(item);
-                        Ok(Some(Value::Void))
-                    }
-                    Some(_) => Err(trap(
-                        "type_error",
-                        format!("push target '{var}' is not a vec"),
-                    )),
-                    None => Err(trap("unknown_symbol", format!("unknown symbol '{var}'"))),
-                }
-            }
-            "pop" => {
-                expect_arity(name, args, 1)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap("pop_target", "pop expects a variable as its argument"));
-                };
-                match env.get_mut(var) {
-                    Some(Value::Array(items)) => Ok(Some(match items.pop() {
-                        Some(value) => Value::Variant {
-                            enum_name: "Option".to_string(),
-                            variant: "Some".to_string(),
-                            value: Some(Box::new(value)),
-                        },
-                        None => Value::Variant {
-                            enum_name: "Option".to_string(),
-                            variant: "None".to_string(),
-                            value: None,
-                        },
-                    })),
-                    Some(_) => Err(trap(
-                        "type_error",
-                        format!("pop target '{var}' is not a vec"),
-                    )),
-                    None => Err(trap("unknown_symbol", format!("unknown symbol '{var}'"))),
-                }
-            }
-            // Payloads the file itself carries (docs/project_filesystem.md).
-            // Reading one is not I/O: the bytes are in the program, so this
-            // needs no effect and grants no authority. An out-of-line payload
-            // *would* be a file read, and is refused rather than quietly
-            // reaching outside the program.
-            "section_text" | "section_bytes" => {
-                expect_arity(name, args, 1)?;
-                let id = match &args[0] {
-                    Expr::String(id) => id.clone(),
-                    _ => {
-                        return Err(trap(
-                            "section_ref_not_literal",
-                            format!("'{name}' needs a literal node id"),
-                        ))
-                    }
-                };
-                let item = self
-                    .program
-                    .items
-                    .iter()
-                    .find(|item| crate::ast::item_node_id(item) == id)
-                    .ok_or_else(|| {
-                        trap(
-                            "section_ref_unknown",
-                            format!("'{id}' is not a section carried in this file"),
-                        )
-                    })?;
-                let bytes = match item {
-                    crate::ast::Item::Data(section) => {
-                        let mut text = section.content.join("
-");
-                        if name == "section_text" {
-                            return Ok(Some(Value::String(text)));
-                        }
-                        text.push('\n');
-                        text.into_bytes()
-                    }
-                    crate::ast::Item::Blob(section) => match &section.payload {
-                        crate::ast::BlobPayload::Inline(lines) => {
-                            let bytes = crate::section::decode_base64(&lines.join(""))
-                                .map_err(|err| trap("blob_payload_invalid", err))?;
-                            // The declared size and hash are checked here as
-                            // well as by `fgx check`: a program must not read
-                            // bytes that disagree with what the file says they
-                            // are, whether or not the checker ran.
-                            if bytes.len() as u64 != section.bytes {
-                                return Err(trap(
-                                    "blob_size_mismatch",
-                                    format!(
-                                        "blob '{id}' declares {} bytes but its payload decodes to {}",
-                                        section.bytes,
-                                        bytes.len()
-                                    ),
-                                ));
-                            }
-                            if let Some(declared) = &section.sha256 {
-                                let actual = crate::crypto::sha256_hex(&bytes);
-                                if &actual != declared {
-                                    return Err(trap(
-                                        "blob_hash_mismatch",
-                                        format!("blob '{id}' does not match its declared sha256"),
-                                    ));
-                                }
-                            }
-                            bytes
-                        }
-                        crate::ast::BlobPayload::Store(path) => {
-                            return Err(trap(
-                                "section_payload_out_of_line",
-                                format!(
-                                    "blob '{id}' keeps its bytes in the store at '{path}', which a run cannot read yet; carry it inline, or extract it with `fgx fs extract` and read the file through a granted effect"
-                                ),
-                            ))
-                        }
-                    },
-                    other => {
-                        return Err(trap(
-                            "section_ref_not_a_payload",
-                            format!("'{id}' is a {} and has no payload to read", crate::ast::item_kind_name(other)),
-                        ))
-                    }
-                };
-                if name == "section_text" {
-                    let text = String::from_utf8(bytes).map_err(|_| {
-                        trap(
-                            "section_payload_not_utf8",
-                            format!("'{id}' is not valid UTF-8, so it has no text to read"),
-                        )
-                    })?;
-                    return Ok(Some(Value::String(text)));
-                }
-                Ok(Some(Value::Array(
-                    bytes
-                        .into_iter()
-                        .map(|byte| Value::Int(byte as i64))
-                        .collect(),
-                )))
-            }
-            // String library (lang.3): concatenate, measure, and stringify.
-            "str_concat" => {
-                expect_arity(name, args, 2)?;
-                let left = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let right = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!("{left}{right}"))))
-            }
-            "str_len" => {
-                expect_arity(name, args, 1)?;
-                let text = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::Int(text.len() as i64)))
-            }
-            "int_to_str" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()?;
-                Ok(Some(Value::String(value.to_string())))
-            }
-            "str_slice" => {
-                expect_arity(name, args, 3)?;
-                let text = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let start = checked_index(self.eval_expr(&args[1], env)?.as_i64()?)?;
-                let end = checked_index(self.eval_expr(&args[2], env)?.as_i64()?)?;
-                match text.get(start..end) {
-                    Some(slice) => Ok(Some(Value::String(slice.to_string()))),
-                    None => Err(trap(
-                        "slice_out_of_bounds",
-                        format!(
-                            "byte range {start}..{end} is invalid for string of length {}",
-                            text.len()
-                        ),
-                    )),
-                }
-            }
-            "str_find" => {
-                expect_arity(name, args, 2)?;
-                let text = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let needle = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(match text.find(&needle) {
-                    Some(index) => Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "Some".to_string(),
-                        value: Some(Box::new(Value::Int(index as i64))),
-                    },
-                    None => Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "None".to_string(),
-                        value: None,
-                    },
-                }))
-            }
-            "str_contains" => {
-                expect_arity(name, args, 2)?;
-                let text = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let needle = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(text.contains(&needle))))
-            }
-            "str_split" => {
-                expect_arity(name, args, 2)?;
-                let text = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let sep = self.eval_expr(&args[1], env)?.as_str_value()?;
-                if sep.is_empty() {
-                    return Err(trap(
-                        "empty_separator",
-                        "str_split separator must be non-empty",
-                    ));
-                }
-                Ok(Some(Value::Array(
-                    text.split(&sep)
-                        .map(|part| Value::String(part.to_string()))
-                        .collect(),
-                )))
-            }
-            // Growable Map[K, V] (lang.3). Like push/pop, the mutators take the
-            // map as a variable and update the binding in place.
-            "map_new" => {
-                expect_arity(name, args, 0)?;
-                Ok(Some(Value::Map(Vec::new())))
-            }
-            "map_set" => {
-                expect_arity(name, args, 3)?;
-                let key = self.eval_expr(&args[1], env)?;
-                let value = self.eval_expr(&args[2], env)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "map_target",
-                        "map_set expects a variable as its first argument",
-                    ));
-                };
-                match env.get_mut(var) {
-                    Some(Value::Map(entries)) => {
-                        match entries.iter_mut().find(|(k, _)| *k == key) {
-                            Some((_, existing)) => *existing = value,
-                            None => entries.push((key, value)),
-                        }
-                        Ok(Some(Value::Void))
-                    }
-                    Some(_) => Err(trap(
-                        "type_error",
-                        format!("map_set target '{var}' is not a map"),
-                    )),
-                    None => Err(trap("unknown_symbol", format!("unknown symbol '{var}'"))),
-                }
-            }
-            "map_get" => {
-                expect_arity(name, args, 2)?;
-                let map = self.eval_expr(&args[0], env)?;
-                let key = self.eval_expr(&args[1], env)?;
-                let Value::Map(entries) = map else {
-                    return Err(trap("type_error", "map_get expects a map"));
-                };
-                Ok(Some(match entries.iter().find(|(k, _)| *k == key) {
-                    Some((_, value)) => Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "Some".to_string(),
-                        value: Some(Box::new(value.clone())),
-                    },
-                    None => Value::Variant {
-                        enum_name: "Option".to_string(),
-                        variant: "None".to_string(),
-                        value: None,
-                    },
-                }))
-            }
-            "map_has" => {
-                expect_arity(name, args, 2)?;
-                let map = self.eval_expr(&args[0], env)?;
-                let key = self.eval_expr(&args[1], env)?;
-                let Value::Map(entries) = map else {
-                    return Err(trap("type_error", "map_has expects a map"));
-                };
-                Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
-            }
-            "map_remove" => {
-                expect_arity(name, args, 2)?;
-                let key = self.eval_expr(&args[1], env)?;
-                let Expr::Var(var) = &args[0] else {
-                    return Err(trap(
-                        "map_target",
-                        "map_remove expects a variable as its first argument",
-                    ));
-                };
-                match env.get_mut(var) {
-                    Some(Value::Map(entries)) => {
-                        Ok(Some(match entries.iter().position(|(k, _)| *k == key) {
-                            Some(index) => {
-                                let (_, value) = entries.remove(index);
-                                Value::Variant {
-                                    enum_name: "Option".to_string(),
-                                    variant: "Some".to_string(),
-                                    value: Some(Box::new(value)),
-                                }
-                            }
-                            None => Value::Variant {
-                                enum_name: "Option".to_string(),
-                                variant: "None".to_string(),
-                                value: None,
-                            },
-                        }))
-                    }
-                    Some(_) => Err(trap(
-                        "type_error",
-                        format!("map_remove target '{var}' is not a map"),
-                    )),
-                    None => Err(trap("unknown_symbol", format!("unknown symbol '{var}'"))),
-                }
-            }
-            "Ok" | "core_result_ok_u8" => {
-                expect_arity(name, args, 1)?;
-                Ok(Some(Value::Variant {
-                    enum_name: "Result".to_string(),
-                    variant: "Ok".to_string(),
-                    value: Some(Box::new(self.eval_expr(&args[0], env)?)),
-                }))
-            }
-            "Err" | "core_result_err_u8" => {
-                expect_arity(name, args, 1)?;
-                Ok(Some(Value::Variant {
-                    enum_name: "Result".to_string(),
-                    variant: "Err".to_string(),
-                    value: Some(Box::new(self.eval_expr(&args[0], env)?)),
-                }))
-            }
-            "is_some"
-            | "is_none"
-            | "is_ok"
-            | "is_err"
-            | "core_option_is_some_u8"
-            | "core_option_is_none_u8"
-            | "core_result_is_ok_u8"
-            | "core_result_is_err_u8" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let canonical = match name {
-                    "core_option_is_some_u8" => "is_some",
-                    "core_option_is_none_u8" => "is_none",
-                    "core_result_is_ok_u8" => "is_ok",
-                    "core_result_is_err_u8" => "is_err",
-                    other => other,
-                };
-                let result = match (canonical, value) {
-                    (
-                        "is_some",
-                        Value::Variant {
-                            enum_name, variant, ..
-                        },
-                    ) if enum_name == "Option" => variant == "Some",
-                    (
-                        "is_none",
-                        Value::Variant {
-                            enum_name, variant, ..
-                        },
-                    ) if enum_name == "Option" => variant == "None",
-                    (
-                        "is_ok",
-                        Value::Variant {
-                            enum_name, variant, ..
-                        },
-                    ) if enum_name == "Result" => variant == "Ok",
-                    (
-                        "is_err",
-                        Value::Variant {
-                            enum_name, variant, ..
-                        },
-                    ) if enum_name == "Result" => variant == "Err",
-                    _ => {
-                        return Err(trap(
-                            "type_error",
-                            format!("{name} requires matching Option/Result value"),
-                        ))
-                    }
-                };
-                Ok(Some(Value::Bool(result)))
-            }
-            "unwrap_or" | "core_option_unwrap_or_u8" | "core_result_unwrap_or_u8" => {
-                expect_arity(name, args, 2)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let fallback = self.eval_expr(&args[1], env)?;
-                let unwrapped = match value {
-                    Value::Variant {
-                        enum_name,
-                        variant,
-                        value,
-                    } if (enum_name == "Option" && variant == "Some")
-                        || (enum_name == "Result" && variant == "Ok") =>
-                    {
-                        value.map(|value| *value).unwrap_or(Value::Void)
-                    }
-                    Value::Variant { .. } => fallback,
-                    _ => {
-                        return Err(trap(
-                            "type_error",
-                            "unwrap_or requires Option or Result value",
-                        ))
-                    }
-                };
-                Ok(Some(unwrapped))
-            }
-            "core_mem_is_aligned_i16" => {
-                expect_arity(name, args, 2)?;
-                Ok(Some(Value::Bool(false)))
-            }
-            "core_slice_len_i16" | "core_slice_len_u8" | "core_slice_len_mut_i16" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let Value::Array(values) = value else {
-                    return Err(trap("type_error", format!("{name} requires a slice value")));
-                };
-                Ok(Some(Value::Int(values.len() as i64)))
-            }
-            "core_slice_require_same_len_i16" | "core_slice_require_mut_same_len_i16" => {
-                expect_arity(name, args, 2)?;
-                let left = self.eval_expr(&args[0], env)?;
-                let right = self.eval_expr(&args[1], env)?;
-                let (Value::Array(left), Value::Array(right)) = (left, right) else {
-                    return Err(trap("type_error", format!("{name} requires slice values")));
-                };
-                if left.len() != right.len() {
-                    return Err(trap(
-                        "require_failed",
-                        format!("{name} length mismatch {} != {}", left.len(), right.len()),
-                    ));
-                }
-                Ok(Some(Value::Void))
-            }
-            "core_slice_copy_i16" => {
-                expect_arity(name, args, 2)?;
-                let Expr::Var(dst_name) = &args[0] else {
-                    return Err(trap(
-                        "unsupported_assignment",
-                        "core_slice_copy_i16 destination must be a direct variable",
-                    ));
-                };
-                let source = self.eval_expr(&args[1], env)?;
-                let Value::Array(source) = source else {
-                    return Err(trap(
-                        "type_error",
-                        "core_slice_copy_i16 source is not a slice",
-                    ));
-                };
-                let dst = env.get_mut(dst_name).ok_or_else(|| {
-                    trap("unknown_symbol", format!("unknown symbol '{dst_name}'"))
-                })?;
-                let Value::Array(values) = dst else {
-                    return Err(trap("type_error", format!("{dst_name} is not a slice")));
-                };
-                if values.len() != source.len() {
-                    return Err(trap(
-                        "require_failed",
-                        format!(
-                            "core_slice_copy_i16 length mismatch {} != {}",
-                            values.len(),
-                            source.len()
-                        ),
-                    ));
-                }
-                *values = source;
-                Ok(Some(Value::Void))
-            }
-            "core_math_clamp_i16" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_f64()?;
-                Ok(Some(Value::Int(clamp_i16(value))))
-            }
-            "core_math_saturating_add_i16" => {
-                expect_arity(name, args, 2)?;
-                let left = self.eval_expr(&args[0], env)?.as_i64()?;
-                let right = self.eval_expr(&args[1], env)?.as_i64()?;
-                Ok(Some(Value::Int((left + right).clamp(-32768, 32767))))
-            }
-            "core_math_checked_add_i32"
-            | "core_math_checked_sub_i32"
-            | "core_math_checked_mul_i32" => {
-                expect_arity(name, args, 2)?;
-                let left = self.eval_expr(&args[0], env)?.as_i64()?;
-                let right = self.eval_expr(&args[1], env)?.as_i64()?;
-                let value = match name {
-                    "core_math_checked_add_i32" => left.checked_add(right),
-                    "core_math_checked_sub_i32" => left.checked_sub(right),
-                    "core_math_checked_mul_i32" => left.checked_mul(right),
-                    _ => None,
-                }
-                .ok_or_else(|| trap("integer_overflow", format!("{name} overflow")))?;
-                Ok(Some(Value::Int(checked_i32(value, name)?)))
-            }
-            "core_bits_extract_u8" => {
-                expect_arity(name, args, 3)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()? as u8;
-                let shift = self.eval_expr(&args[1], env)?.as_i64()?;
-                let mask = self.eval_expr(&args[2], env)?.as_i64()? as u8;
-                if !(0..8).contains(&shift) {
-                    return Err(trap("invalid_shift", format!("invalid u8 shift {shift}")));
-                }
-                Ok(Some(Value::Int(i64::from((value >> shift) & mask))))
-            }
-            "core_bits_popcount_u32" | "core_bits_clz_u32" | "core_bits_ctz_u32" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()? as u32;
-                let out = match name {
-                    "core_bits_popcount_u32" => value.count_ones(),
-                    "core_bits_clz_u32" => value.leading_zeros(),
-                    "core_bits_ctz_u32" => value.trailing_zeros(),
-                    _ => unreachable!(),
-                };
-                Ok(Some(Value::Int(i64::from(out))))
-            }
-            "core_bits_rotl_u32" => {
-                expect_arity(name, args, 2)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()? as u32;
-                let amount = self.eval_expr(&args[1], env)?.as_i64()? as u32;
-                Ok(Some(Value::Int(i64::from(value.rotate_left(amount)))))
-            }
-            "core_path_parse" | "core_runtime_path_parse" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(
-                    normalize_portable_path(&value).map_err(|error| trap("path_invalid", error))?,
-                )))
-            }
-            "core_path_join" | "core_runtime_path_join" => {
-                expect_arity(name, args, 2)?;
-                let base = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let child = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let base =
-                    normalize_portable_path(&base).map_err(|error| trap("path_invalid", error))?;
-                let child =
-                    normalize_portable_path(&child).map_err(|error| trap("path_invalid", error))?;
-                Ok(Some(Value::String(
-                    normalize_portable_path(&format!("{base}/{child}"))
-                        .map_err(|error| trap("path_invalid", error))?,
-                )))
-            }
-            "core_path_parent" | "core_runtime_path_parent" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path =
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
-                let value = path
-                    .rsplit_once('/')
-                    .map(|(parent, _)| Box::new(Value::String(parent.to_string())));
-                Ok(Some(Value::Variant {
-                    enum_name: "Option".to_string(),
-                    variant: if value.is_some() { "Some" } else { "None" }.to_string(),
-                    value,
-                }))
-            }
-            "core_path_file_name" | "core_runtime_path_file_name" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path =
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
-                Ok(Some(Value::String(
-                    path.rsplit('/').next().unwrap_or(&path).to_string(),
-                )))
-            }
-            "core_path_extension" | "core_runtime_path_extension" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path =
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
-                let file_name = path.rsplit('/').next().unwrap_or(&path);
-                let extension = file_name
-                    .rsplit_once('.')
-                    .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
-                    .map(|(_, extension)| extension)
-                    .unwrap_or("");
-                Ok(Some(Value::String(extension.to_string())))
-            }
-            "core_path_to_str" | "core_runtime_path_to_str" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?,
-                )))
-            }
-            "core_path_starts_with" | "core_runtime_path_starts_with" => {
-                expect_arity(name, args, 2)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let base = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let path =
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
-                let base =
-                    normalize_portable_path(&base).map_err(|error| trap("path_invalid", error))?;
-                Ok(Some(Value::Bool(portable_path_starts_with(&path, &base))))
-            }
-            "core_io_read_file" | "core_runtime_io_read_file" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::String(io.read_file(&path)?)))
-            }
-            "core_io_read_bytes" | "core_runtime_io_read_bytes" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Array(
-                    io.read_bytes(&path)?
-                        .into_iter()
-                        .map(|byte| Value::Int(i64::from(byte)))
-                        .collect(),
-                )))
-            }
-            "core_io_list_dir" | "core_runtime_io_list_dir" => {
-                expect_arity(name, args, 1)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Array(io.list_dir(&path)?)))
-            }
-            "core_io_write_file" | "core_runtime_io_write_file" => {
-                expect_arity(name, args, 2)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let contents = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(io.write_file(&path, &contents)? as i64)))
-            }
-            "core_io_write_file_atomic" | "core_runtime_io_write_file_atomic" => {
-                expect_arity(name, args, 2)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let contents = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(
-                    io.write_file_atomic(&path, &contents)? as i64
-                )))
-            }
-            "core_io_write_bytes_atomic" | "core_runtime_io_write_bytes_atomic" => {
-                expect_arity(name, args, 2)?;
-                let path = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let value = self.eval_expr(&args[1], env)?;
-                let bytes = value_to_bytes(value, name)?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(
-                    io.write_bytes_atomic(&path, &bytes)? as i64
-                )))
-            }
-            "core_io_publish_text_artifact" | "core_runtime_io_publish_text_artifact" => {
-                expect_arity(name, args, 3)?;
-                let artifact = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let contents = self.eval_expr(&args[2], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(io.publish_artifact(
-                    "publish_artifact_text",
-                    &artifact,
-                    &path,
-                    contents.as_bytes(),
-                )? as i64)))
-            }
-            "core_io_publish_bytes_artifact" | "core_runtime_io_publish_bytes_artifact" => {
-                expect_arity(name, args, 3)?;
-                let artifact = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let value = self.eval_expr(&args[2], env)?;
-                let bytes = value_to_bytes(value, name)?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(io.publish_artifact(
-                    "publish_artifact_bytes",
-                    &artifact,
-                    &path,
-                    &bytes,
-                )? as i64)))
-            }
-            "core_io_copy_file" | "core_runtime_io_copy_file" => {
-                expect_arity(name, args, 2)?;
-                let src = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let dst = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(io.copy_file(&src, &dst)? as i64)))
-            }
-            "core_io_copy_file_atomic" | "core_runtime_io_copy_file_atomic" => {
-                expect_arity(name, args, 2)?;
-                let src = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let dst = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let io = self.require_io()?;
-                Ok(Some(Value::Int(io.copy_file_atomic(&src, &dst)? as i64)))
-            }
-            "core_hash_sha256" => {
-                expect_arity(name, args, 1)?;
-                let data = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(crate::crypto::sha256_hex(
-                    data.as_bytes(),
-                ))))
-            }
-            "core_hash_hmac_sha256" => {
-                expect_arity(name, args, 2)?;
-                let key = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let msg = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(crate::crypto::hmac_sha256_hex(
-                    key.as_bytes(),
-                    msg.as_bytes(),
-                ))))
-            }
-            "core_hash_ct_eq" => {
-                expect_arity(name, args, 2)?;
-                let a = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let b = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(crate::crypto::constant_time_eq(
-                    a.as_bytes(),
-                    b.as_bytes(),
-                ))))
-            }
-            "core_socket_tcp_request" => {
-                expect_arity(name, args, 2)?;
-                let endpoint = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let payload = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let net = self.require_net()?;
-                Ok(Some(Value::String(net.tcp_request(&endpoint, &payload)?)))
-            }
-            "core_socket_tcp_send" => {
-                expect_arity(name, args, 2)?;
-                let endpoint = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let payload = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let net = self.require_net()?;
-                Ok(Some(Value::Int(net.tcp_send(&endpoint, &payload)? as i64)))
-            }
-            "core_fs_scope_read"
-            | "core_runtime_fs_scope_read"
-            | "core_fs_scope_write"
-            | "core_runtime_fs_scope_write" => {
-                expect_arity(name, args, 1)?;
-                let scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(!scope.trim().is_empty())))
-            }
-            "core_fs_read_text" | "core_runtime_fs_read_text" => {
-                expect_arity(name, args, 2)?;
-                let scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let path = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(ok_string(mock_file_contents(&scope, &path))))
-            }
-            "core_fs_write_text" | "core_runtime_fs_write_text" => {
-                expect_arity(name, args, 3)?;
-                let _scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let _path = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let contents = self.eval_expr(&args[2], env)?.as_str_value()?;
-                Ok(Some(ok_usize(contents.len())))
-            }
-            "core_fs_copy_text" | "core_runtime_fs_copy_text" => {
-                expect_arity(name, args, 3)?;
-                let scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let source = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let _dest = self.eval_expr(&args[2], env)?.as_str_value()?;
-                Ok(Some(ok_usize(mock_file_contents(&scope, &source).len())))
-            }
-            "core_net_http_get" | "core_runtime_net_http_get" => {
-                expect_arity(name, args, 2)?;
-                let scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let url = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(ok_string(format!("pong:{scope}:{url}"))))
-            }
-            "core_net_http_post" | "core_runtime_net_http_post" => {
-                expect_arity(name, args, 3)?;
-                let scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let url = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let body = self.eval_expr(&args[2], env)?.as_str_value()?;
-                Ok(Some(ok_string(format!(
-                    "accepted:{scope}:{url}:{}",
-                    body.len()
-                ))))
-            }
-            "core_net_tcp_send"
-            | "core_runtime_net_tcp_send"
-            | "core_net_udp_send"
-            | "core_runtime_net_udp_send"
-            | "core_net_websocket_send"
-            | "core_runtime_net_websocket_send" => {
-                expect_arity(name, args, 3)?;
-                let _scope = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let _endpoint = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let payload = self.eval_expr(&args[2], env)?.as_str_value()?;
-                Ok(Some(ok_usize(payload.len())))
-            }
-            "core_serialize_text_len"
-            | "core_runtime_serialize_text_len"
-            | "core_stream_count_bytes"
-            | "core_runtime_stream_count_bytes" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::Int(value.len() as i64)))
-            }
-            "core_serialize_json_canonical" | "core_runtime_serialize_json_canonical" => {
-                expect_arity(name, args, 1)?;
-                let source = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(canonical_json(&source)?)))
-            }
-            "core_serialize_json_is_canonical" | "core_runtime_serialize_json_is_canonical" => {
-                expect_arity(name, args, 1)?;
-                let source = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let canonical = canonical_json(&source);
-                Ok(Some(Value::Bool(matches!(
-                    canonical,
-                    Ok(ref value) if value == &source
-                ))))
-            }
-            "core_serialize_utf8_encode" | "core_runtime_serialize_utf8_encode" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_str_value()?;
-                require_serialized_size(value.len(), name)?;
-                Ok(Some(bytes_to_value(value.into_bytes())))
-            }
-            "core_serialize_utf8_decode" | "core_runtime_serialize_utf8_decode" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let bytes = value_to_serialized_bytes(value, name)?;
-                require_serialized_size(bytes.len(), name)?;
-                let value = String::from_utf8(bytes)
-                    .map_err(|_| trap("serialize_invalid_utf8", "bytes are not valid UTF-8"))?;
-                Ok(Some(Value::String(value)))
-            }
-            "core_serialize_u16_le" | "core_runtime_serialize_u16_le" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()?;
-                let value = u16::try_from(value).map_err(|_| {
-                    trap(
-                        "serialize_integer_range",
-                        format!("{name} value {value} is outside u16"),
-                    )
-                })?;
-                Ok(Some(bytes_to_value(value.to_le_bytes().to_vec())))
-            }
-            "core_serialize_u32_le" | "core_runtime_serialize_u32_le" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()?;
-                let value = u32::try_from(value).map_err(|_| {
-                    trap(
-                        "serialize_integer_range",
-                        format!("{name} value {value} is outside u32"),
-                    )
-                })?;
-                Ok(Some(bytes_to_value(value.to_le_bytes().to_vec())))
-            }
-            "core_serialize_i32_le" | "core_runtime_serialize_i32_le" => {
-                expect_arity(name, args, 1)?;
-                let value = self.eval_expr(&args[0], env)?.as_i64()?;
-                let value = i32::try_from(value).map_err(|_| {
-                    trap(
-                        "serialize_integer_range",
-                        format!("{name} value {value} is outside i32"),
-                    )
-                })?;
-                Ok(Some(bytes_to_value(value.to_le_bytes().to_vec())))
-            }
-            "core_serialize_read_u16_le"
-            | "core_runtime_serialize_read_u16_le"
-            | "core_serialize_read_u32_le"
-            | "core_runtime_serialize_read_u32_le"
-            | "core_serialize_read_i32_le"
-            | "core_runtime_serialize_read_i32_le" => {
-                expect_arity(name, args, 2)?;
-                let value = self.eval_expr(&args[0], env)?;
-                let bytes = value_to_serialized_bytes(value, name)?;
-                require_serialized_size(bytes.len(), name)?;
-                let offset = self.eval_expr(&args[1], env)?.as_i64()?;
-                let offset = usize::try_from(offset).map_err(|_| {
-                    trap(
-                        "serialize_bounds",
-                        format!("{name} offset {offset} is outside usize"),
-                    )
-                })?;
-                let width = if name.contains("u16") { 2 } else { 4 };
-                let end = offset
-                    .checked_add(width)
-                    .filter(|end| *end <= bytes.len())
-                    .ok_or_else(|| {
-                        trap(
-                            "serialize_bounds",
-                            format!(
-                                "{name} needs bytes [{offset}..{}) but input length is {}",
-                                offset.saturating_add(width),
-                                bytes.len()
-                            ),
-                        )
-                    })?;
-                let slice = &bytes[offset..end];
-                let value = if name.contains("u16") {
-                    i64::from(u16::from_le_bytes([slice[0], slice[1]]))
-                } else if name.contains("i32") {
-                    i64::from(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-                } else {
-                    i64::from(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-                };
-                Ok(Some(Value::Int(value)))
-            }
-            "core_serialize_concat" | "core_runtime_serialize_concat" => {
-                expect_arity(name, args, 2)?;
-                let left = value_to_serialized_bytes(self.eval_expr(&args[0], env)?, name)?;
-                let right = value_to_serialized_bytes(self.eval_expr(&args[1], env)?, name)?;
-                let total = left.len().checked_add(right.len()).ok_or_else(|| {
-                    trap("serialize_size_limit", format!("{name} length overflow"))
-                })?;
-                require_serialized_size(total, name)?;
-                let mut bytes = Vec::with_capacity(total);
-                bytes.extend_from_slice(&left);
-                bytes.extend_from_slice(&right);
-                Ok(Some(bytes_to_value(bytes)))
-            }
-            "core_crypto_mock_secret_key" | "core_runtime_crypto_mock_secret_key" => {
-                expect_arity(name, args, 1)?;
-                let label = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "secret:ed25519:{}",
-                    stable_hash(&label)
-                ))))
-            }
-            "core_crypto_public_key_ed25519" | "core_runtime_crypto_public_key_ed25519" => {
-                expect_arity(name, args, 1)?;
-                let secret = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "public:ed25519:{}",
-                    stable_hash(&secret)
-                ))))
-            }
-            "core_crypto_hash_blake3" | "core_runtime_crypto_hash_blake3" => {
-                expect_arity(name, args, 1)?;
-                let message = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "hash:blake3:{}:{}",
-                    message.len(),
-                    stable_hash(&message)
-                ))))
-            }
-            "core_crypto_sign_ed25519" | "core_runtime_crypto_sign_ed25519" => {
-                expect_arity(name, args, 2)?;
-                let secret = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let message = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "sig:ed25519:{}",
-                    stable_hash(&format!("{secret}:{message}"))
-                ))))
-            }
-            "core_crypto_verify_ed25519" | "core_runtime_crypto_verify_ed25519" => {
-                expect_arity(name, args, 3)?;
-                let _public_key = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let _message = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let signature = self.eval_expr(&args[2], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(signature.starts_with("sig:ed25519:"))))
-            }
-            "core_crypto_nonce" | "core_runtime_crypto_nonce" => {
-                expect_arity(name, args, 1)?;
-                let label = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "nonce:{}:{}",
-                    label,
-                    stable_hash(&label)
-                ))))
-            }
-            "core_crypto_export_secret_key" | "core_runtime_crypto_export_secret_key" => {
-                expect_arity(name, args, 1)?;
-                self.eval_expr(&args[0], env).map(Some)
-            }
-            "core_crypto_clone_secret_key" | "core_runtime_crypto_clone_secret_key" => {
-                expect_arity(name, args, 1)?;
-                self.eval_expr(&args[0], env).map(Some)
-            }
-            "core_agent_log_secret" | "core_runtime_agent_log_secret" => {
-                expect_arity(name, args, 1)?;
-                let _secret = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::Void))
-            }
-            "core_agent_token_amount" | "core_runtime_agent_token_amount" => {
-                expect_arity(name, args, 2)?;
-                let symbol = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let amount = self.eval_expr(&args[1], env)?.as_i64()?;
-                Ok(Some(Value::String(format!("token:mock:{symbol}:{amount}"))))
-            }
-            "core_agent_payment_receipt" | "core_runtime_agent_payment_receipt" => {
-                expect_arity(name, args, 4)?;
-                let payer = self.eval_expr(&args[0], env)?.as_str_value()?;
-                let payee = self.eval_expr(&args[1], env)?.as_str_value()?;
-                let amount = self.eval_expr(&args[2], env)?.as_str_value()?;
-                let memo_hash = self.eval_expr(&args[3], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "receipt:mock:{}",
-                    stable_hash(&format!("{payer}:{payee}:{amount}:{memo_hash}"))
-                ))))
-            }
-            "core_agent_receipt_ok" | "core_runtime_agent_receipt_ok" => {
-                expect_arity(name, args, 1)?;
-                let receipt = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(receipt.starts_with("receipt:mock:"))))
-            }
-            "core_agent_signed_patch_hash" | "core_runtime_agent_signed_patch_hash" => {
-                expect_arity(name, args, 1)?;
-                let patch = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "patch-hash:blake3:{}",
-                    stable_hash(&patch)
-                ))))
-            }
-            _ if canonical_simd_intrinsic(name).is_some() => {
-                Ok(Some(self.eval_simd_intrinsic(name, args, env)?))
-            }
-            _ => Ok(None),
         }
+        if canonical_simd_intrinsic(name).is_some() {
+            return Ok(Some(self.eval_simd_intrinsic(name, args, env)?));
+        }
+        Ok(None)
     }
 
     fn execute_task_callable(&self, callable: Value, input: Value) -> Result<Value, String> {
@@ -9645,7 +5768,7 @@ impl<'a> Interpreter<'a> {
                     ));
                 }
                 captured.insert(params[0].clone(), input);
-                self.eval_expr(&body, &mut captured)
+                self.eval_closure_body(&body, &mut captured)
             }
             _ => Err(trap(
                 "task_not_callable",
@@ -9861,7 +5984,7 @@ fn parse_ir_stmt(instructions: &[IrInstruction], cursor: &mut usize) -> Result<S
             *cursor += 1;
             Ok(Stmt::Require(parse_ir_expr(expr_text)?))
         }
-        "assign" => {
+        "assign" | "assign.compound" => {
             let [target_text, expr_text] = instruction.args.as_slice() else {
                 return Err(malformed_ir(instruction, *cursor));
             };
@@ -9869,6 +5992,7 @@ fn parse_ir_stmt(instructions: &[IrInstruction], cursor: &mut usize) -> Result<S
             Ok(Stmt::Assign {
                 target: parse_ir_expr(target_text)?,
                 expr: parse_ir_expr(expr_text)?,
+                compound: instruction.op == "assign.compound",
             })
         }
         "expr" => {
@@ -9894,6 +6018,7 @@ fn parse_ir_stmt(instructions: &[IrInstruction], cursor: &mut usize) -> Result<S
         }
         "if" => parse_ir_if(instructions, cursor),
         "for" => parse_ir_for(instructions, cursor),
+        "foreach" => parse_ir_for_each(instructions, cursor),
         "while" => parse_ir_while(instructions, cursor),
         "match" => parse_ir_match(instructions, cursor),
         _ => Err(format!(
@@ -9941,6 +6066,12 @@ fn parse_ir_for(instructions: &[IrInstruction], cursor: &mut usize) -> Result<St
     let [var, start_text, end_text, _body_len] = instruction.args.as_slice() else {
         return Err(malformed_ir(instruction, *cursor));
     };
+    // The instruction's type is the counter's; `usize` is the default.
+    let var_ty = instruction
+        .ty
+        .as_deref()
+        .filter(|ty| *ty != "usize")
+        .map(Type::parse);
     *cursor += 1;
     let (body, stop) = parse_ir_body(instructions, cursor, &["endfor"])?;
     match stop {
@@ -9948,12 +6079,39 @@ fn parse_ir_for(instructions: &[IrInstruction], cursor: &mut usize) -> Result<St
             *cursor += 1;
             Ok(Stmt::For {
                 var: var.clone(),
+                var_ty,
                 start: parse_ir_expr(start_text)?,
                 end: parse_ir_expr(end_text)?,
                 body,
             })
         }
         _ => Err(missing_terminator("for", "endfor")),
+    }
+}
+
+fn parse_ir_for_each(instructions: &[IrInstruction], cursor: &mut usize) -> Result<Stmt, String> {
+    let instruction = &instructions[*cursor];
+    // `foreach x xs body_len=N`, or `foreach key=i x xs body_len=N`.
+    let (key, var, iterable_text) = match instruction.args.as_slice() {
+        [var, iterable_text, _body_len] => (None, var, iterable_text),
+        [key, var, iterable_text, _body_len] if key.starts_with("key=") => {
+            (Some(key["key=".len()..].to_string()), var, iterable_text)
+        }
+        _ => return Err(malformed_ir(instruction, *cursor)),
+    };
+    *cursor += 1;
+    let (body, stop) = parse_ir_body(instructions, cursor, &["endforeach"])?;
+    match stop {
+        FirParseStop::Terminator(op) if op == "endforeach" => {
+            *cursor += 1;
+            Ok(Stmt::ForEach {
+                key,
+                var: var.clone(),
+                iterable: parse_ir_expr(iterable_text)?,
+                body,
+            })
+        }
+        _ => Err(missing_terminator("foreach", "endforeach")),
     }
 }
 
@@ -10013,6 +6171,7 @@ fn parse_ir_match(instructions: &[IrInstruction], cursor: &mut usize) -> Result<
     Ok(Stmt::Match {
         scrutinee: parse_ir_expr(scrutinee_text)?,
         arms,
+        if_let: false,
     })
 }
 
@@ -10051,28 +6210,12 @@ fn parse_ir_expr(text: &str) -> Result<Expr, String> {
 }
 
 fn parse_ir_pattern(text: &str) -> Result<Pattern, String> {
-    let text = text.trim();
-    if text == "_" {
-        return Ok(Pattern::Wildcard);
-    }
-    let (path, binding) = if let Some(open) = text.find('(') {
-        let path = text[..open].trim().to_string();
-        let name = text[open + 1..]
-            .strip_suffix(')')
-            .ok_or_else(|| trap("fir_pattern_parse", format!("invalid FIR pattern '{text}'")))?
-            .trim()
-            .to_string();
-        (path, Some(name))
-    } else {
-        (text.to_string(), None)
-    };
-    if !path.contains("::") {
-        return Err(trap(
+    crate::parser::parse_pattern(text).map_err(|error| {
+        trap(
             "fir_pattern_parse",
-            format!("invalid FIR pattern '{text}'"),
-        ));
-    }
-    Ok(Pattern::Variant { path, binding })
+            format!("invalid FIR pattern '{text}': {error}"),
+        )
+    })
 }
 
 fn malformed_ir(instruction: &IrInstruction, cursor: usize) -> String {
@@ -10113,10 +6256,26 @@ fn collect_var_names(expr: &Expr, out: &mut std::collections::BTreeSet<String>) 
         Expr::Var(name) => {
             out.insert(name.clone());
         }
-        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => collect_var_names(expr, out),
+        Expr::Unary { expr, .. } | Expr::Try(expr) | Expr::Cast { expr, .. } => {
+            collect_var_names(expr, out)
+        }
         Expr::Binary { left, right, .. } => {
             collect_var_names(left, out);
             collect_var_names(right, out);
+        }
+        Expr::Conditional {
+            cond,
+            then_value,
+            else_value,
+        } => {
+            collect_var_names(cond, out);
+            collect_var_names(then_value, out);
+            collect_var_names(else_value, out);
+        }
+        Expr::Array(items) | Expr::FormatString { values: items, .. } => {
+            for item in items {
+                collect_var_names(item, out);
+            }
         }
         Expr::Call { args, .. } => {
             for arg in args {
@@ -10225,12 +6384,27 @@ fn retag_native_value_for_type(program: &Program, ty: &Type, value: Value) -> Va
 fn match_pattern(pattern: &Pattern, value: &Value) -> Option<Vec<(String, Value)>> {
     match pattern {
         Pattern::Wildcard => Some(Vec::new()),
+        Pattern::Literal(literal) => {
+            let equal = match (literal, value) {
+                (Expr::Int(want), Value::Int(have)) => want == have,
+                (Expr::Int(want), Value::UInt(have)) => u64::try_from(*want) == Ok(*have),
+                (Expr::String(want), Value::String(have)) => want == have,
+                (Expr::Bool(want), Value::Bool(have)) => want == have,
+                _ => false,
+            };
+            equal.then(Vec::new)
+        }
         Pattern::Variant { path, binding } => match value {
             Value::Variant {
                 enum_name,
                 variant,
                 value: payload,
-            } if *path == format!("{enum_name}::{variant}") => {
+            } if *path == format!("{enum_name}::{variant}")
+                // `Some(x)`, `None`, `Ok(v)`, `Err(e)` are written bare.
+                || crate::parser::BUILTIN_VARIANTS
+                    .contains(&(path.as_str(), enum_name.as_str()))
+                    && path == variant =>
+            {
                 let mut binds = Vec::new();
                 if let (Some(name), Some(payload)) = (binding, payload) {
                     binds.push((name.clone(), (**payload).clone()));
@@ -10368,6 +6542,18 @@ fn rewrap(original: &Value, raw: i128) -> Value {
 }
 
 fn eval_binary(op: &str, left: Value, right: Value) -> Result<Value, String> {
+    // Text joins with `+` and orders by its bytes, which for UTF-8 is by code
+    // point. Equality falls through to the structural comparison below.
+    if let (Value::String(a), Value::String(b)) = (&left, &right) {
+        match op {
+            "+" => return Ok(Value::String(format!("{a}{b}"))),
+            "<" => return Ok(Value::Bool(a < b)),
+            ">" => return Ok(Value::Bool(a > b)),
+            "<=" => return Ok(Value::Bool(a <= b)),
+            ">=" => return Ok(Value::Bool(a >= b)),
+            _ => {}
+        }
+    }
     match op {
         // Enum variants (and bools) compare by structural equality; everything
         // else falls back to numeric comparison.
@@ -10460,6 +6646,13 @@ fn eval_binary(op: &str, left: Value, right: Value) -> Result<Value, String> {
             (Value::UInt(a), Value::Int(b)) if b >= 0 => Ok(Value::UInt(a | b as u64)),
             (Value::Int(a), Value::UInt(b)) if a >= 0 => Ok(Value::UInt(a as u64 | b)),
             _ => Err(trap("type_error", "bitwise or requires integer values")),
+        },
+        "^" => match (left, right) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a ^ b)),
+            (Value::UInt(a), Value::UInt(b)) => Ok(Value::UInt(a ^ b)),
+            (Value::UInt(a), Value::Int(b)) if b >= 0 => Ok(Value::UInt(a ^ b as u64)),
+            (Value::Int(a), Value::UInt(b)) if a >= 0 => Ok(Value::UInt(a as u64 ^ b)),
+            _ => Err(trap("type_error", "bitwise xor requires integer values")),
         },
         _ => Err(trap(
             "unknown_operator",
@@ -11476,6 +7669,42 @@ fn trap(code: &str, message: impl Into<String>) -> String {
     format!("trap: {code}: {}", message.into())
 }
 
+/// The type a built-in method is chosen by, from a runtime value: the same
+/// choice the checker makes from the static type.
+fn value_method_type(value: &Value) -> Option<Type> {
+    match value {
+        Value::String(_) => Some(Type::Primitive("str".to_string())),
+        Value::Array(_) => Some(Type::Generic {
+            name: "Vec".to_string(),
+            args: vec![Type::Unknown],
+        }),
+        Value::Map(_) => Some(Type::Generic {
+            name: "Map".to_string(),
+            args: vec![Type::Unknown, Type::Unknown],
+        }),
+        Value::Int(_) | Value::UInt(_) => Some(Type::Primitive("i64".to_string())),
+        Value::Float(_) => Some(Type::Primitive("f64".to_string())),
+        Value::Bool(_) => Some(Type::Bool),
+        Value::Variant { enum_name, .. } if enum_name == "Option" || enum_name == "Result" => {
+            Some(Type::Generic {
+                name: enum_name.clone(),
+                args: Vec::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn option_some(value: Value) -> Value {
+    Value::Variant {
+        enum_name: "Option".to_string(),
+        variant: "Some".to_string(),
+        value: Some(Box::new(value)),
+    }
+}
+
+use notebook::{chart_display, chart_numbers};
+
 fn option_none() -> Value {
     Value::Variant {
         enum_name: "Option".to_string(),
@@ -11742,6 +7971,27 @@ fn run_result_to_json(result: &RunResult) -> String {
     }
     out.push_str("}\n}");
     out
+}
+
+/// What a run printed, as `stdout` and `stderr` beside its result. Present
+/// only when the run printed something, so a run that prints nothing reports
+/// exactly what it did before programs could print.
+fn append_console_output(base: String, console: &Console) -> String {
+    let (out, err) = console.captured();
+    if out.is_empty() && err.is_empty() {
+        return base;
+    }
+    let trimmed = base.trim_end();
+    let body = trimmed.strip_suffix('}').unwrap_or(trimmed).trim_end();
+    let mut json = body.to_string();
+    if !out.is_empty() {
+        json.push_str(&format!(",\n  \"stdout\": {}", quoted_json(&out)));
+    }
+    if !err.is_empty() {
+        json.push_str(&format!(",\n  \"stderr\": {}", quoted_json(&err)));
+    }
+    json.push_str("\n}");
+    json
 }
 
 fn append_concurrency_receipt(base: String, events: &[ConcurrencyEvent]) -> String {
@@ -12266,15 +8516,10 @@ fn task_group_state_name(state: &TaskGroupState) -> &'static str {
     }
 }
 
+/// A JSON string literal. Every control character is escaped, not only line
+/// breaks: a raw tab inside a string makes the whole report invalid JSON.
 fn quoted_json(value: &str) -> String {
-    format!(
-        "\"{}\"",
-        value
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-    )
+    crate::json::string(value)
 }
 
 const MAX_JSON_DEPTH: usize = 128;

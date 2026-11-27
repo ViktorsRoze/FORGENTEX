@@ -21,8 +21,9 @@ a trap:
   expression is left alone and the runtime traps as before;
 - `/` and `%` fold only when the literal divisor is non-zero;
 - shifts and bit-ops are not folded in slice 1 (semantic subtleties);
-- `&&`/`||` fold freely — the interpreter evaluates both sides eagerly, so
-  there is no short-circuit behavior to preserve;
+- `&&`/`||` fold only when both operands are literals. They stop at their
+  left operand when it settles the answer, so a fold may never drop or add
+  the evaluation of a non-literal side;
 - a statement expression is dropped only when it is a bare literal or
   variable — `v[i]` (bounds trap) and calls (effects) always stay.
 
