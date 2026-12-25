@@ -154,6 +154,29 @@ A code cell's status is `ok`, `error` (with the trap in `error`), `stopped`
 runs first, so the cell sees the session it would see in a full run; this is
 how the editor runs a single cell.
 
+### Other languages in a notebook
+
+A notebook can hold code in another language as a `foreign` capsule: Python,
+TypeScript, C, C++, Rust, Zig, Go, Java, C#, Julia, and others. The capsule is
+typed at its boundary (`input`, `output`) and carries `mock` fixtures, so a
+cell that calls it is checked like any call.
+[examples/notebooks/polyglot.fgx](../examples/notebooks/polyglot.fgx) has a
+Python capsule that converts temperatures and a TypeScript one that labels
+them, called from cells over a CSV `data` section, ending in a table and a
+chart.
+
+Calling a capsule runs foreign code, so a notebook does it only when asked:
+
+```sh
+fgx notebook run examples/notebooks/polyglot.fgx --live
+```
+
+`--live` takes the grants `fgx run --live` takes (`--allow-effects`,
+`--grant-fs`, `--grant-net`, `--grant-env`), and `notebook render` takes it
+too. Without it, the first cell that calls a capsule stops with
+`capsule_call_not_permitted`, and the run stays deterministic. In VS Code the
+setting `forgentex.notebookLive` runs cells live.
+
 ## A page of a run
 
 ```sh
@@ -203,13 +226,34 @@ slices text at those lines and does not parse the language itself.
 Running a cell runs the notebook through it, from a fresh session each time.
 Tables appear as HTML tables, with the table JSON alongside for anything that
 reads outputs; a notebook with diagnostics is not run, and the cell shows
-them. Outputs are not saved into the file.
+them. Outputs are not saved into the file. A capsule's `code:` block is
+highlighted in its own language, and with `forgentex.notebookLive` on, a cell
+that calls it runs it; off, the cell stops and names the setting.
+
+The notebook's toolbar switches every cell between the human view (`.fgx`)
+and the agent view (`.fgai`): **Agent View (.fgai)** and **Human View
+(.fgx)**, also in the command palette. Prose stays prose; every code and
+definition cell is shown in the other syntax, a capsule's foreign code as it
+is. The file on disk stays `.fgx`: a cell shown in the agent view keeps the
+text it was shown from, so while it is unchanged, switching back, saving, and
+running use that text exactly, comments included; once edited, its `.fgai` is
+converted by `fgx fmt`, and a cell that is not valid `.fgai` refuses to be
+saved rather than be written wrong. A cell is checked as part of its notebook,
+when it runs, never alone.
+
+Each cell's status bar names the language its code is in, with an icon, and
+**Open as Text** and **Open as Notebook** switch between the editors. A cell
+after one that stopped the run says which cell stopped it, and why.
+**Generate** asks the coding agents installed in VS Code (Claude Code, Codex,
+Google Antigravity) for a new cell, checks what they write with `fgx check`,
+and shows their runs in the Agents view; see
+[the extension](vscode_extension.md#agents).
 
 ## Not yet
 
-- **Live effects.** A notebook runs in the deterministic interpreter, without
-  host file, network, or capsule access; the grants `fgx run --live` takes
-  come with the kernel.
+- **A live session.** `--live` runs a notebook's capsules and host access
+  for one run; a capsule's warm worker does not outlive it, since every run
+  starts a fresh process (see the kernel, below).
 - **A kernel.** Running a cell re-runs every cell before it. A long-running
   kernel that keeps the session between runs matters once a cell is expensive,
   such as a call to a model.

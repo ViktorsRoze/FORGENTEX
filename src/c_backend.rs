@@ -1591,7 +1591,10 @@ fn combined_program(project: &Project) -> Program {
     for module in &project.modules {
         items.extend(module.program.items.clone());
     }
-    Program { items }
+    Program {
+        items,
+        elide: Default::default(),
+    }
 }
 
 fn function_has_native_vec(function: &FunctionDecl) -> bool {

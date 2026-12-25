@@ -9,7 +9,7 @@ as `.fgx`.
 ## File
 
 ```text
-file        ::= item*
+file        ::= ("ELIDE" ident ("," ident)*)? item*   # the kinds: let_types
 item        ::= attribute* (const_decl | struct_decl | enum_decl | trait_decl | trait_impl
               | function_decl | test_decl | capsule_decl | share_decl
               | pipeline_decl | data_decl | blob_decl | note_decl)

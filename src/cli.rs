@@ -313,10 +313,45 @@ fn cmd_parse(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `fgx fmt <file> [--to fgx|fgai] [--explicit | --elide <kinds>]`: the file
+/// in its canonical layout. A file is written in the style it declares;
+/// `--explicit` writes everything an elision leaves out and drops the
+/// declaration, and `--elide let_types` declares elisions and leaves out what
+/// they cover. See `elide.rs`.
 fn cmd_fmt(args: &[String]) -> Result<(), String> {
     let file = required_arg(args, 0, "fmt <file> --to fgx|fgai")?;
     let to = option_value(args, "--to").unwrap_or("fgx");
-    let program = read_program(file)?;
+    let mut program = read_program(file)?;
+    // The formatter writes the program, and comments are not part of it yet,
+    // so a file's comments would be lost. An editor that replaces the file
+    // with this output passes `--keep-comments` and is refused instead.
+    if args.iter().any(|arg| arg == "--keep-comments") {
+        let source =
+            fs::read_to_string(file).map_err(|err| format!("failed to read {file}: {err}"))?;
+        let comments = crate::lexer::lex(file, &source).comments;
+        if let Some(first) = comments.first() {
+            return Err(format!(
+                "not formatted: fgx fmt does not keep comments yet, and this file has {} (the first on line {}); formatting would delete them",
+                comments.len(),
+                first.span.start_line
+            ));
+        }
+    }
+    let explicit = args.iter().any(|arg| arg == "--explicit");
+    let elide = option_value(args, "--elide");
+    if explicit && elide.is_some() {
+        return Err(
+            "--explicit writes everything and --elide leaves things out; pass one".to_string(),
+        );
+    }
+    if explicit {
+        program = crate::elide::explicit(&program);
+    }
+    if let Some(kinds) = elide {
+        for kind in kinds.split(',') {
+            program.elide.declare(kind.trim())?;
+        }
+    }
     match to {
         "fgx" => print!("{}", format_human(&program)),
         "fgai" => print!("{}", format_agent(&program)),
@@ -1113,6 +1148,7 @@ fn program_at_revision(file: &str, rev: &str) -> Result<crate::ast::Program, Str
 fn item_hash(item: &crate::ast::Item) -> String {
     let program = crate::ast::Program {
         items: vec![item.clone()],
+        elide: Default::default(),
     };
     crate::patch::node_hash(&program, crate::ast::item_node_id(item)).unwrap_or_default()
 }
@@ -2850,13 +2886,57 @@ fn cmd_patch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a `--live` run may reach, from its flags, or `None` without `--live`:
+/// capsules call their real runtimes, and files, endpoints, and environment
+/// variables are reachable as granted. Shared by `fgx run` and
+/// `fgx notebook run`, so both grant the same way.
+fn live_grants(args: &[String]) -> Option<crate::interp::LiveGrants> {
+    if !args.iter().any(|arg| arg == "--live") {
+        return None;
+    }
+    let split = |value: &str| {
+        value
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>()
+    };
+    // rt.3: warm workers (one persistent process per capsule) are the
+    // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
+    // auto-respawn on worker death. `--cold` restores per-call spawn;
+    // `--warm` is accepted for compatibility (it is the default).
+    let warm = !args.iter().any(|arg| arg == "--cold");
+    // `--trusted` is the operator's explicit acceptance that managed
+    // capsules may run even when they declare limits the runtime cannot
+    // enforce; those are waived and named in the call's receipt. Every
+    // enforceable limit still applies. A capsule can never grant this.
+    Some(crate::interp::LiveGrants {
+        capsule_effects: option_value(args, "--allow-effects").map(split),
+        fs: option_value(args, "--grant-fs")
+            .map(split)
+            .unwrap_or_default(),
+        net: option_value(args, "--grant-net")
+            .map(split)
+            .unwrap_or_default(),
+        env: option_value(args, "--grant-env")
+            .map(split)
+            .unwrap_or_default(),
+        policy: crate::interp::CapsulePolicy {
+            warm,
+            managed: crate::managed_exec::ManagedPolicy {
+                trusted: args.iter().any(|arg| arg == "--trusted"),
+            },
+        },
+    })
+}
+
 /// `fgx notebook run <file> [--json] [--through <cell-id>]`: run a file's
 /// cells in order, in one session, and print each cell's outputs. A file with
 /// diagnostics is not run, as for `fgx run`; a cell that fails stops the run,
 /// and the report says which. `--through` stops after one cell, which is how
 /// an editor runs a single cell against the session before it.
 fn cmd_notebook(args: &[String]) -> Result<(), String> {
-    let usage = "notebook run <file> [--json] [--through <cell-id>] | notebook render <file> [--out <file>] [--fragment] | notebook cells <file>";
+    let usage = "notebook run <file> [--json] [--through <cell-id>] [--live ...] | notebook render <file> [--out <file>] [--fragment] [--live ...] | notebook cells <file>";
     match args.first().map(String::as_str) {
         Some("cells") => return cmd_notebook_cells(args),
         Some("render") => return cmd_notebook_render(args, usage),
@@ -2875,7 +2955,7 @@ fn cmd_notebook(args: &[String]) -> Result<(), String> {
             return Err(format!("{file} has no cell {target}"));
         }
     }
-    let run = crate::interp::notebook::run_notebook_through(&program, through);
+    let run = crate::interp::notebook::run_notebook_live(&program, through, live_grants(args));
     if args.iter().any(|arg| arg == "--json") {
         print!("{}", run.to_json());
     } else {
@@ -2923,7 +3003,7 @@ fn read_checked_notebook(file: &str) -> Result<crate::ast::Program, String> {
 fn cmd_notebook_render(args: &[String], usage: &str) -> Result<(), String> {
     let file = required_arg(args, 1, usage)?;
     let program = read_checked_notebook(file)?;
-    let run = crate::interp::notebook::run_notebook(&program);
+    let run = crate::interp::notebook::run_notebook_live(&program, None, live_grants(args));
     let form = if args.iter().any(|arg| arg == "--fragment") {
         crate::interp::notebook_html::PageForm::Fragment
     } else {
@@ -3038,40 +3118,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 backend_kind.info().name
             ));
         }
-        let split = |value: &str| {
-            value
-                .split(',')
-                .map(|item| item.trim().to_string())
-                .filter(|item| !item.is_empty())
-                .collect::<Vec<_>>()
-        };
-        // rt.3: warm workers (one persistent process per capsule) are the
-        // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
-        // auto-respawn on worker death. `--cold` restores per-call spawn;
-        // `--warm` is accepted for compatibility (it is the default).
-        let warm = !args.iter().any(|arg| arg == "--cold");
-        // `--trusted` is the operator's explicit acceptance that managed
-        // capsules may run even when they declare limits the runtime cannot
-        // enforce; those are waived and named in the call's receipt. Every
-        // enforceable limit still applies. A capsule can never grant this.
-        Some(crate::interp::LiveGrants {
-            capsule_effects: option_value(args, "--allow-effects").map(split),
-            fs: option_value(args, "--grant-fs")
-                .map(split)
-                .unwrap_or_default(),
-            net: option_value(args, "--grant-net")
-                .map(split)
-                .unwrap_or_default(),
-            env: option_value(args, "--grant-env")
-                .map(split)
-                .unwrap_or_default(),
-            policy: crate::interp::CapsulePolicy {
-                warm,
-                managed: crate::managed_exec::ManagedPolicy {
-                    trusted: args.iter().any(|arg| arg == "--trusted"),
-                },
-            },
-        })
+        live_grants(args)
     } else {
         None
     };
@@ -3627,7 +3674,7 @@ Commands:\n\
   fgx diagnose <file> --json\n\
   fgx diagnostics list [--json]\n\
   fgx explain <diagnostic-code> [--json]\n\
-  fgx fmt <file> --to fgx|fgai\n\
+  fgx fmt <file> --to fgx|fgai [--explicit | --elide let_types]\n\
   fgx read <file> [--session <state>] [--fresh]\n\
   fgx builtins [<filter>] [--json]\n\
   fgx roundtrip <file> --to fgx|fgai\n\

@@ -7,6 +7,7 @@ const vscode = require("vscode");
 
 const { registerProjectFilesystem } = require("./projectFs");
 const { registerNotebook } = require("./notebook");
+const { registerAgents } = require("./agents");
 
 const FGX_LANGUAGES = [
   { language: "forgentex-fgx", extension: ".fgx" },
@@ -42,7 +43,8 @@ const HUMAN_COMPLETIONS = {
   effects: [
     "alloc", "cpu", "cpu.render", "fs.read", "fs.write", "io.read", "io.write",
     "media.encode", "network.read", "network.write", "crypto.hash",
-    "crypto.sign", "concurrency.task", "concurrency.channel", "gpu.render"
+    "crypto.sign", "concurrency.task", "concurrency.channel", "gpu.render",
+    "clock.read", "env.read", "random"
   ],
   bindings: ["read", "rw", "move", "update"]
 };
@@ -50,10 +52,10 @@ const HUMAN_COMPLETIONS = {
 const AGENT_COMPLETIONS = {
   keywords: [
     "M", "IMPORT", "EXPORT", "PUB", "S", "EN", "TR", "IM", "F", "UF", "CONST",
-    "TYPE", "LET", "SET", "R", "REQ", "IF", "EI", "EL", "MT", "FOR", "WH",
+    "TYPE", "LET", "SET", "R", "REQ", "IF", "EI", "EL", "MT", "FOR", "FE", "WH",
     "BR", "CN", "SHARE", "CAP", "ENDCAP", "IN", "OUT", "SBX", "CODE", "BIND",
     "PIPELINE", "ENDPIPELINE", "STAGE", "EDGE", "VIA", "TEST", "XTEST",
-    "EXPECT", "ASM", "OP", "true", "false"
+    "EXPECT", "ASM", "OP", "ELIDE", "true", "false"
   ],
   types: HUMAN_COMPLETIONS.types,
   effects: HUMAN_COMPLETIONS.effects,
@@ -88,10 +90,40 @@ const DECLARATION_PATTERNS = [
   }
 ];
 
+// Code Spell Checker takes a language's words from the extension that knows
+// them, through its `registerConfig`, as its dictionary extensions do.
+// cspell/cspell-ext.json names Forgentex's words for its files and leaves a
+// capsule's foreign code to that language's own tools.
+const SPELL_CHECKER = "streetsidesoftware.code-spell-checker";
+
+async function registerSpelling(extensionPath) {
+  const checker = vscode.extensions.getExtension(SPELL_CHECKER);
+  if (!checker) {
+    return false;
+  }
+  const api = checker.isActive ? checker.exports : await checker.activate();
+  if (!api || typeof api.registerConfig !== "function") {
+    return false;
+  }
+  api.registerConfig(path.join(extensionPath, "cspell", "cspell-ext.json"));
+  return true;
+}
+
 function activate(context) {
   const diagnostics = vscode.languages.createDiagnosticCollection("forgentex");
   context.subscriptions.push(diagnostics);
-  registerNotebook(context, vscode, runFgxFull);
+  const notebooks = registerNotebook(context, vscode, runFgxFull);
+  registerAgents(context, vscode, runFgxFull, notebooks);
+
+  // Code Spell Checker, installed now or later, learns the language's words.
+  let spelling = false;
+  const learnSpelling = () => {
+    if (!spelling) {
+      registerSpelling(context.extensionPath || __dirname).then((done) => { spelling = done; }, () => {});
+    }
+  };
+  learnSpelling();
+  context.subscriptions.push(vscode.extensions.onDidChange(learnSpelling));
 
   for (const selector of FGX_LANGUAGES) {
     context.subscriptions.push(
@@ -320,8 +352,16 @@ async function runDiagnostics(collection) {
   }
 }
 
+// A notebook cell is not a file: it is one item of its notebook, which the
+// notebook checks whole when a cell runs. Checked or formatted alone, a cell
+// that uses another cell's definitions would be reported wrong, and a cell
+// shown in the agent view would be read as `.fgx`.
 function isSourceDocument(document) {
-  return Boolean(document) && SOURCE_LANGUAGE_IDS.has(document.languageId);
+  return (
+    Boolean(document) &&
+    SOURCE_LANGUAGE_IDS.has(document.languageId) &&
+    !(document.uri && document.uri.scheme === "vscode-notebook-cell")
+  );
 }
 
 // Check one document and publish its diagnostics. Returns the diagnostic count,
@@ -407,7 +447,7 @@ function mirrorToScratch(document) {
 
 class ForgentexFormattingProvider {
   async provideDocumentFormattingEdits(document) {
-    if (config().get("languageServiceMode") === "disabled") {
+    if (config().get("languageServiceMode") === "disabled" || !isSourceDocument(document)) {
       return [];
     }
     const onDisk = !document.isUntitled && !document.isDirty;
@@ -417,11 +457,20 @@ class ForgentexFormattingProvider {
     }
     const to = document.languageId === "forgentex-fgai" ? "fgai" : "fgx";
     try {
-      const formatted = await runFgx(
-        ["fmt", target, "--to", to],
-        workspaceRootFor(document.isUntitled ? undefined : document.uri.fsPath),
-        { quiet: false }
+      // `fgx fmt` does not keep comments yet. With `--keep-comments` it
+      // refuses a file that has some rather than print it without them, and
+      // the document is left as it is, with the reason in the status bar
+      // (not a popup, since format-on-save would raise one on every save).
+      const result = await runFgxFull(
+        ["fmt", target, "--to", to, "--keep-comments"],
+        workspaceRootFor(document.isUntitled ? undefined : document.uri.fsPath)
       );
+      if (result.code !== 0) {
+        const reason = (result.stderr || "").trim().split("\n")[0];
+        vscode.window.setStatusBarMessage(`Forgentex: ${reason || "fgx fmt failed"}`, 8000);
+        return [];
+      }
+      const formatted = result.stdout;
       if (!formatted || formatted === document.getText()) {
         return [];
       }
@@ -777,6 +826,7 @@ module.exports = {
   // Internals exercised by test/extension-smoke.js, which drives the extension
   // against the real fgx binary with a stubbed vscode module.
   __test: {
+    registerSpelling,
     checkDocument,
     mirrorToScratch,
     isSourceDocument,

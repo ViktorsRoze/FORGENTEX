@@ -34,6 +34,7 @@ pub mod doctor;
 pub mod dotnet_run;
 pub mod edit_bench;
 pub mod effects;
+pub mod elide;
 pub mod ffi;
 pub mod foreign_debug;
 pub mod forgepack;

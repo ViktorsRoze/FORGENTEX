@@ -32,7 +32,7 @@ backends):
 ```text
 if_not_bool @function.label: if condition must be bool (found str)
 return_type_mismatch @function.label: return expression does not match function return type (expected str, found i64)
-local_type_required @function.count: let binding 'n' requires an explicit type (found $int)
+local_type_required @function.count: let binding 'n' requires an explicit type: an untyped literal or an empty list does not say which (found $int)
 ```
 
 A line is `code node: message`, then the expected and found types wherever
@@ -48,7 +48,7 @@ every field, for anything that parses the report.
 | Code | Meaning | Common patch kinds |
 | --- | --- | --- |
 | `type_mismatch` | `let` annotation and expression disagree. | `insert_explicit_cast`, `replace_local_type` |
-| `local_type_required` | Local `let` binding omits an explicit type. | `add_local_type_annotation` |
+| `local_type_required` | A `let` omits its type, in a file that does not declare `@elide(let_types)` or where its initializer (an untyped literal, an empty list) does not say the type. | `add_local_type_annotation` |
 | `return_type_mismatch` | Return expression or bare return disagrees with function return type. | `replace_return_type`, `insert_explicit_cast`, `replace_return_expression` |
 | `require_not_bool` | `require` condition is not `bool`. | `replace_require_condition` |
 | `if_not_bool` | The condition of an `if` statement or an `if` expression is not `bool`. | `replace_if_condition` |

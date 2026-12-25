@@ -32,7 +32,10 @@ function newestBuild() {
 const NOT_SOURCE = new Set(["Patch Operation"]);
 
 // Snippets that only make sense inside a function body; wrap them in one.
-const NEEDS_FUNCTION = new Set(["While Loop", "Match"]);
+const NEEDS_FUNCTION = new Set([
+  "While Loop", "Match", "For Each", "For Indexed", "For Map", "For Range",
+  "If Let", "Match Option", "Map Literal", "Text Block"
+]);
 
 // Extra context some snippets need to type-check on their own.
 const PRELUDE = {
@@ -40,6 +43,17 @@ const PRELUDE = {
   "Inline Test": "fn call() -> i32:\n    return 0\n\n",
   // A remark is about something, so it needs something to be about.
   Note: "data name csv:\n    content:\n        region,units\n\n"
+};
+
+// What a statement snippet's host function takes and declares, so the names
+// its placeholders use exist and it checks as it would in a real function.
+const HOST = {
+  "For Each": { params: "items: &[i32]" },
+  "For Indexed": { params: "items: &[i32]" },
+  "For Map": { params: "map: Map[str, i32]" },
+  "If Let": { params: "option: Option[i32]" },
+  "Match Option": { params: "option: Option[i32]" },
+  "Map Literal": { effects: "alloc" }
 };
 
 // Replace ${1:default} and ${1} with their default text, innermost first.
@@ -80,10 +94,12 @@ for (const [name, snippet] of Object.entries(snippets)) {
     source = source.split("\n").map((line) => `    ${line}`).join("\n");
     // Only declare the enum parameter for snippets whose prelude defines it,
     // or the wrapper itself would reference an unknown type.
+    const host = HOST[name] || {};
     const params = /enum Name/.test(PRELUDE[name] || "")
       ? "limit: i32, value: Name"
-      : "limit: i32";
-    source = `fn snippet_host(${params}) -> i32:\n    let total: i32 = 0\n${source}\n    return total\n`;
+      : ["limit: i32", host.params].filter(Boolean).join(", ");
+    const effects = host.effects ? ` effects [${host.effects}]` : "";
+    source = `fn snippet_host(${params}) -> i32${effects}:\n    let total: i32 = 0\n${source}\n    return total\n`;
   }
   source = (PRELUDE[name] || "") + source;
   if (!source.endsWith("\n")) {

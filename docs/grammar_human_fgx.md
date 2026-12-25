@@ -14,12 +14,23 @@ Notation:
 ## File
 
 ```text
-file        ::= blank_line* item (blank_line+ item)* blank_line*
+file        ::= blank_line* (elide_decl blank_line*)? item (blank_line+ item)* blank_line*
+elide_decl  ::= "@elide(" ident ("," ident)* ")" newline   # the kinds: let_types
 item        ::= attribute* (const_decl | struct_decl | enum_decl | trait_decl | trait_impl
               | function_decl | test_decl | capsule_decl | share_decl
               | pipeline_decl | data_decl | blob_decl | note_decl)
 blank_line  ::= newline
 ```
+
+A file that leaves something out says so at its top, before its first item:
+`@elide(let_types)` (`ELIDE let_types` in `.fgai`). Under `let_types` a
+`let` may leave out its type when its initializer's type is concrete,
+`let n = norm(p)`; an untyped literal or an empty list says no type, so its
+binding keeps its own. The parser puts every such type back, so the checker,
+the interpreter, the backends, and the canonical form see the explicit
+program, and the declaration is not part of it. `fgx fmt` writes a file in
+the style it declares, `--explicit` writes everything, and `--elide
+let_types` converts a file. See the [design charter](design_charter.md).
 
 ## Declarations
 

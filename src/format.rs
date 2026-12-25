@@ -6,7 +6,19 @@ use crate::ast::{
 };
 
 pub fn format_human(program: &Program) -> String {
+    // A file that declares elisions is written as it declares, so `fgx fmt`
+    // keeps its style; `elide::explicit` gives the other.
+    let elided;
+    let program = if program.elide.any() {
+        elided = crate::elide::elided(program);
+        &elided
+    } else {
+        program
+    };
     let mut out = String::new();
+    if program.elide.any() {
+        out.push_str(&format!("@elide({})\n\n", program.elide.names().join(", ")));
+    }
     for (idx, item) in program.items.iter().enumerate() {
         if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");
@@ -32,7 +44,17 @@ pub fn format_human(program: &Program) -> String {
 }
 
 pub fn format_agent(program: &Program) -> String {
+    let elided;
+    let program = if program.elide.any() {
+        elided = crate::elide::elided(program);
+        &elided
+    } else {
+        program
+    };
     let mut out = String::new();
+    if program.elide.any() {
+        out.push_str(&format!("ELIDE {}\n", program.elide.names().join(",")));
+    }
     for (idx, item) in program.items.iter().enumerate() {
         if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");

@@ -1333,6 +1333,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
         return Some(hash_text(
             &Program {
                 items: vec![Item::Struct(decl.clone())],
+                elide: Default::default(),
             }
             .to_canonical_json(),
         ));
@@ -1347,6 +1348,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
         return Some(hash_text(
             &Program {
                 items: vec![Item::Function(function.clone())],
+                elide: Default::default(),
             }
             .to_canonical_json(),
         ));
@@ -1361,6 +1363,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
     Some(hash_text(
         &Program {
             items: vec![item.clone()],
+            elide: Default::default(),
         }
         .to_canonical_json(),
     ))

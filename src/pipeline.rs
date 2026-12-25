@@ -4687,7 +4687,10 @@ mod reviewed_buffer_tests {
             crate::crypto::sha256_hex(&u64::MAX.to_le_bytes())
         );
         assert!(value_matches_type(
-            &Program { items: Vec::new() },
+            &Program {
+                items: Vec::new(),
+                elide: Default::default()
+            },
             &value,
             &ty
         ));
@@ -4705,7 +4708,10 @@ mod reviewed_buffer_tests {
         let out_of_range = Value::Array(vec![Value::Int(65_536)]);
         assert!(buffer_receipt(&u16_vector, &out_of_range, None).is_err());
         assert!(!value_matches_type(
-            &Program { items: Vec::new() },
+            &Program {
+                items: Vec::new(),
+                elide: Default::default()
+            },
             &out_of_range,
             &u16_vector
         ));
@@ -4714,7 +4720,10 @@ mod reviewed_buffer_tests {
         let negative_unsigned = Value::Array(vec![Value::Int(-1)]);
         assert!(buffer_receipt(&u64_vector, &negative_unsigned, None).is_err());
         assert!(!value_matches_type(
-            &Program { items: Vec::new() },
+            &Program {
+                items: Vec::new(),
+                elide: Default::default()
+            },
             &negative_unsigned,
             &u64_vector
         ));
@@ -4771,7 +4780,10 @@ mod reviewed_buffer_tests {
             let value = Value::Array(vec![invalid]);
             assert!(buffer_receipt(&f32_vector, &value, None).is_err());
             assert!(!value_matches_type(
-                &Program { items: Vec::new() },
+                &Program {
+                    items: Vec::new(),
+                    elide: Default::default()
+                },
                 &value,
                 &f32_vector
             ));
@@ -4780,7 +4792,10 @@ mod reviewed_buffer_tests {
         let not_exact_at_f32_width = Value::Array(vec![Value::Float(0.1_f64)]);
         assert!(buffer_receipt(&f32_vector, &not_exact_at_f32_width, None).is_err());
         assert!(!value_matches_type(
-            &Program { items: Vec::new() },
+            &Program {
+                items: Vec::new(),
+                elide: Default::default()
+            },
             &not_exact_at_f32_width,
             &f32_vector
         ));

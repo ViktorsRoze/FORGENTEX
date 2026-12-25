@@ -1502,6 +1502,17 @@
    }
   },
   {
+   "file": "examples/notebooks/polyglot.fgx",
+   "human": {
+    "o200k_base": 826,
+    "cl100k_base": 822
+   },
+   "agent": {
+    "o200k_base": 841,
+    "cl100k_base": 837
+   }
+  },
+  {
    "file": "examples/notebooks/triage.fgx",
    "human": {
     "o200k_base": 603,
@@ -1942,6 +1953,17 @@
    }
   },
   {
+   "file": "examples/tour/tour.fgx",
+   "human": {
+    "o200k_base": 614,
+    "cl100k_base": 613
+   },
+   "agent": {
+    "o200k_base": 634,
+    "cl100k_base": 633
+   }
+  },
+  {
    "file": "examples/ts/classify.fgx",
    "human": {
     "o200k_base": 103,
@@ -1966,12 +1988,12 @@
  ],
  "totals": {
   "human": {
-   "o200k_base": 46730,
-   "cl100k_base": 46622
+   "o200k_base": 48170,
+   "cl100k_base": 48057
   },
   "agent": {
-   "o200k_base": 46285,
-   "cl100k_base": 46014
+   "o200k_base": 47760,
+   "cl100k_base": 47484
   }
  }
 }

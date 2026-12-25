@@ -195,6 +195,21 @@ function cellResult(run, cellId) {
   };
 }
 
+/** The cell that stopped a run before `cellId` was reached, with its error. */
+function stoppedBy(run, cellId) {
+  const index = run.cells.findIndex((cell) => cell.id === cellId);
+  const before = index < 0 ? run.cells : run.cells.slice(0, index);
+  const stopper = before.find((cell) => cell.status !== "ok" && cell.status !== "skipped" && cell.error);
+  return stopper ? { id: stopper.id, error: stopper.error } : null;
+}
+
+/** What to do about a capsule call that a run without live capsules refused. */
+function liveHint(live, error) {
+  return !live && /capsule_call_not_permitted/.test(error)
+    ? "\nThat cell calls foreign code. Turn on the setting forgentex.notebookLive to run it in the language's own runtime."
+    : "";
+}
+
 /**
  * The diagnostics a run that was refused reported, as lines a person reads:
  * the cell's own first, then any elsewhere, since any of them keeps the
@@ -216,6 +231,119 @@ function diagnosticLines(stderr, cellId) {
     ...diagnostics.filter((item) => inCell(item.node)).map((item) => `${item.code}: ${item.message}`),
     ...diagnostics.filter((item) => !inCell(item.node)).map((item) => `${item.node} — ${item.code}: ${item.message}`)
   ];
+}
+
+// ---------------------------------------------------------------- views
+
+const HUMAN = "forgentex-fgx";
+const AGENT = "forgentex-fgai";
+
+function cellText(cell) {
+  return (cell.document ? cell.document.getText() : cell.value).replace(/\n+$/, "");
+}
+
+function cellLanguage(cell) {
+  return cell.document ? cell.document.languageId : cell.languageId;
+}
+
+/**
+ * One item's text in the other syntax, `to` being `fgai` or `fgx`, as
+ * `fgx fmt` writes it; or the reason it could not be.
+ */
+async function convertItem(runFgx, text, to) {
+  const from = to === "fgai" ? "fgx" : "fgai";
+  const scratch = scratchFile(`cell.${from}`, `${text}\n`);
+  try {
+    const { code, stdout, stderr } = await runFgx(["fmt", scratch.file, "--to", to], path.dirname(scratch.file));
+    if (code !== 0) {
+      return { ok: false, error: (stderr || "").trim() || `fgx fmt --to ${to} failed` };
+    }
+    return { ok: true, text: stdout.replace(/\n+$/, "") };
+  } finally {
+    scratch.cleanup();
+  }
+}
+
+/**
+ * A cell's text as the `.fgx` file holds it. In the human view it is the
+ * cell's own text. In the agent view it is the human text the cell was shown
+ * from, exactly, comments and layout included, while the agent text is
+ * unchanged; once edited, the agent text converted by `fgx fmt`. Throws if an
+ * edited agent cell is not valid `.fgai`, so nothing invalid is written.
+ */
+async function humanValue(runFgx, cell) {
+  const text = cellText(cell);
+  if (cellLanguage(cell) !== AGENT) {
+    return text;
+  }
+  const view = (cell.metadata || {}).forgentexView;
+  if (view && view.agent === text) {
+    return view.human;
+  }
+  const back = await convertItem(runFgx, text, "fgx");
+  if (!back.ok) {
+    throw new Error(`a cell in the agent view is not valid .fgai: ${back.error.split("\n")[0]}`);
+  }
+  return back.text;
+}
+
+// ---------------------------------------------------------------- tags
+
+// The language a capsule's code is written in, as its header names it, with
+// the icon its tag shows. The names follow `fgx`'s capsule languages.
+const LANGUAGE_TAGS = {
+  python: ["🐍", "Python"],
+  typescript: ["🔷", "TypeScript"],
+  javascript: ["🟨", "JavaScript"],
+  rust: ["🦀", "Rust"],
+  cpp: ["⚙️", "C++"],
+  c: ["⚙️", "C"],
+  cuda: ["🟩", "CUDA"],
+  go: ["🐹", "Go"],
+  java: ["☕", "Java"],
+  csharp: ["🟪", "C#"],
+  julia: ["🟣", "Julia"],
+  zig: ["⚡", "Zig"],
+  moonbit: ["🌙", "MoonBit"],
+  shell: ["🐚", "Shell"],
+  bash: ["🐚", "Bash"],
+  powershell: ["💠", "PowerShell"]
+};
+
+/**
+ * The tag a cell shows on its status bar: the language its code is written
+ * in, with an icon. A capsule (`foreign name lang …:`, `CAP name lang …`) is
+ * tagged with its foreign language and version; a data section with its
+ * format; everything else is Forgentex. `null` for prose.
+ */
+function cellTag(text, markup) {
+  if (markup) {
+    return null;
+  }
+  const head = String(text)
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line !== "" && !line.startsWith("#") && !line.startsWith("@") && !/^A\s+\w+$/.test(line)) || "";
+  const capsule = /^(?:foreign|CAP)\s+(\S+)\s+([a-z][a-z0-9_+-]*)(?:\s+(?:version\s+)?"([^"]*)")?/.exec(head);
+  if (capsule) {
+    const [, name, language, version] = capsule;
+    const [icon, label] = LANGUAGE_TAGS[language] || ["🧩", language];
+    return {
+      icon,
+      label: version ? `${label} ${version}` : label,
+      tooltip: `Foreign capsule ${name}: its code is ${label}, run in ${label}'s own runtime when notebook cells run live.`
+    };
+  }
+  const data = /^(?:data|DATA)\s+(\S+)\s+([a-z]+)/.exec(head);
+  if (data) {
+    return { icon: "📄", label: `Data · ${data[2]}`, tooltip: `Data section ${data[1]}, ${data[2]}.` };
+  }
+  const isCell = /^(?:cell|CELL)\s/.test(head);
+  return {
+    icon: "⭐",
+    label: isCell ? "Forgentex cell" : "Forgentex",
+    tooltip: isCell ? "A Forgentex code cell: run it to see its outputs." : "A Forgentex definition, used by the cells."
+  };
 }
 
 /** A scratch file in a fresh directory no other user can predict. */
@@ -243,10 +371,10 @@ function registerNotebook(context, vscode, runFgx) {
     }
   }
 
-  function toItem(cell) {
+  /** A cell as an item of the file; `value` is its human text (`humanValue`). */
+  function toItem(cell, value) {
     const meta = cell.metadata || {};
     const markup = cell.kind === vscode.NotebookCellKind.Markup;
-    const value = (cell.document ? cell.document.getText() : cell.value).replace(/\n+$/, "");
     return markup
       ? { kind: "markdown", name: meta.name || "note", value, trailing: meta.trailing ?? 2 }
       : { kind: "item", name: null, value, trailing: meta.trailing ?? 2 };
@@ -268,18 +396,28 @@ function registerNotebook(context, vscode, runFgx) {
       notebook.metadata = { leading: sliced.leading };
       return notebook;
     },
-    serializeNotebook(data) {
+    // A cell shown in the agent view is written as the human text it stands
+    // for, so the file on disk is always `.fgx`.
+    async serializeNotebook(data) {
       const leading = (data.metadata && data.metadata.leading) || 0;
-      return encoder.encode(joinItems({ leading, items: data.cells.map(toItem) }));
+      return encoder.encode(joinItems({ leading, items: await itemsOf(data.cells) }));
     }
   };
+
+  async function itemsOf(cells) {
+    const items = [];
+    for (const cell of cells) {
+      items.push(toItem(cell, await humanValue(runFgx, cell)));
+    }
+    return items;
+  }
 
   const controller = vscode.notebooks.createNotebookController(
     "forgentex-notebook-run",
     "forgentex-notebook",
     "Forgentex"
   );
-  controller.supportedLanguages = ["forgentex-fgx"];
+  controller.supportedLanguages = [HUMAN, AGENT];
   controller.supportsExecutionOrder = true;
   let order = 0;
   controller.executeHandler = async (cells, notebook) => {
@@ -293,7 +431,14 @@ function registerNotebook(context, vscode, runFgx) {
     execution.executionOrder = ++order;
     execution.start(Date.now());
     const all = notebook.getCells();
-    const assembled = { leading: 0, items: all.map(toItem) };
+    let assembled;
+    try {
+      assembled = { leading: 0, items: await itemsOf(all) };
+    } catch (error) {
+      execution.replaceOutput([errorOutput(vscode, "notebook not run", error.message)]);
+      execution.end(false, Date.now());
+      return;
+    }
     const source = joinItems(assembled);
     const starts = itemStartLines(assembled);
     const index = all.indexOf(cell);
@@ -318,15 +463,24 @@ function registerNotebook(context, vscode, runFgx) {
         execution.end(true, Date.now());
         return;
       }
+      // A cell that calls a capsule runs its foreign code only in a live run,
+      // which this workspace asks for by name; otherwise the call traps.
+      const live = vscode.workspace.getConfiguration("forgentex").get("notebookLive") === true;
       const { code, stdout, stderr } = await runFgx(
-        ["notebook", "run", scratch.file, "--json", "--through", target.id],
+        ["notebook", "run", scratch.file, "--json", "--through", target.id].concat(live ? ["--live"] : []),
         cwd
       );
       const outputs = [];
       let ok = code === 0;
       if (stdout.trim().startsWith("{")) {
-        const result = cellResult(JSON.parse(stdout), target.id);
-        if (result) {
+        const run = JSON.parse(stdout);
+        const result = cellResult(run, target.id);
+        const stopper = result && result.status === "skipped" ? stoppedBy(run, target.id) : null;
+        if (stopper) {
+          // An earlier cell stopped the run before this one: say which, and why.
+          outputs.push(errorOutput(vscode, `${target.id} not run`, `${stopper.id} stopped the run: ${stopper.error}${liveHint(live, stopper.error)}`));
+          ok = false;
+        } else if (result) {
           for (const items of result.outputs) {
             outputs.push(
               new vscode.NotebookCellOutput(
@@ -335,7 +489,7 @@ function registerNotebook(context, vscode, runFgx) {
             );
           }
           if (result.error) {
-            outputs.push(errorOutput(vscode, `${target.id} ${result.status}`, result.error));
+            outputs.push(errorOutput(vscode, `${target.id} ${result.status}`, result.error + liveHint(live, result.error)));
           }
           ok = result.status === "ok";
         }
@@ -349,13 +503,207 @@ function registerNotebook(context, vscode, runFgx) {
     }
   }
 
+  // ---------------------------------------------------------------- views
+  //
+  // The whole notebook switches between its human (.fgx) and agent (.fgai)
+  // views. Prose stays prose; every other cell is shown in the other syntax,
+  // and keeps the text it was shown from, so switching back, saving, and
+  // running use that text exactly while the cell is unchanged.
+
+  function replaceCell(cell, value, languageId, metadata) {
+    const data = new vscode.NotebookCellData(vscode.NotebookCellKind.Code, value, languageId);
+    data.metadata = metadata;
+    data.outputs = [...(cell.outputs || [])];
+    return vscode.NotebookEdit.replaceCells(new vscode.NotebookRange(cell.index, cell.index + 1), [data]);
+  }
+
+  function viewOf(notebook) {
+    return notebook.getCells().some((cell) => cellLanguage(cell) === AGENT) ? "agent" : "human";
+  }
+
+  function showView(notebook) {
+    return vscode.commands.executeCommand(
+      "setContext",
+      "forgentex.notebookView",
+      notebook && notebook.notebookType === "forgentex-notebook" ? viewOf(notebook) : "human"
+    );
+  }
+
+  /** Show every code and definition cell of `notebook` in `view`. */
+  async function setView(notebook, view) {
+    const edits = [];
+    const failures = [];
+    for (const cell of notebook.getCells()) {
+      if (cell.kind !== vscode.NotebookCellKind.Code) {
+        continue;
+      }
+      const shown = cellLanguage(cell);
+      if (view === "agent" && shown !== AGENT) {
+        const human = cellText(cell);
+        const agent = await convertItem(runFgx, human, "fgai");
+        if (!agent.ok) {
+          failures.push(`cell ${cell.index + 1}: ${agent.error.split("\n")[0]}`);
+          continue;
+        }
+        edits.push(replaceCell(cell, agent.text, AGENT, { ...(cell.metadata || {}), forgentexView: { human, agent: agent.text } }));
+      } else if (view === "human" && shown === AGENT) {
+        let human;
+        try {
+          human = await humanValue(runFgx, cell);
+        } catch (error) {
+          failures.push(`cell ${cell.index + 1}: ${error.message}`);
+          continue;
+        }
+        const { forgentexView, ...rest } = cell.metadata || {};
+        edits.push(replaceCell(cell, human, HUMAN, rest));
+      }
+    }
+    if (edits.length > 0) {
+      const edit = new vscode.WorkspaceEdit();
+      edit.set(notebook.uri, edits);
+      await vscode.workspace.applyEdit(edit);
+    }
+    if (failures.length > 0) {
+      vscode.window.showWarningMessage(
+        `Forgentex: ${failures.length} cell(s) stayed in the ${view === "agent" ? "human" : "agent"} view. ${failures.join(" ")}`
+      );
+    }
+    await showView(notebook);
+  }
+
+  function activeForgentexNotebook() {
+    const editor = vscode.window.activeNotebookEditor;
+    return editor && editor.notebook.notebookType === "forgentex-notebook" ? editor.notebook : null;
+  }
+
+  async function switchTo(view) {
+    const notebook = activeForgentexNotebook();
+    if (notebook) {
+      await setView(notebook, view);
+    }
+  }
+
+  // ---------------------------------------------------------------- tags
+  //
+  // Every cell's status bar names the language its code is written in, and a
+  // cell an agent wrote names the agent.
+
+  const tagsChanged = new vscode.EventEmitter();
+  const tags = {
+    onDidChangeCellStatusBarItems: tagsChanged.event,
+    provideCellStatusBarItems(cell) {
+      const items = [];
+      const tag = cellTag(cellText(cell), cell.kind === vscode.NotebookCellKind.Markup);
+      if (tag) {
+        const view = cellLanguage(cell) === AGENT ? " · .fgai" : "";
+        const item = new vscode.NotebookCellStatusBarItem(`${tag.icon} ${tag.label}${view}`, vscode.NotebookCellStatusBarAlignment.Left);
+        item.tooltip = tag.tooltip;
+        items.push(item);
+      }
+      const meta = cell.metadata || {};
+      if (meta.generatedBy) {
+        const item = new vscode.NotebookCellStatusBarItem(
+          `✨ ${meta.generatedBy}${meta.checks === false ? " · does not check yet" : ""}`,
+          vscode.NotebookCellStatusBarAlignment.Left
+        );
+        item.tooltip = `Written by ${meta.generatedBy} for: ${meta.request || "a request"}`;
+        items.push(item);
+      }
+      return items;
+    }
+  };
+
+  // ---------------------------------------------------------------- text or notebook
+  //
+  // A .fgx file opens as text or as a notebook. The switch is a button on
+  // the editor's title bar and the notebook's toolbar, and a labelled item on
+  // the status bar, so it is in view whichever is open.
+
+  const switcher = vscode.window.createStatusBarItem("forgentex.openAs", vscode.StatusBarAlignment.Left, 100);
+  switcher.name = "Forgentex: text or notebook";
+
+  function showSwitcher() {
+    const notebook = activeForgentexNotebook();
+    const editor = vscode.window.activeTextEditor;
+    if (notebook) {
+      switcher.text = "$(file-code) Open as Text";
+      switcher.tooltip = "Show this Forgentex notebook as its .fgx source";
+      switcher.command = "forgentex.openAsText";
+      switcher.show();
+    } else if (editor && editor.document.uri.scheme === "file" && editor.document.uri.fsPath.endsWith(".fgx")) {
+      switcher.text = "$(notebook) Open as Notebook";
+      switcher.tooltip = "Show this .fgx file as a notebook: a cell per item, run in place";
+      switcher.command = "forgentex.openAsNotebook";
+      switcher.show();
+    } else {
+      switcher.hide();
+    }
+  }
+
+  /** Reopen the active .fgx file in the other editor, replacing its tab. */
+  async function reopenAs(uri, editorId) {
+    const target = uri || activeUri();
+    if (!target) {
+      return;
+    }
+    const groups = vscode.window.tabGroups;
+    const previous = groups && groups.activeTabGroup && groups.activeTabGroup.activeTab;
+    const document = editorId === "default"
+      ? activeForgentexNotebook()
+      : vscode.window.activeTextEditor && vscode.window.activeTextEditor.document;
+    if (document && document.isDirty) {
+      await document.save();
+    }
+    await vscode.commands.executeCommand("vscode.openWith", target, editorId);
+    if (previous && groups.activeTabGroup.activeTab !== previous && groups.all.some((group) => group.tabs.includes(previous))) {
+      await groups.close(previous);
+    }
+    showSwitcher();
+  }
+
+  function activeUri() {
+    const notebook = activeForgentexNotebook();
+    if (notebook) {
+      return notebook.uri;
+    }
+    const editor = vscode.window.activeTextEditor;
+    return editor && editor.document.uri.fsPath.endsWith(".fgx") ? editor.document.uri : null;
+  }
+
+  /** The notebook's source as the .fgx file holds it, every cell in its human text. */
+  async function humanSource(notebook) {
+    const leading = (notebook.metadata && notebook.metadata.leading) || 0;
+    return joinItems({ leading, items: await itemsOf(notebook.getCells()) });
+  }
+
+  context.subscriptions.push(
+    vscode.notebooks.registerNotebookCellStatusBarItemProvider("forgentex-notebook", tags),
+    tagsChanged,
+    // A header edited into a capsule, or out of one, retags the cell.
+    vscode.workspace.onDidChangeNotebookDocument((event) => {
+      if (event.notebook.notebookType === "forgentex-notebook") {
+        tagsChanged.fire();
+      }
+    }),
+    switcher,
+    vscode.commands.registerCommand("forgentex.openAsNotebook", (uri) => reopenAs(uri, "forgentex-notebook")),
+    vscode.commands.registerCommand("forgentex.openAsText", (uri) => reopenAs(uri && uri.fsPath ? uri : null, "default")),
+    vscode.window.onDidChangeActiveTextEditor(showSwitcher),
+    vscode.window.onDidChangeActiveNotebookEditor(showSwitcher)
+  );
+  showSwitcher();
+
   context.subscriptions.push(
     vscode.workspace.registerNotebookSerializer("forgentex-notebook", serializer, {
       transientOutputs: true
     }),
-    controller
+    controller,
+    vscode.commands.registerCommand("forgentex.notebook.showAgentView", () => switchTo("agent")),
+    vscode.commands.registerCommand("forgentex.notebook.showHumanView", () => switchTo("human")),
+    vscode.window.onDidChangeActiveNotebookEditor((editor) => showView(editor && editor.notebook))
   );
-  return { serializer, controller };
+  showView(activeForgentexNotebook());
+  return { serializer, controller, setView, tags, humanSource, showSwitcher, switcher };
 }
 
 function errorOutput(vscode, name, message) {
@@ -363,6 +711,10 @@ function errorOutput(vscode, name, message) {
 }
 
 module.exports = {
+  cellTag,
+  stoppedBy,
+  convertItem,
+  humanValue,
   sliceItems,
   joinItems,
   itemStartLines,

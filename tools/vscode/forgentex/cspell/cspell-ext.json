@@ -1,0 +1,63 @@
+{
+  "version": "0.2",
+  "id": "forgentex",
+  "name": "Forgentex",
+  "description": "Spelling for Forgentex files: the language's keywords, built-ins, and runtime names are words, and a capsule's foreign code is left to its own language's tools.",
+  "readonly": true,
+  "dictionaryDefinitions": [
+    {
+      "name": "forgentex",
+      "path": "./forgentex-words.txt",
+      "description": "Forgentex keywords in both syntaxes, built-in functions, capsule languages, and runtimes."
+    }
+  ],
+  "patterns": [
+    {
+      "name": "forgentex-capsule-code",
+      "pattern": "/^([ \\t]*)code:[ \\t]*$(?:\\r?\\n(?:\\1[ \\t]+.*|[ \\t]*))*/gm",
+      "description": "A capsule's code block in .fgx: the lines indented under `code:`."
+    },
+    {
+      "name": "forgentex-capsule-code-fgai",
+      "pattern": "/^[ \\t]*CODE[ \\t]+\\d+[ \\t]*$[\\s\\S]*?(?=^[ \\t]*ENDCAP\\b|(?![\\s\\S]))/gm",
+      "description": "A capsule's code block in .fgai: from `CODE n` to `ENDCAP`."
+    },
+    {
+      "name": "forgentex-fgai-pointer",
+      "pattern": "/[&*](?:mut|const)(?=[A-Za-z_])\\w*/g",
+      "description": "A reference or pointer type in .fgai, written as one word: &mutstr, *constu8."
+    }
+  ],
+  "languageSettings": [
+    {
+      "languageId": "forgentex-fgx,forgentex-fgai,forgentex-fgp,forgentex-fgmap",
+      "locale": "*",
+      "dictionaries": [
+        "forgentex"
+      ],
+      "ignoreRegExpList": [
+        "forgentex-capsule-code",
+        "forgentex-capsule-code-fgai",
+        "forgentex-fgai-pointer"
+      ]
+    }
+  ],
+  "overrides": [
+    {
+      "filename": "**/*.fgx",
+      "languageId": "forgentex-fgx"
+    },
+    {
+      "filename": "**/*.fgai",
+      "languageId": "forgentex-fgai"
+    },
+    {
+      "filename": "**/*.fgp",
+      "languageId": "forgentex-fgp"
+    },
+    {
+      "filename": "**/*.fgmap",
+      "languageId": "forgentex-fgmap"
+    }
+  ]
+}

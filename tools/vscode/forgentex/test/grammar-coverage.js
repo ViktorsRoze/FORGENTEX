@@ -47,10 +47,12 @@ const AGENT_KEYWORDS = [
   "EXPECT_DIAGNOSTIC", "EXPORT", "F", "FOR", "I", "IF", "IM", "IMPORT", "IN",
   "LET", "M", "MOCK", "MT", "OP", "OUT", "PIPELINE", "PUB", "R", "REQ", "S",
   "SBX", "SET", "SHARE", "STAGE", "TEST", "TR", "TYPE", "UF", "VIA", "WH",
-  "XTEST",
+  "XTEST", "FE", "ELIDE",
   // Carried sections in the dense view.
   "DATA", "ENDDATA", "BODY", "BLOB", "ENDBLOB", "B64", "SIZE", "HASH", "STORE",
   "NOTE", "ENDNOTE", "TXT", "CRT", "MOD", "BY", "ON", "RE", "ST",
+  // Notebook cells.
+  "CELL", "MDCELL", "ENDCELL",
 ];
 
 const PRIMITIVE_TYPES = [
@@ -151,7 +153,9 @@ for (const command of registered) {
 
 // 3. Every configuration key the extension reads must be declared.
 const declaredConfig = Object.keys(manifest.contributes.configuration.properties);
-const readConfig = [...source.matchAll(/config\(\)\.get\(\s*"([^"]+)"/g)].map((m) => `forgentex.${m[1]}`);
+const readConfig = [
+  ...source.matchAll(/(?:config\(\)|getConfiguration\(\s*"forgentex"\s*\))\.get\(\s*"([^"]+)"/g)
+].map((m) => `forgentex.${m[1]}`);
 for (const key of new Set(readConfig)) {
   if (!declaredConfig.includes(key)) {
     fail(`extension.js reads undeclared configuration ${key}`);
@@ -163,6 +167,22 @@ checkCoverage("fgx.tmLanguage.json", HUMAN_KEYWORDS, "human keywords");
 checkCoverage("fgx.tmLanguage.json", PRIMITIVE_TYPES, "primitive types");
 checkCoverage("fgai.tmLanguage.json", AGENT_KEYWORDS, "agent keywords");
 checkCoverage("fgai.tmLanguage.json", PRIMITIVE_TYPES, "primitive types");
+
+// 5. The spell checker knows every .fgai keyword. It splits a word at `_`
+//    and checks only parts of four letters or more.
+const spellingWords = new Set(
+  fs.readFileSync(path.join(root, "cspell", "forgentex-words.txt"), "utf8")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"))
+    .map((word) => word.toLowerCase())
+);
+const unknownKeywords = AGENT_KEYWORDS
+  .flatMap((keyword) => keyword.split("_"))
+  .filter((part) => /^[A-Za-z]{4,}$/.test(part) && !spellingWords.has(part.toLowerCase()));
+if (unknownKeywords.length > 0) {
+  fail(`cspell/forgentex-words.txt lacks the agent keywords ${unknownKeywords.join(", ")}`);
+}
 
 if (failures > 0) {
   console.error(`\n${failures} check(s) failed`);

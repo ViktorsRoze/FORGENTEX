@@ -42,6 +42,7 @@ mod doctor;
 mod dotnet_run;
 mod edit_bench;
 mod effects;
+mod elide;
 mod enums;
 mod ffi;
 mod fn_values;

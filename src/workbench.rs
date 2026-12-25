@@ -116,6 +116,7 @@ pub fn context_json(
     let module = &project.modules[located.module_index];
     let item_program = Program {
         items: vec![located.item.clone()],
+        elide: Default::default(),
     };
     let canonical_symbol_source = format_human(&item_program);
     let unencoded_symbol_tokens = token_count(&canonical_symbol_source);
@@ -130,6 +131,7 @@ pub fn context_json(
         .map(|item| {
             token_count(&format_human(&Program {
                 items: vec![item.clone()],
+                elide: Default::default(),
             }))
         })
         .sum::<usize>();
@@ -140,6 +142,7 @@ pub fn context_json(
                 &options,
                 &format_human(&Program {
                     items: vec![item.clone()],
+                    elide: Default::default(),
                 }),
             )
             .map(|source| token_count(&source))
@@ -1169,7 +1172,10 @@ fn combined_program(project: &Project) -> Program {
     for module in &project.modules {
         items.extend(module.program.items.clone());
     }
-    Program { items }
+    Program {
+        items,
+        elide: Default::default(),
+    }
 }
 
 fn review_explanation(patch_review: &str, diagnostics_ok: bool) -> Vec<String> {
@@ -1472,6 +1478,7 @@ fn push_type_slice(out: &mut String, indent: usize, types: &[Item], trailing: bo
         out.push_str("{\n");
         let source = format_human(&Program {
             items: vec![item.clone()],
+            elide: Default::default(),
         });
         push_prop(out, indent + 2, "id", &quoted(item_id(item)), true);
         push_prop(out, indent + 2, "source", &quoted(&source), true);
@@ -1514,6 +1521,7 @@ fn push_type_slice_encoded(
         out.push_str("{\n");
         let canonical = format_human(&Program {
             items: vec![item.clone()],
+            elide: Default::default(),
         });
         let source = match codebook {
             Some(codebook) => codebook.encode_text(&canonical)?,

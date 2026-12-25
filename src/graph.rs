@@ -1015,7 +1015,10 @@ fn build_graph_from_seeds(
         items.extend(seed.program.items.clone());
     }
     symbols.sort_by(|left, right| left.id.cmp(&right.id));
-    let program = Program { items };
+    let program = Program {
+        items,
+        elide: Default::default(),
+    };
     let effects = analyze_effects(&program)
         .into_iter()
         .map(graph_effect_from)

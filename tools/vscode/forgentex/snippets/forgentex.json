@@ -159,5 +159,99 @@
       "        ${0:What needs attention.}"
     ],
     "description": "A remark attached to a node, by an agent or a person."
+  },
+  "Program": {
+    "prefix": "main",
+    "body": [
+      "fn main() -> i64 effects [${1:io.write}]:",
+      "    println(${2:\"hello\"})",
+      "    return 0"
+    ],
+    "description": "A program: `fgx run <file>` calls main, and what it returns is the exit status"
+  },
+  "Const": {
+    "prefix": "const",
+    "body": [
+      "const ${1:LIMIT}: ${2:i64} = ${3:10}"
+    ],
+    "description": "A named value known before the program runs"
+  },
+  "For Each": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items}:",
+      "    ${3:total += 1}"
+    ],
+    "description": "Walk a list, an array, or a slice"
+  },
+  "For Indexed": {
+    "prefix": "fori",
+    "body": [
+      "for ${1:i}, ${2:item} in ${3:items}:",
+      "    ${4:total += 1}"
+    ],
+    "description": "Walk a list with each element's position (a usize)"
+  },
+  "For Map": {
+    "prefix": "formap",
+    "body": [
+      "for ${1:key}, ${2:value} in ${3:map}:",
+      "    ${4:total += 1}"
+    ],
+    "description": "Walk a map's keys and values, in the order the keys were first set"
+  },
+  "For Range": {
+    "prefix": "forr",
+    "body": [
+      "for ${1:i}: ${2:i32} in ${3:0} .. ${4:limit}:",
+      "    ${5:total += i}"
+    ],
+    "description": "Count over a half-open range, in the integer type the loop names"
+  },
+  "If Let": {
+    "prefix": "iflet",
+    "body": [
+      "if let Some(${1:value}) = ${2:option}:",
+      "    ${3:total += 1}",
+      "else:",
+      "    ${4:total -= 1}"
+    ],
+    "description": "Take one case of an Option or a Result apart"
+  },
+  "Match Option": {
+    "prefix": "matchopt",
+    "body": [
+      "match ${1:option}:",
+      "    case Some(${2:value}):",
+      "        ${3:total += 1}",
+      "    case None:",
+      "        ${4:total -= 1}"
+    ],
+    "description": "Match an Option's two cases"
+  },
+  "Map Literal": {
+    "prefix": "map",
+    "body": [
+      "let ${1:ages}: Map[${2:str}, ${3:i64}] = {${4:\"ada\"}: ${5:36}}"
+    ],
+    "description": "A map literal, shorthand for map_of([keys], [values])"
+  },
+  "Text Block": {
+    "prefix": "text",
+    "body": [
+      "let ${1:message}: str = \"\"\"",
+      "    ${2:first line}",
+      "    ${3:second line}",
+      "    \"\"\""
+    ],
+    "description": "Text of several lines, indented with the code"
+  },
+  "Elide Let Types": {
+    "prefix": "elide",
+    "body": [
+      "@elide(let_types)",
+      ""
+    ],
+    "description": "At a file's top: its lets may leave out types the compiler restores"
   }
 }

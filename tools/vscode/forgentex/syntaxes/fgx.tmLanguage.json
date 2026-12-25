@@ -70,6 +70,56 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.triple.fgx",
+          "begin": "\"\"\"\\s*$",
+          "end": "^\\s*\"\"\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.fgx"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.fgx"
+            }
+          }
+        },
+        {
+          "name": "string.quoted.double.format.fgx",
+          "begin": "\\bf\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.fgx",
+              "match": "\\\\.|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.fgx",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.begin.fgx"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.end.fgx"
+                }
+              },
+              "patterns": [
+                {
+                  "name": "storage.modifier.format-spec.fgx",
+                  "match": "(?<!:):(?!:)[^{}:\"()\\[\\]]*(?=\\})"
+                },
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        },
+        {
           "name": "string.quoted.double.fgx",
           "begin": "\"",
           "end": "\"",
@@ -85,7 +135,7 @@
     "attributes": {
       "patterns": [
         {
-          "match": "(@)(repr|packed|aligned|endian|extern)\\b",
+          "match": "(@)(repr|packed|aligned|endian|extern|copy|exact|elide)\\b",
           "captures": {
             "1": {
               "name": "punctuation.definition.attribute.fgx"
@@ -107,6 +157,35 @@
     },
     "declarations": {
       "patterns": [
+        {
+          "match": "\\b(for)\\s+([A-Za-z_][A-Za-z0-9_]*(?:\\s*,\\s*[A-Za-z_][A-Za-z0-9_]*)?(?:\\s*:\\s*[A-Za-z0-9_\\[\\], ]+?)?)\\s+(in)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.loop.fgx"
+            },
+            "2": {
+              "patterns": [
+                {
+                  "include": "#types"
+                }
+              ]
+            },
+            "3": {
+              "name": "keyword.control.loop.fgx"
+            }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.declaration.fgx"
+            },
+            "2": {
+              "name": "variable.other.constant.fgx"
+            }
+          }
+        },
         {
           "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
@@ -177,7 +256,892 @@
     "capsule": {
       "patterns": [
         {
-          "match": "\\b(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c|cpp|rust|zig|python|javascript|js)\\b",
+          "name": "meta.capsule.c.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.c",
+              "patterns": [
+                {
+                  "include": "source.c"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cpp.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(cpp|c\\+\\+)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.cpp",
+              "patterns": [
+                {
+                  "include": "source.cpp"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cuda-cpp.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(cuda)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.cuda-cpp",
+              "patterns": [
+                {
+                  "include": "source.cuda-cpp"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.rust.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(rust)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.rust",
+              "patterns": [
+                {
+                  "include": "source.rust"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.zig.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(zig)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.zig",
+              "patterns": [
+                {
+                  "include": "source.zig"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.python.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(python)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.python",
+              "patterns": [
+                {
+                  "include": "source.python"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.js.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(javascript|js)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.js",
+              "patterns": [
+                {
+                  "include": "source.js"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.ts.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(typescript|ts)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.ts",
+              "patterns": [
+                {
+                  "include": "source.ts"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.go.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(go)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.go",
+              "patterns": [
+                {
+                  "include": "source.go"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.java.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(java)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.java",
+              "patterns": [
+                {
+                  "include": "source.java"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cs.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(csharp)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.cs",
+              "patterns": [
+                {
+                  "include": "source.cs"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.julia.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(julia)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.julia",
+              "patterns": [
+                {
+                  "include": "source.julia"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.moonbit.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(moonbit)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.moonbit",
+              "patterns": [
+                {
+                  "include": "source.moonbit"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.shell.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(shell|sh|bash)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.shell",
+              "patterns": [
+                {
+                  "include": "source.shell"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.powershell.fgx",
+          "begin": "^(\\s*)(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(powershell)\\b",
+          "end": "^(?!\\1\\s|\\s*$)",
+          "beginCaptures": {
+            "2": {
+              "name": "keyword.declaration.capsule.fgx"
+            },
+            "3": {
+              "name": "entity.name.function.capsule.fgx"
+            },
+            "4": {
+              "name": "support.constant.language.fgx"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^(\\s*)(code)(:)\\s*$",
+              "end": "^(?!\\1\\s|\\s*$)",
+              "beginCaptures": {
+                "2": {
+                  "name": "keyword.other.capsule.fgx"
+                }
+              },
+              "contentName": "meta.embedded.block.powershell",
+              "patterns": [
+                {
+                  "include": "source.powershell"
+                }
+              ]
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgx",
+              "match": "\\b(?:version|input|output|sandbox|bind|dep|env|mock|fixture)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgx",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "match": "\\b(foreign)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c|cpp|c\\+\\+|cuda|rust|zig|python|javascript|js|typescript|ts|go|java|csharp|julia|moonbit|shell|sh|bash|powershell)\\b",
           "captures": {
             "1": {
               "name": "keyword.declaration.capsule.fgx"
@@ -292,6 +1256,10 @@
         {
           "name": "support.type.builtin.fgx",
           "match": "\\b(?:Vec|Map|Set|Option|Result|Path|DirEntry|Task|TaskGroup|String|Fn|forall)\\b"
+        },
+        {
+          "name": "variable.other.constant.fgx",
+          "match": "\\b[A-Z][A-Z0-9_]+\\b"
         },
         {
           "name": "entity.name.type.fgx",

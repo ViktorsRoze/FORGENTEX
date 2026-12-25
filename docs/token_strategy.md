@@ -56,7 +56,7 @@ Upper bounds from rewriting text decide what to build; they are not results.
 | ---: | --- | --- | --- | --- |
 | 1 | Terse diagnostics: one line each, with the types the message lacks, in `check` and every refusal | 4 | Fourteen typical mistakes: 885 tokens as JSON, 284 as lines | Done |
 | 2 | `fgx read --session`: a file once, then only the items that changed, exactly as on disk | 2 | **Measured:** three re-reads after small edits cost 666 tokens instead of 1,640 in `examples/agent/triage.fgx`, and 485 instead of 1,838 in the example notebook (`o200k_base`) | Done |
-| 3 | Opt-in elision, starting with `@elide(let_types)`: a file that asks may leave out what the compiler restores; explicit stays the default and the canonical form | 1 | `let` types: at most 6.2% of code written in Forgentex; 147 `sandbox "fs.none"` lines, about 3% of the corpus | Next |
+| 3 | Opt-in elision, starting with `@elide(let_types)`: a file that asks may leave out what the compiler restores; explicit stays the default and the canonical form | 1 | **Measured:** a restored `let` saves about 3 tokens and the declaration costs 5; the 15 examples (of 178) with two or more such `let`s save 4.8% of their agent tokens, up to 11.1%, while declaring it everywhere would cost 1.0% (`o200k_base`). Other kinds: 147 `sandbox "fs.none"` lines, about 3% of the corpus | Done (`let_types`) |
 | 4 | Derived parsers and serializers from struct declarations | 1 | The agent example's hand-written parser: 182 tokens; a derived one-liner: 30 (sketch) | Planned |
 | 5 | Refactoring verbs in semantic patches | 3 | One line instead of one edit per call site | Planned |
 | 6 | Tokens per successful task, against Python and TypeScript | 6 | — | Planned |

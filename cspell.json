@@ -1,0 +1,32 @@
+{
+  "version": "0.2",
+  "description": "Spelling for this repository: the extension's Forgentex rules, and the words its examples use.",
+  "import": [
+    "./tools/vscode/forgentex/cspell/cspell-ext.json"
+  ],
+  "words": [
+    "backpressured",
+    "bitstream",
+    "chainlink",
+    "collatz",
+    "deinterleave",
+    "fastapi",
+    "frontends",
+    "idat",
+    "idct",
+    "iend",
+    "ihdr",
+    "miniaudio",
+    "numpy",
+    "pixmap",
+    "saxpy",
+    "scanline",
+    "selftest",
+    "smartcontractkit",
+    "srgb",
+    "stdlib",
+    "vadd",
+    "viktor",
+    "xfail"
+  ]
+}

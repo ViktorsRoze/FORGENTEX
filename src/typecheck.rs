@@ -50,6 +50,18 @@ fn validate_loop_control(program: &Program) -> Vec<Diagnostic> {
     out
 }
 
+/// The type each `let`'s initializer has in `program`, by the statement's
+/// address, as the checker infers it: what `@elide(let_types)` puts back.
+/// Nothing else of the check is kept.
+pub fn let_initializer_types(program: &Program) -> HashMap<usize, Type> {
+    let mut checker = Checker::new(program);
+    checker.check_consts();
+    for function in program.functions() {
+        checker.check_function(function);
+    }
+    checker.let_initializers
+}
+
 pub fn check(program: &Program) -> Vec<Diagnostic> {
     // A notebook's code cells are checked as functions over the session
     // before them; everything below then sees ordinary functions.
@@ -541,6 +553,9 @@ struct Checker<'a> {
     /// `a < b` on strings). Only a type tells these from arithmetic, so the
     /// native backends ask here which functions they must refuse.
     text_operators: BTreeSet<String>,
+    /// The type each `let`'s initializer has, by the statement's address, for
+    /// `elide.rs` to put back a `let` type a file left out.
+    let_initializers: HashMap<usize, Type>,
 }
 
 impl<'a> Checker<'a> {
@@ -552,6 +567,7 @@ impl<'a> Checker<'a> {
             return_type: None,
             lambda_depth: 0,
             text_operators: BTreeSet::new(),
+            let_initializers: HashMap::new(),
             copy_structs: program
                 .structs()
                 .filter(|decl| decl.is_copy())
@@ -1445,6 +1461,8 @@ impl<'a> Checker<'a> {
         match stmt {
             Stmt::Let { name, ty, expr } => {
                 let found = self.infer_expr(expr, locals, &function.id);
+                self.let_initializers
+                    .insert(stmt as *const Stmt as usize, found.clone());
                 if let Some(expected) = ty {
                     self.validate_fn_effect_type(expected, &function.id);
                     self.validate_associated_type_projections(expected, locals, &function.id);
@@ -1462,14 +1480,23 @@ impl<'a> Checker<'a> {
                     let normalized = self.normalize_associated_type_projections(expected, locals);
                     locals.insert(name.clone(), normalized);
                 } else {
-                    self.diagnostics.push(
-                        Diagnostic::new(
-                            "local_type_required",
-                            &function.id,
-                            format!("let binding '{name}' requires an explicit type"),
+                    // A concrete initializer type is one `@elide(let_types)`
+                    // would put back, so the file that wants that can say so;
+                    // a literal or an empty list says no type at all.
+                    let message = if crate::elide::is_concrete(&found) {
+                        format!(
+                            "let binding '{name}' requires an explicit type, here {}; a file that declares `@elide(let_types)` may leave out one its initializer gives",
+                            found.to_human()
                         )
-                        .with_types(&Type::Unknown, &found)
-                        .suggest("add_local_type_annotation"),
+                    } else {
+                        format!(
+                            "let binding '{name}' requires an explicit type: an untyped literal or an empty list does not say which"
+                        )
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::new("local_type_required", &function.id, message)
+                            .with_types(&Type::Unknown, &found)
+                            .suggest("add_local_type_annotation"),
                     );
                     locals.insert(name.clone(), found);
                 }

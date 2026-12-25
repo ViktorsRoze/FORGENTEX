@@ -114,6 +114,56 @@ records a green `release-artifacts` run; until then `--strict` fails by design.
   work.
 - A range loop's `.fgai` form parses back when its start has a space in it,
   `FOR i (a + 1) n {`; it used to fail to parse.
+- The VS Code extension knows the language as it is now: format strings and
+  their layouts, text blocks, consts, `if let`, the new loops, and `ELIDE`
+  are highlighted, with snippets for each, and it installs from a `.vsix`
+  built by `tools/vscode/package_vsix.py`. Formatting no longer deletes
+  comments: `fgx fmt --keep-comments` refuses a file that has some, and the
+  extension leaves the document as it is and says why. `examples/tour/tour.fgx`
+  is a demo of the everyday features in one program.
+  The extension carries the Forgentex logo as its icon and is published as
+  `forgentex`. A capsule's `code:` block is highlighted in its own language.
+- A notebook runs its foreign capsules with `fgx notebook run --live` (and
+  `notebook render --live`), with the grants `fgx run --live` takes; in VS
+  Code, the setting `forgentex.notebookLive`. `examples/notebooks/polyglot.fgx`
+  calls a Python and a TypeScript capsule from its cells.
+- A Forgentex notebook in VS Code switches every cell between the human view
+  (`.fgx`) and the agent view (`.fgai`) from its toolbar; the file stays
+  `.fgx`, and an unchanged cell writes back exactly as it was. Notebook cells
+  are no longer checked or formatted alone, where a cell that used another
+  cell's definitions would have been reported wrong.
+- Coding agents write notebook cells in VS Code. **Generate** on a notebook's
+  toolbar asks Claude Code, Codex, or both at once, through the programs
+  their VS Code extensions carry, run with no tools and a read-only sandbox.
+  Each answer is checked with `fgx check` against the notebook, goes back to
+  its agent once with the diagnostics if it does not check, and is inserted
+  as a new cell tagged with the agent's name. Google Antigravity, which has
+  no such program, gets the request in a new conversation in its own panel.
+  The **Agents** view shows each run under its agent, with its status and
+  time; a run can be stopped and opened.
+- Every notebook cell names its language on its status bar, with an icon:
+  🐍 Python, 🔷 TypeScript, 🦀 Rust, ⚙️ C++, and the rest, with the version
+  its capsule asks for. **Open as Notebook** and **Open as Text** switch a
+  `.fgx` file between the two editors from the title bar, the notebook's
+  toolbar, and the status bar. A cell after one that stopped the run names
+  that cell and why, instead of showing nothing. `polyglot.fgx` opens with a
+  hello from Python, TypeScript, Rust, and C++.
+- With Code Spell Checker installed, the extension registers Forgentex's
+  spelling with it: the language's keywords, built-ins, and runtime names
+  are words, and a capsule's foreign code is not checked, so a polyglot
+  file is not covered in false misspellings. The repository's `cspell.json`
+  applies the same rules to the `cspell` command; every example checks
+  clean in both syntaxes.
+- The VS Code extension is ready to publish as a preview: its README is for
+  its users, starting with how to install `fgx`, its manifest names the
+  repository and both licenses, and `tools/vscode/package_marketplace.py`
+  builds the package for the VS Code Marketplace and Open VSX.
+- Opt-in elision: a file that declares `@elide(let_types)` at its top may
+  write `let n = norm(p)` when the initializer's type is concrete, and the
+  parser puts the type back, so every pass and the canonical form see the
+  explicit program. `fgx fmt` keeps a file's declared style, `--explicit`
+  writes everything, and `--elide let_types` converts a file. It pays from
+  two such `let`s in a file; see docs/design_charter.md for the measurement.
 - `examples/programs/stock_report.fgx`: a program that uses this release's
   everyday features together, run by the CLI tests.
 - `if let Some(x) = opt:`, with an optional `else:`, takes one case of a

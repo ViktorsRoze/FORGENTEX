@@ -1,10 +1,29 @@
 {
   "name": "forgentex-vscode",
   "displayName": "Forgentex",
-  "description": "Editor workflow for Forgentex human, agent, patch, and project-map files.",
+  "description": "Forgentex for VS Code: highlighting, live checks, formatting, snippets, notebooks, and the human and agent views of one program.",
+  "icon": "images/icon.png",
   "version": "0.1.0",
-  "publisher": "forgentex-demo",
-  "license": "MIT",
+  "publisher": "forgentex",
+  "license": "MIT OR Apache-2.0",
+  "preview": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ViktorsRoze/FORGENTEX.git",
+    "directory": "tools/vscode/forgentex"
+  },
+  "homepage": "https://github.com/ViktorsRoze/FORGENTEX#readme",
+  "bugs": {
+    "url": "https://github.com/ViktorsRoze/FORGENTEX/issues"
+  },
+  "keywords": [
+    "forgentex",
+    "fgx",
+    "fgai",
+    "notebook",
+    "polyglot",
+    "agents"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -164,10 +183,63 @@
         "command": "forgentex.fsReveal",
         "title": "Forgentex: Reveal Section",
         "category": "Forgentex"
+      },
+      {
+        "command": "forgentex.notebook.showAgentView",
+        "title": "Agent View (.fgai)",
+        "category": "Forgentex",
+        "icon": "$(hubot)"
+      },
+      {
+        "command": "forgentex.notebook.showHumanView",
+        "title": "Human View (.fgx)",
+        "category": "Forgentex",
+        "icon": "$(person)"
+      },
+      {
+        "command": "forgentex.openAsNotebook",
+        "title": "Open as Notebook",
+        "category": "Forgentex",
+        "icon": "$(notebook)"
+      },
+      {
+        "command": "forgentex.openAsText",
+        "title": "Open as Text",
+        "category": "Forgentex",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "forgentex.agents.generate",
+        "title": "Generate Cell with Agents…",
+        "shortTitle": "Generate",
+        "category": "Forgentex",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "forgentex.agents.stop",
+        "title": "Stop",
+        "category": "Forgentex",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "forgentex.agents.clear",
+        "title": "Clear Finished Runs",
+        "category": "Forgentex",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "forgentex.agents.showRun",
+        "title": "Show Agent Run",
+        "category": "Forgentex"
       }
     ],
     "menus": {
       "editor/title": [
+        {
+          "command": "forgentex.openAsNotebook",
+          "when": "resourceExtname == .fgx && activeEditor == workbench.editors.files.textFileEditor",
+          "group": "navigation@1"
+        },
         {
           "command": "forgentex.showHumanAgentViews",
           "when": "resourceExtname == .fgx || resourceExtname == .fgai",
@@ -223,6 +295,16 @@
           "command": "forgentex.fsRefresh",
           "when": "view == forgentex.projectFilesystem",
           "group": "navigation@30"
+        },
+        {
+          "command": "forgentex.agents.generate",
+          "when": "view == forgentex.agents",
+          "group": "navigation@10"
+        },
+        {
+          "command": "forgentex.agents.clear",
+          "when": "view == forgentex.agents",
+          "group": "navigation@20"
         }
       ],
       "view/item/context": [
@@ -235,6 +317,11 @@
           "command": "forgentex.fsShowNotes",
           "when": "view == forgentex.projectFilesystem && (viewItem == forgentex.data || viewItem == forgentex.blob)",
           "group": "forgentex@10"
+        },
+        {
+          "command": "forgentex.agents.stop",
+          "when": "view == forgentex.agents && viewItem == run.running",
+          "group": "inline@10"
         }
       ],
       "commandPalette": [
@@ -245,6 +332,52 @@
         {
           "command": "forgentex.fsPreviewBlob",
           "when": "resourceExtname == .fgx || resourceExtname == .fgai"
+        },
+        {
+          "command": "forgentex.notebook.showAgentView",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.notebook.showHumanView",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.openAsNotebook",
+          "when": "resourceExtname == .fgx && !notebookEditorFocused"
+        },
+        {
+          "command": "forgentex.openAsText",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.agents.stop",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.showRun",
+          "when": "false"
+        }
+      ],
+      "notebook/toolbar": [
+        {
+          "command": "forgentex.agents.generate",
+          "group": "navigation/forgentex@1",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.notebook.showAgentView",
+          "group": "navigation/forgentex@2",
+          "when": "notebookType == forgentex-notebook && forgentex.notebookView != agent"
+        },
+        {
+          "command": "forgentex.notebook.showHumanView",
+          "group": "navigation/forgentex@2",
+          "when": "notebookType == forgentex-notebook && forgentex.notebookView == agent"
+        },
+        {
+          "command": "forgentex.openAsText",
+          "group": "navigation/forgentex@3",
+          "when": "notebookType == forgentex-notebook"
         }
       ]
     },
@@ -269,6 +402,11 @@
           ],
           "default": "cli",
           "description": "Language service integration mode. Stage 20 uses the fgx CLI as the editor language service."
+        },
+        "forgentex.notebookLive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run notebook cells live (fgx notebook run --live): a cell's call to a foreign capsule runs its Python, C, Rust, or other code in that language's real runtime. Off, such a call stops the cell, and runs stay deterministic."
         },
         "forgentex.checkOnType": {
           "type": "boolean",
@@ -386,6 +524,12 @@
     "views": {
       "forgentex": [
         {
+          "id": "forgentex.agents",
+          "name": "Agents",
+          "icon": "$(hubot)",
+          "contextualTitle": "Coding agents writing notebook cells"
+        },
+        {
           "id": "forgentex.projectFilesystem",
           "name": "Project Filesystem",
           "icon": "$(database)",
@@ -404,6 +548,12 @@
           }
         ],
         "priority": "option"
+      }
+    ],
+    "viewsWelcome": [
+      {
+        "view": "forgentex.agents",
+        "contents": "No coding agent was found. Forgentex writes notebook cells with Claude Code, Codex, or Google Antigravity, when their VS Code extensions are installed.\n[Generate a Cell](command:forgentex.agents.generate)"
       }
     ]
   },

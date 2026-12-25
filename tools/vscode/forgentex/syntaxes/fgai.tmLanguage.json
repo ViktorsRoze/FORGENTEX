@@ -57,6 +57,41 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.double.format.fgai",
+          "begin": "\\bf\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.fgai",
+              "match": "\\\\.|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.interpolation.fgai",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.begin.fgai"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.end.fgai"
+                }
+              },
+              "patterns": [
+                {
+                  "name": "storage.modifier.format-spec.fgai",
+                  "match": "(?<!:):(?!:)[^{}:\"()\\[\\]]*(?=\\})"
+                },
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        },
+        {
           "name": "string.quoted.double.fgai",
           "begin": "\"",
           "end": "\"",
@@ -132,7 +167,967 @@
     "capsule": {
       "patterns": [
         {
-          "match": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c|cpp|rust|zig|python|javascript|js)\\b",
+          "name": "meta.capsule.c.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.c",
+              "patterns": [
+                {
+                  "include": "source.c"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cpp.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(cpp|c\\+\\+)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.cpp",
+              "patterns": [
+                {
+                  "include": "source.cpp"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cuda-cpp.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(cuda)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.cuda-cpp",
+              "patterns": [
+                {
+                  "include": "source.cuda-cpp"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.rust.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(rust)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.rust",
+              "patterns": [
+                {
+                  "include": "source.rust"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.zig.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(zig)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.zig",
+              "patterns": [
+                {
+                  "include": "source.zig"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.python.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(python)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.python",
+              "patterns": [
+                {
+                  "include": "source.python"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.js.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(javascript|js)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.js",
+              "patterns": [
+                {
+                  "include": "source.js"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.ts.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(typescript|ts)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.ts",
+              "patterns": [
+                {
+                  "include": "source.ts"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.go.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(go)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.go",
+              "patterns": [
+                {
+                  "include": "source.go"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.java.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(java)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.java",
+              "patterns": [
+                {
+                  "include": "source.java"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.cs.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(csharp)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.cs",
+              "patterns": [
+                {
+                  "include": "source.cs"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.julia.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(julia)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.julia",
+              "patterns": [
+                {
+                  "include": "source.julia"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.moonbit.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(moonbit)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.moonbit",
+              "patterns": [
+                {
+                  "include": "source.moonbit"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.shell.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(shell|sh|bash)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.shell",
+              "patterns": [
+                {
+                  "include": "source.shell"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "name": "meta.capsule.powershell.fgai",
+          "begin": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(powershell)\\b",
+          "end": "^\\s*(ENDCAP)\\b",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.declaration.capsule.fgai"
+            },
+            "2": {
+              "name": "entity.name.function.capsule.fgai"
+            },
+            "3": {
+              "name": "support.constant.language.fgai"
+            }
+          },
+          "endCaptures": {
+            "1": {
+              "name": "keyword.other.capsule.fgai"
+            }
+          },
+          "patterns": [
+            {
+              "begin": "^\\s*(CODE)\\s+(\\d+)\\s*$",
+              "end": "(?=^\\s*ENDCAP\\b)",
+              "beginCaptures": {
+                "1": {
+                  "name": "keyword.other.capsule.fgai"
+                },
+                "2": {
+                  "name": "constant.numeric.fgai"
+                }
+              },
+              "contentName": "meta.embedded.block.powershell",
+              "patterns": [
+                {
+                  "include": "source.powershell"
+                }
+              ]
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#effects"
+            },
+            {
+              "include": "#types"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "name": "keyword.other.capsule.fgai",
+              "match": "\\b(?:IN|OUT|SBX|BIND|DEP|ENV|MOCK|FIXTURE|env)\\b"
+            },
+            {
+              "name": "storage.modifier.binding.fgai",
+              "match": "\\b(?:read|rw|move|update)\\b"
+            }
+          ]
+        },
+        {
+          "match": "^\\s*(CAP)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(c|cpp|c\\+\\+|cuda|rust|zig|python|javascript|js|typescript|ts|go|java|csharp|julia|moonbit|shell|sh|bash|powershell)\\b",
           "captures": {
             "1": {
               "name": "keyword.declaration.capsule.fgai"
@@ -215,6 +1210,10 @@
         {
           "name": "keyword.other.asm.fgai",
           "match": "\\b(?:ASM|OP|CLOBBER|ABI)\\b"
+        },
+        {
+          "name": "keyword.other.elide.fgai",
+          "match": "\\bELIDE\\b"
         }
       ]
     },

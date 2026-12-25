@@ -7,6 +7,7 @@
 //
 // Run: node test/extension-smoke.js [path-to-fgx]
 
+const cp = require("child_process");
 const Module = require("module");
 const path = require("path");
 const fs = require("fs");
@@ -29,12 +30,12 @@ function newestBuild() {
 }
 
 let failures = 0;
-function check(condition, label) {
+function check(condition, label, detail) {
   if (condition) {
     console.log(`ok ${label}`);
   } else {
     failures += 1;
-    console.error(`FAIL ${label}`);
+    console.error(`FAIL ${label}${detail === undefined ? "" : `\n  ${detail}`}`);
   }
 }
 
@@ -163,16 +164,35 @@ const vscodeStub = {
     registerNotebookSerializer: (type, serializer) => {
       registered.notebookSerializer = { type, serializer };
       return { dispose: () => {} };
-    }
+    },
+    onDidChangeNotebookDocument: () => ({ dispose: () => {} })
   },
   notebooks: {
     createNotebookController: (id, notebookType, label) => {
       registered.notebookController = { id, notebookType, label };
       return { id, notebookType, label, dispose: () => {} };
+    },
+    registerNotebookCellStatusBarItemProvider: (type, provider) => {
+      registered.cellStatusBar = { type, provider };
+      return { dispose: () => {} };
     }
   },
+  extensions: {
+    getExtension: () => undefined,
+    onDidChange: () => ({ dispose: () => {} })
+  },
+  env: { clipboard: { writeText: async () => {} } },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  NotebookCellStatusBarAlignment: { Left: 1, Right: 2 },
   window: {
     activeTextEditor: undefined,
+    activeNotebookEditor: undefined,
+    onDidChangeActiveNotebookEditor: () => ({ dispose: () => {} }),
+    createStatusBarItem: () => ({ show: () => {}, hide: () => {}, dispose: () => {} }),
+    registerTreeDataProvider: (id, provider) => {
+      registered.treeViews.push({ id, options: { treeDataProvider: provider } });
+      return { dispose: () => {} };
+    },
     setStatusBarMessage: () => {},
     showErrorMessage: (message) => { console.error(`  (popup) ${message}`); },
     showInformationMessage: () => {},
@@ -335,6 +355,12 @@ async function main() {
   const patch = makeDocument("OP REPLACE\n", "forgentex-fgp", null);
   check(await extension.__test.checkDocument(patch, collection, { quiet: true }) === null,
     "patch documents are not checked");
+  // A notebook cell is one item of its notebook, which checks it whole when
+  // the cell runs; checked alone it would be read without the other cells.
+  const notebookCell = makeDocument("cell load:\n    show(parse(1))\n", "forgentex-fgx", null);
+  notebookCell.uri = { ...(notebookCell.uri || {}), scheme: "vscode-notebook-cell" };
+  check(await extension.__test.checkDocument(notebookCell, collection, { quiet: true }) === null,
+    "notebook cells are not checked alone");
 
   // 5. Formatting must round-trip real source through `fgx fmt`.
   const formatter = new extension.__test.ForgentexFormattingProvider();
@@ -342,6 +368,18 @@ async function main() {
   const edits = await formatter.provideDocumentFormattingEdits(messy);
   check(Array.isArray(edits) && edits.length === 1 && /fn hello\(\) -> i32/.test(edits[0].newText),
     "formatting normalises spacing via fgx fmt");
+  // `fgx fmt` does not keep comments yet, so a file that has some is left as
+  // it is, and the status bar says why, rather than formatted without them.
+  const statusMessages = [];
+  const setStatus = vscodeStub.window.setStatusBarMessage;
+  vscodeStub.window.setStatusBarMessage = (message) => { statusMessages.push(message); };
+  const commented = makeDocument("# keep me\nfn  hello()  -> i32:\n    return   42  # and me\n", "forgentex-fgx", null);
+  const commentEdits = await formatter.provideDocumentFormattingEdits(commented);
+  vscodeStub.window.setStatusBarMessage = setStatus;
+  check(Array.isArray(commentEdits) && commentEdits.length === 0,
+    "a file with comments is not formatted, so its comments are not deleted");
+  check(statusMessages.some((message) => /does not keep comments yet/.test(message) && /has 2/.test(message)),
+    `the status bar says why (got ${JSON.stringify(statusMessages)})`);
 
   // 6. Completion must be context sensitive.
   const completer = new extension.__test.ForgentexCompletionProvider();
@@ -376,6 +414,12 @@ async function main() {
   check(
     registered.treeViews.some((view) => view.id === "forgentex.projectFilesystem"),
     "activate registers the project filesystem view"
+  );
+  const agentsView = registered.treeViews.find((view) => view.id === "forgentex.agents");
+  check(
+    agentsView && agentsView.options.treeDataProvider.getChildren().length === 0 &&
+      registered.cellStatusBar && registered.cellStatusBar.type === "forgentex-notebook",
+    "activate registers the Agents view, empty with no agent installed, and the notebook's cell tags"
   );
 
   const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "forgentex-fsview-"));
@@ -451,7 +495,83 @@ async function main() {
   );
   fs.rmSync(projectDir, { recursive: true, force: true });
 
-  // 9. No scratch mirror files may survive a run.
+  // 9. Spelling: Code Spell Checker, when installed, is given Forgentex's
+  //    words, and leaves a capsule's foreign code alone.
+  let spellConfig = null;
+  vscodeStub.extensions.getExtension = (id) =>
+    id === "streetsidesoftware.code-spell-checker"
+      ? { isActive: false, activate: async () => ({ registerConfig: (file) => { spellConfig = file; } }) }
+      : undefined;
+  const registeredSpelling = await extension.__test.registerSpelling(root);
+  vscodeStub.extensions.getExtension = () => undefined;
+  const noChecker = await extension.__test.registerSpelling(root);
+  check(
+    registeredSpelling === true && noChecker === false &&
+      spellConfig === path.join(root, "cspell", "cspell-ext.json") && fs.existsSync(spellConfig),
+    "the spell checker, when installed, is given the extension's Forgentex spelling"
+  );
+
+  const cspell = JSON.parse(fs.readFileSync(path.join(root, "cspell", "cspell-ext.json"), "utf8"));
+  const pattern = (name) => {
+    const [, body, flags] = /^\/(.*)\/([a-z]*)$/s.exec(cspell.patterns.find((entry) => entry.name === name).pattern);
+    return new RegExp(body, flags);
+  };
+  /** The lines of `text` a pattern covers, by number. */
+  const covered = (text, regex) => {
+    const lines = new Set();
+    for (const match of text.matchAll(regex)) {
+      const first = text.slice(0, match.index).split("\n").length - 1;
+      const last = first + match[0].replace(/\n$/, "").split("\n").length - 1;
+      for (let line = first; line <= last; line += 1) {
+        lines.add(line);
+      }
+    }
+    return lines;
+  };
+  const polyglotFile = path.join(repoRoot, "examples", "notebooks", "polyglot.fgx");
+  const polyglotText = fs.readFileSync(polyglotFile, "utf8").replace(/\r\n/g, "\n");
+  const polyglotAgent = cp.spawnSync(fgxPath, ["fmt", polyglotFile, "--to", "fgai"], { encoding: "utf8" }).stdout;
+  for (const [label, text, regex] of [
+    [".fgx", polyglotText, pattern("forgentex-capsule-code")],
+    [".fgai", polyglotAgent, pattern("forgentex-capsule-code-fgai")]
+  ]) {
+    const lines = text.split("\n");
+    const skipped = covered(text, regex);
+    const foreign = ["def hello_python", "export function hello_typescript", "pub extern \"C\" fn hello_rust", "#include \"types.h\"", "std::memcpy"];
+    // Forgentex's own lines, by the shapes the formatter writes: item heads
+    // at the margin, a capsule's fields, and the hello cell's statements.
+    const ours = /^(?:foreign|cell|struct|fn|data) |^ {4}(?:output|sandbox) |^ {4}(?:let hellos|show\()|^(?:CAP|ENDCAP|CELL|MDCELL|ENDCELL|S|F|DATA)\b|^ {2}(?:OUT|SBX) /;
+    const missed = foreign.filter((needle) => !lines.some((line, index) => line.includes(needle) && skipped.has(index)));
+    const wrong = lines.filter((line, index) => skipped.has(index) && ours.test(line));
+    check(
+      missed.length === 0 && wrong.length === 0,
+      `the spell checker skips foreign code in ${label}, and only that`,
+      `missed ${missed.join(", ")}; skipped ${wrong.slice(0, 3).join(" | ")}`
+    );
+  }
+  const pointer = pattern("forgentex-fgai-pointer");
+  check(
+    "IN text &mutstr".match(pointer)[0] === "&mutstr" && "F bad(ptr *constu8)".match(pointer)[0] === "*constu8" &&
+      "let a = &x * b".match(pointer) === null,
+    "the spell checker reads .fgai's &mutstr and *constu8 as types"
+  );
+
+  const words = new Set(
+    fs.readFileSync(path.join(root, "cspell", "forgentex-words.txt"), "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"))
+      .map((word) => word.toLowerCase())
+  );
+  const builtinNames = [...cp.spawnSync(fgxPath, ["builtins"], { encoding: "utf8" }).stdout.matchAll(/^ {2}fn ([a-z_0-9]+)/gm)].map((m) => m[1]);
+  const unknown = [...new Set(builtinNames.flatMap((name) => name.split("_")).filter((part) => /^[a-z]{4,}$/.test(part) && !words.has(part)))];
+  check(
+    builtinNames.length > 50 && unknown.length === 0,
+    `every built-in's name is a word to the spell checker (${builtinNames.length} built-ins)`,
+    `cspell/forgentex-words.txt lacks ${unknown.join(", ")}`
+  );
+
+  // 10. No scratch mirror files may survive a run.
   const leaked = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("forgentex-check-"));
   check(leaked.length === 0, `no scratch files leaked (found ${leaked.length})`);
 

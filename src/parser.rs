@@ -149,6 +149,20 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
             index += 1;
             continue;
         }
+        if let Some(kinds) = line
+            .text
+            .strip_prefix("@elide(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            declare_elisions(
+                &mut program,
+                kinds,
+                !pending_attrs.is_empty(),
+                "@elide(...)",
+            )?;
+            index += 1;
+            continue;
+        }
         if line.text.starts_with('@') {
             pending_attrs.push(parse_attribute_line(&line.text)?);
             index += 1;
@@ -404,6 +418,9 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
         }
         return Err(format!("unknown top-level item: {}", item_text));
     }
+    // What the file declared it left out is put back here, so every pass
+    // after the parser sees the explicit program.
+    crate::elide::restore(&mut program);
     Ok(program)
 }
 
@@ -1105,6 +1122,27 @@ fn parse_capsule_binding(content: &str, agent: bool) -> Result<CapsuleBinding, S
     })
 }
 
+/// Declare the elisions a file names at its top: `@elide(let_types)` in
+/// `.fgx`, `ELIDE let_types` in `.fgai`, several separated by commas. A
+/// declaration after the first item, or between an attribute and its item,
+/// is refused, so a file says how it is written before it is written.
+fn declare_elisions(
+    program: &mut Program,
+    kinds: &str,
+    after_attribute: bool,
+    spelled: &str,
+) -> Result<(), String> {
+    if !program.items.is_empty() || after_attribute {
+        return Err(format!(
+            "{spelled} declares how a whole file is written, so it comes before the file's first item"
+        ));
+    }
+    for kind in kinds.split(',') {
+        program.elide.declare(kind.trim())?;
+    }
+    Ok(())
+}
+
 /// `LIMIT: i64 = 10` after `const`, or `LIMIT i64 = 10` after `CONST`.
 fn parse_const_decl(rest: &str, agent: bool) -> Result<ConstDecl, String> {
     let spelled = if agent {
@@ -1343,6 +1381,11 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
     while index < lines.len() {
         let line = strip_agent_visibility_marker(&lines[index]);
         if is_agent_module_marker(line) {
+            index += 1;
+            continue;
+        }
+        if let Some(kinds) = line.strip_prefix("ELIDE ") {
+            declare_elisions(&mut program, kinds, !pending_attrs.is_empty(), "ELIDE")?;
             index += 1;
             continue;
         }
@@ -1600,6 +1643,7 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
         }
         return Err(format!("unknown agent item: {line}"));
     }
+    crate::elide::restore(&mut program);
     Ok(program)
 }
 

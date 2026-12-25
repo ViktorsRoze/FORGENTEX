@@ -116,6 +116,10 @@ tests run code; anything the function printed is in the report's `stdout` and
   lines of its input, taking `read_line`'s `Option` apart with `match`.
 - [`word_count.fgx`](../examples/programs/word_count.fgx) counts words in a
   map and prints the most frequent.
+- [`tour.fgx`](../examples/tour/tour.fgx) is a tour of the language in one
+  program: consts, a `@copy` struct, an enum and `match`, a bounded generic
+  function that borrows its list, `Result` with `if let` and `?`, closures,
+  format specs, a text block, and `to_json`. Open it in VS Code first.
 - [`stock_report.fgx`](../examples/programs/stock_report.fgx) parses
   `item count` lines into a struct with a `Result`, reports bad lines on
   standard error, prints a table with format specs and a text block, and

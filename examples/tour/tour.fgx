@@ -1,0 +1,95 @@
+# A tour of Forgentex: one program that touches the everyday features.
+#
+#     fgx run examples/tour/tour.fgx
+#
+# Everything is explicit: types, effects (`alloc`, `io.write`), borrows (`&`),
+# and conversions. Open the agent view beside this one with the command
+# "Forgentex: Show Human/Agent Views": the same program, in fewer tokens.
+const PASS_MARK: i64 = 50
+const TITLE: str = "Exam results"
+
+
+@copy
+struct Score:
+    points: i64
+    weight: i64
+
+
+enum Grade:
+    Top
+    Pass
+    Fail
+
+
+fn grade(points: i64) -> Grade:
+    if points >= 90:
+        return Grade::Top
+    if points >= PASS_MARK:
+        return Grade::Pass
+    return Grade::Fail
+
+
+fn label(g: Grade) -> str:
+    match g:
+        case Grade::Top:
+            return "top"
+        case Grade::Pass:
+            return "pass"
+        case Grade::Fail:
+            return "fail"
+
+
+# A generic function bound by `Ord`: it can compare its elements. It borrows
+# the list (`&[T]`), so the caller keeps it.
+fn best[T: Ord](items: &[T]) -> T:
+    let top: T = items[0]
+    for item in items:
+        if item > top:
+            top = item
+    return top
+
+
+# Errors are values. `if let` takes one case of an `Option` apart.
+fn parse_points(text: str) -> Result[i64, str]:
+    if let Some(points) = text.trim().to_int():
+        return Ok(points)
+    return Err(f"'{text}' is not a number")
+
+
+# `?` returns the first `Err` from the function as it is.
+fn sum_points(texts: Vec[str]) -> Result[i64, str]:
+    let sum: i64 = 0
+    for text in texts:
+        sum += parse_points(text)?
+    return Ok(sum)
+
+
+fn weighted(score: Score) -> i64:
+    return score.points * score.weight
+
+
+fn main() -> i64 effects [alloc, io.write]:
+    let scores: Map[str, i64] = {"ada": 93, "bob": 47, "cy": 71}
+    let header: str = """
+        {TITLE}
+        ------------------
+        """
+    println(header.replace("{TITLE}", TITLE))
+    for name, points in scores:
+        println(f"{name:<6}{points:>4}  {label(grade(points))}")
+    let names: Vec[str] = scores.keys()
+    let totals: Vec[i64] = scores.values()
+    println(f"best name {best(names)}, best score {best(totals)}")
+    let passed: Vec[i64] = totals.filter(|p: i64| p >= PASS_MARK)
+    println(f"{passed.len} of {totals.len} passed, average {f64(totals.sum()) / f64(totals.len):.1}")
+    for i, text in ["88", "x", " 64 "]:
+        match parse_points(text):
+            case Ok(points):
+                println(f"line {i}: {points}")
+            case Err(reason):
+                eprintln(f"line {i}: {reason}")
+    println(f"sums: {to_json(sum_points(["1", "2"]))} {to_json(sum_points(["1", "y"]))}")
+    let final: Score = Score(points: 80, weight: 2)
+    println(f"weighted {weighted(final)}, still usable: {final.points}")
+    println(to_json(scores))
+    return 0

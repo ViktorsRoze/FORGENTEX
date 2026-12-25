@@ -1393,7 +1393,10 @@ fn combined_program(project: &Project) -> Program {
     for module in &project.modules {
         items.extend(module.program.items.clone());
     }
-    Program { items }
+    Program {
+        items,
+        elide: Default::default(),
+    }
 }
 
 fn module_name(root: &Path, path: &Path, source: &str) -> String {

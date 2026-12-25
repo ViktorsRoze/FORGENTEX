@@ -197,7 +197,10 @@ fn project_inputs(
             tests.extend(module.program.tests().cloned());
         }
     }
-    let program = Program { items };
+    let program = Program {
+        items,
+        elide: Default::default(),
+    };
     let mut diagnostics = check_project(path)?;
     if let Some(triple) = target {
         diagnostics.extend(check_program_target(&program, triple));

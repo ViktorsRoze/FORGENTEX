@@ -40,19 +40,48 @@ pub fn run_notebook(program: &Program) -> NotebookRun {
 /// id, as running one cell does when the session is rebuilt for it: every
 /// cell before it runs first, so it sees the session it would in a full run.
 pub fn run_notebook_through(program: &Program, through: Option<&str>) -> NotebookRun {
+    run_notebook_live(program, through, None)
+}
+
+/// Run a notebook as `run_notebook_through` does, hosted when `live` is
+/// given: a cell's call to a capsule runs its foreign code in the language's
+/// real runtime, and files, endpoints, and environment variables are
+/// reachable as granted, as for `fgx run --live`. Without it a capsule call
+/// traps, and a run stays deterministic.
+pub fn run_notebook_live(
+    program: &Program,
+    through: Option<&str>,
+    live: Option<LiveGrants>,
+) -> NotebookRun {
+    let (io, net, capsules, host) = match live {
+        Some(grants) => (
+            Some(IoContext::new(grants.fs)),
+            Some(NetContext::new(grants.net)),
+            Some(
+                match grants.capsule_effects {
+                    Some(allow) => CapsuleHost::with_effects(allow),
+                    None => CapsuleHost::new(),
+                }
+                .with_warm(grants.policy.warm)
+                .with_managed_policy(grants.policy.managed),
+            ),
+            host::Host::live(grants.env),
+        ),
+        None => (None, None, None, host::Host::default()),
+    };
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
         fir: None,
-        io: None,
-        net: None,
-        capsules: None,
+        io,
+        net,
+        capsules,
         concurrency: ConcurrencyTrace::default(),
         tracer: None,
         early_return: Default::default(),
         displays: Default::default(),
         console: super::console::Console::new(ConsoleMode::Displays),
-        host: host::Host::default(),
+        host,
     };
     let mut env = HashMap::new();
     let mut session: Vec<Param> = Vec::new();

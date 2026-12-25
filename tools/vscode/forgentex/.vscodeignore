@@ -1,0 +1,5 @@
+# Left out of the package that vsce builds.
+test/**
+.vscode/**
+.vscodeignore
+**/*.vsix

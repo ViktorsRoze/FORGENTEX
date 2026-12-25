@@ -44,7 +44,10 @@ pub fn with_cells_as_functions(program: &Program) -> Program {
             session.push(Param { name, ty });
         }
     }
-    Program { items }
+    Program {
+        items,
+        elide: Default::default(),
+    }
 }
 
 /// A code cell as a function over the session before it.

@@ -191,6 +191,96 @@ fn check_success_and_failure() {
 }
 
 #[test]
+fn a_notebook_runs_its_foreign_capsules_only_live() {
+    let notebook = "examples/notebooks/polyglot.fgx";
+    // A plain run stays deterministic: the first cell that calls a capsule
+    // stops the notebook, and says what it needs.
+    let plain = fgx(&["notebook", "run", notebook]);
+    assert_eq!(plain.status.code(), Some(1));
+    assert!(
+        stdout(&plain).contains("calling capsule 'hello_python' requires the live capsule runtime"),
+        "{}",
+        stdout(&plain)
+    );
+    let runtime = |command: &str| {
+        Command::new(command)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    let cpp = forgentex::native_build::detect_cpp_toolchain().is_some();
+    if !(runtime("python") && runtime("node") && runtime("rustc") && cpp) {
+        eprintln!("skipping the live run: it needs python, node, rustc, and a C++ compiler");
+        return;
+    }
+    // Live, each capsule runs in its own runtime: a hello from Python,
+    // TypeScript, Rust, and C++, then the weather station.
+    let live = fgx(&["notebook", "run", notebook, "--live"]);
+    let out = stdout(&live);
+    assert_eq!(live.status.code(), Some(0), "{out}\n{}", stderr(&live));
+    for language in ["Python", "TypeScript", "Rust", "C++"] {
+        assert!(out.contains(&format!("Hello from {language}")), "{out}");
+    }
+    assert!(out.contains("Cairo   35.5     95.9        hot"), "{out}");
+    assert!(
+        out.contains("Oslo    -3.0     26.6        freezing"),
+        "{out}"
+    );
+    assert!(
+        out.contains("**2 of 4** cities are mild or warmer."),
+        "{out}"
+    );
+}
+
+#[test]
+fn fmt_keep_comments_refuses_a_file_whose_comments_it_would_drop() {
+    let source = temp_file("fmt_comments.fgx");
+    let path = source.to_string_lossy().to_string();
+    // A `#` in a string and C's `#include` in a capsule are not comments.
+    fs::write(&source, "fn f() -> str:\n    return \"a#b\"\n").unwrap();
+    assert_success(fgx(&["fmt", &path, "--keep-comments"]));
+    fs::write(&source, "# about f\nfn f() -> i64:\n    return 1  # one\n").unwrap();
+    let refused = fgx(&["fmt", &path, "--keep-comments"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
+    assert!(
+        stderr(&refused).contains("not formatted: fgx fmt does not keep comments yet, and this file has 2 (the first on line 1); formatting would delete them"),
+        "{}",
+        stderr(&refused)
+    );
+    // Without the flag, fmt still prints the program, as before.
+    assert_eq!(
+        assert_success(fgx(&["fmt", &path])),
+        "fn f() -> i64:\n    return 1\n"
+    );
+    let _ = fs::remove_file(source);
+}
+
+#[test]
+fn fmt_writes_a_file_explicit_or_elided() {
+    let source = temp_file("elide_fmt.fgx");
+    let path = source.to_string_lossy().to_string();
+    let explicit = "fn twice(n: i64) -> i64:\n    let doubled: i64 = n * 2\n    let zero: i64 = 0\n    return doubled + zero\n";
+    let elided = "@elide(let_types)\n\nfn twice(n: i64) -> i64:\n    let doubled = n * 2\n    let zero: i64 = 0\n    return doubled + zero\n";
+    fs::write(&source, explicit).unwrap();
+    assert_eq!(
+        assert_success(fgx(&["fmt", &path, "--elide", "let_types"])),
+        elided
+    );
+    fs::write(&source, elided).unwrap();
+    // A file keeps the style it declares; `--explicit` writes everything.
+    assert_eq!(assert_success(fgx(&["fmt", &path])), elided);
+    assert_eq!(assert_success(fgx(&["fmt", &path, "--explicit"])), explicit);
+    assert_eq!(
+        assert_success(fgx(&["fmt", &path, "--to", "fgai"])),
+        "ELIDE let_types\nF twice(n i64) -> i64 {\n  LET doubled = n * 2\n  LET zero: i64 = 0\n  R doubled + zero\n}\n"
+    );
+    let both = fgx(&["fmt", &path, "--explicit", "--elide", "let_types"]);
+    assert!(stderr(&both).contains("pass one"), "{}", stderr(&both));
+    let _ = fs::remove_file(source);
+}
+
+#[test]
 fn the_stock_report_example_reads_reports_and_writes_json() {
     let output = fgx_with_input(
         &["run", "examples/programs/stock_report.fgx"],
@@ -2797,6 +2887,7 @@ fn vscode_extension_suites_pass() {
         "test/snippet-check.js",
         "test/extension-smoke.js",
         "test/notebook-check.js",
+        "test/agents-check.js",
     ];
 
     for suite in suites {

@@ -665,7 +665,10 @@ fn combined_program(project: &Project) -> crate::ast::Program {
     for module in &project.modules {
         items.extend(module.program.items.clone());
     }
-    crate::ast::Program { items }
+    crate::ast::Program {
+        items,
+        elide: Default::default(),
+    }
 }
 
 fn diagnostic_code(diagnostic: &Diagnostic) -> String {

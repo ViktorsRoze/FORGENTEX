@@ -1,0 +1,207 @@
+cell intro markdown:
+    # Many languages, one notebook
+
+    This notebook holds code in **Python**, **TypeScript**, **Rust**, and
+    **C++** beside Forgentex. Each foreign block is a capsule, typed at its
+    boundary, so the Forgentex cells that call it are checked like any call;
+    each cell's language is tagged on its status bar. First a hello from each
+    language, then a small weather station that uses two of them on CSV data.
+
+    Running the cells runs the foreign code in its own runtime, which a
+    notebook does only when asked: `fgx notebook run --live`, or in VS Code
+    the setting `forgentex.notebookLive`.
+
+
+
+
+
+cell hello_intro markdown:
+    ## Hello from four languages
+
+    Each block below is another language, run in its own runtime: Python by
+    CPython, TypeScript by Node, Rust by rustc, and C++ by the host's C++
+    compiler. Forgentex calls each through a typed boundary, here a function
+    that gives back a `str`. Rust and C++ hand the text back as an owned
+    buffer with a `_free` function, as Forgentex's native boundary asks.
+
+
+foreign hello_python python version "3.13" env "cpython-3.13" effects [alloc]:
+    output greeting: str
+    sandbox "fs.none"
+    code:
+        def hello_python():
+            return "Hello from Python"
+
+
+foreign hello_typescript typescript version "node-24" effects [alloc]:
+    output greeting: str
+    sandbox "fs.none"
+    code:
+        export function hello_typescript(): string {
+            return "Hello from TypeScript";
+        }
+
+
+foreign hello_rust rust version "2021" effects [alloc]:
+    output greeting: str
+    sandbox "fs.none"
+    code:
+        #[repr(C)]
+        pub struct FgxOwnedStr {
+            pub ptr: *mut u8,
+            pub len: usize,
+            pub capacity: usize,
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn hello_rust() -> FgxOwnedStr {
+            let mut text = String::from("Hello from Rust").into_bytes();
+            let result = FgxOwnedStr { ptr: text.as_mut_ptr(), len: text.len(), capacity: text.capacity() };
+            std::mem::forget(text);
+            result
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn hello_rust_free(ptr: *mut u8, len: usize, capacity: usize) {
+            if capacity > 0 {
+                drop(unsafe { Vec::from_raw_parts(ptr, len, capacity) });
+            }
+        }
+
+
+foreign hello_cpp cpp version "c++17" effects [alloc]:
+    output greeting: str
+    sandbox "fs.none"
+    code:
+        #include "types.h"
+        #include <cstddef>
+        #include <cstdint>
+        #include <cstdlib>
+        #include <cstring>
+        #include <string>
+
+        extern "C" FgxOwnedStr hello_cpp(void) {
+            const std::string text = "Hello from C++";
+            FgxOwnedStr result = { nullptr, 0, 0 };
+            result.ptr = static_cast<std::uint8_t *>(std::malloc(text.size()));
+            if (result.ptr == nullptr) return result;
+            std::memcpy(result.ptr, text.data(), text.size());
+            result.len = text.size();
+            result.capacity = text.size();
+            return result;
+        }
+
+        extern "C" void hello_cpp_free(std::uint8_t *ptr, std::size_t len, std::size_t capacity) {
+            (void)len;
+            (void)capacity;
+            std::free(ptr);
+        }
+
+
+struct Hello:
+    language: str
+    greeting: str
+
+
+cell hello effects [alloc]:
+    let hellos: Vec[Hello] = [
+        Hello(language: "Python", greeting: hello_python()),
+        Hello(language: "TypeScript", greeting: hello_typescript()),
+        Hello(language: "Rust", greeting: hello_rust()),
+        Hello(language: "C++", greeting: hello_cpp()),
+    ]
+    show(hellos)
+
+
+cell weather_intro markdown:
+    ## A weather station
+
+    The readings are CSV, carried in the file. A Python capsule converts them
+    to Fahrenheit and a TypeScript one says how they feel.
+
+
+data readings csv:
+    content:
+        city,celsius
+        Riga,4.5
+        Lisbon,19.0
+        Cairo,35.5
+        Oslo,-3.0
+
+
+foreign to_fahrenheit python version "3.13" env "cpython-3.13" effects [alloc]:
+    input celsius: f64
+    output fahrenheit: f64
+    sandbox "fs.none"
+    mock 0.0 -> 32.0
+    mock 100.0 -> 212.0
+    mock -40.0 -> -40.0
+    code:
+        def to_fahrenheit(celsius):
+            """Celsius to Fahrenheit, in Python."""
+            return celsius * 9.0 / 5.0 + 32.0
+        print(to_fahrenheit(1))
+
+
+foreign feels typescript version "node-24" effects [alloc]:
+    input celsius: f64
+    output label: str
+    sandbox "fs.none"
+    mock 35.5 -> "hot"
+    mock 19.0 -> "mild"
+    mock -3.0 -> "freezing"
+    code:
+        // How the weather feels, in TypeScript.
+        export function feels(celsius: number): string {
+            if (celsius >= 30) return "hot";
+            if (celsius >= 15) return "mild";
+            if (celsius > 0) return "cold";
+            return "freezing";
+        }
+
+
+@copy
+struct Reading:
+    city: str
+    celsius: f64
+
+
+struct Report:
+    city: str
+    celsius: f64
+    fahrenheit: f64
+    feels: str
+
+
+fn parse_reading(line: str) -> Result[Reading, str] effects [alloc]:
+    let fields: Vec[str] = line.split(",")
+    if fields.len != 2:
+        return Err(f"expected city,celsius, got: {line}")
+    let celsius: f64 = fields[1].trim().to_float().ok_or(f"bad temperature in: {line}")?
+    return Ok(Reading(city: fields[0].trim(), celsius: celsius))
+
+
+cell load effects [alloc]:
+    let readings: Vec[Reading] = []
+    for i, line in section_text("@data.readings").split("\n"):
+        if i > 0 && line.trim() != "":
+            push(readings, parse_reading(line)?)
+    show(readings)
+
+
+cell convert markdown:
+    Each reading goes through both capsules: Python for the arithmetic,
+    TypeScript for the words.
+
+
+cell report effects [alloc]:
+    let reports: Vec[Report] = []
+    for r in readings:
+        push(reports, Report(city: r.city, celsius: r.celsius, fahrenheit: to_fahrenheit(r.celsius), feels: feels(r.celsius)))
+    show(reports)
+
+
+cell chart effects [alloc]:
+    let warm: Vec[Report] = reports.filter(|r: Report| r.celsius >= 15.0)
+    markdown(f"**{warm.len} of {reports.len}** cities are mild or warmer.")
+    bar_chart("Fahrenheit by city", reports.map(|r: Report| r.city), reports.map(|r: Report| r.fahrenheit))

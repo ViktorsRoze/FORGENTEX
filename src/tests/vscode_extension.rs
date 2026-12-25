@@ -88,9 +88,20 @@ fn vscode_extension_documentation_is_present() {
     assert!(docs.contains("ARM/AArch64"));
     assert!(docs.contains("RISC-V"));
 
+    // The README is the Marketplace page: it has to say how to get `fgx`,
+    // which the extension does nothing without, and name the review features.
     let readme = read("README.md");
-    assert!(readme.contains("Patch review WebView"));
-    assert!(readme.contains("architecture filters"));
+    for required in [
+        "cargo install --git",
+        "forgentex.fgxPath",
+        "**Patch review:**",
+        "**Architecture review:**",
+    ] {
+        assert!(
+            readme.contains(required),
+            "the extension README lacks {required}"
+        );
+    }
 }
 
 fn read(relative: &str) -> String {

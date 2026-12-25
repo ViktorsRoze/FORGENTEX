@@ -32,7 +32,7 @@ fn an_unknown_type_or_one_the_message_names_is_not_repeated() {
         lines("fn count() -> i64:\n    let n = 0\n    return n\n\nfn grow(items: Vec[i64]) -> i64:\n    push(items, 1)\n    return 0\n"),
         vec![
             // The expected type is unknown; what the literal is, is the hint.
-            "local_type_required @function.count: let binding 'n' requires an explicit type (found $int)",
+            "local_type_required @function.count: let binding 'n' requires an explicit type: an untyped literal or an empty list does not say which (found $int)",
             // The message names the effect, and nothing was found but a missing declaration.
             "undeclared_effect @function.grow: effect 'alloc' is inferred but not declared",
         ]

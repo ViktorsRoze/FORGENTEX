@@ -68,8 +68,16 @@ bounds:
 | `sandbox_defaults` | `sandbox "fs.none"` and other deny-all lines | Deny-all, the default for an ungranted capability | ~3% of the corpus |
 | `captures` | A closure's capture list | The variables its body uses, captured by value | Not measured; closures are rare in the corpus |
 
-None is implemented yet; `let_types` is first (see
-[token_strategy.md](token_strategy.md)).
+`let_types` is implemented: a file that declares it may write `let n = norm(p)`
+when the initializer's type is concrete, and the parser puts the type back, so
+every pass and the canonical form see the explicit program. `fgx fmt` writes a
+file in the style it declares, `fgx fmt --explicit` writes everything, and
+`fgx fmt --elide let_types` converts a file. Measured on the corpus's agent
+views (`o200k_base`), a restored `let` saves about three tokens and the
+declaration costs five, so a file gains from two such `let`s on: 15 of the 178
+examples do, saving 4.8% of their agent tokens (up to 11.1% in one), while
+declaring it in every file would cost 1.0% in all. It is offered as an
+opt-in, file by file, for that reason. The other kinds remain candidates.
 
 ## Where the language stands
 

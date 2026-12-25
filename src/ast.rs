@@ -3,6 +3,51 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// What the file declares it leaves out, `@elide(let_types)`. A way of
+    /// writing, not part of the program: the parser puts back what was left
+    /// out, so the canonical form, which leaves this out, is the explicit
+    /// one. See `elide.rs`.
+    pub elide: Elisions,
+}
+
+/// The elisions a file declares at its top. Each kind has one rule for what
+/// may be left out and how it is put back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Elisions {
+    /// A `let` may leave out its type when its initializer's type is concrete.
+    pub let_types: bool,
+}
+
+impl Elisions {
+    /// Every kind there is, by the name a file writes.
+    pub const KINDS: &'static [&'static str] = &["let_types"];
+
+    pub fn any(&self) -> bool {
+        self.let_types
+    }
+
+    /// The declared kinds, by name, in `KINDS` order.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if self.let_types {
+            names.push("let_types");
+        }
+        names
+    }
+
+    /// Declare `kind`, or say which kinds there are.
+    pub fn declare(&mut self, kind: &str) -> Result<(), String> {
+        match kind {
+            "let_types" => self.let_types = true,
+            other => {
+                return Err(format!(
+                    "unknown elision '{other}'; the kinds are {}",
+                    Self::KINDS.join(", ")
+                ))
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -962,7 +1007,10 @@ impl Capsule {
 
 impl Program {
     pub fn empty() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            elide: Elisions::default(),
+        }
     }
 
     pub fn functions(&self) -> impl Iterator<Item = &FunctionDecl> {

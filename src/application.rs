@@ -591,6 +591,7 @@ pub(crate) fn combined_program(project: &Project) -> Program {
             .iter()
             .flat_map(|module| module.program.items.iter().cloned())
             .collect(),
+        elide: Default::default(),
     }
 }
 
