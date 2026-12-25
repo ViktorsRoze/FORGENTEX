@@ -112,8 +112,15 @@ Node.js and is for local installs. `.vscodeignore` keeps the tests out.
 - `Forgentex: Generate Cell with Agents…`: ask one or more coding agents for
   a new notebook cell (also **Generate** on the notebook's toolbar and the
   Agents view)
-- `Forgentex: Clear Finished Runs`, and **Stop** on a running agent in the
-  Agents view
+- `Forgentex: Ask AI Team…`: ask the master, the whole team, a council, or one
+  agent (also **Ask** on the notebook's toolbar)
+- `Forgentex: Set Up AI Team…` and `Forgentex: Check Sign-ins`, and on an
+  account in the Agents view **Make Master**, **Add to or Remove from Team**,
+  **Choose Model…**, and **Sign In…**
+- on a text cell **Send This Question to Its Agents**, and on a code cell
+  **Second Opinion from Another Agent**
+- `Forgentex: Clear Finished Runs`, and **Stop** on a running agent or task in
+  the Agents view
 - `Forgentex: Open Symbol Context`
 - `Forgentex: Review Semantic Patch`
 - `Forgentex: Approve Patch Preview`
@@ -181,12 +188,14 @@ via `vscode_extension_suites_pass` and skipped on hosts without Node:
   shows its outputs, or the diagnostics that kept it from running; each
   cell's language tag, and the polyglot notebook's hello cells run live in
   Python, TypeScript, Rust, and C++ where those runtimes are installed.
-- `agents-check.js` checks generating cells with agents: finding Claude Code,
-  Codex, and Antigravity in their extensions' folders, the prompt, reading a
-  cell out of an answer, and whole runs of a stand-in agent program
-  (`fake-agent.js`) against the real checker: a cell that checks, one fixed
-  after the diagnostics go back, one that never checks, a failure, a stop,
-  two agents at once, and the hand-off to Antigravity.
+- `agents-check.js` checks the AI accounts and the team: finding Claude Code,
+  Codex, and Antigravity and their programs, the arguments that keep them from
+  using tools, reading recorded answers of the real programs, and whole runs
+  of a stand-in program (`fake-agent.js`) against the real checker: a cell
+  that checks, one fixed after the diagnostics go back, one that never checks,
+  a failure, a stop, two agents at once, a delegated task, a council, a model
+  the plan does not cover, plans that cannot be used, a second opinion, and
+  the hand-off to Antigravity's panel.
 
 The suites resolve the newest of the release and debug builds rather than a fixed
 path. They previously used a stale release binary that predated `fgx fs`, which
@@ -236,29 +245,76 @@ use; every example checks clean in both syntaxes.
 
 ## Agents
 
-**Generate** on a notebook's toolbar asks coding agents installed in VS Code
-for a new cell: pick one or several, then say what the cell should do.
+A notebook can use the AI accounts installed in VS Code. `accounts.js` knows
+each one's program, `team.js` how they share a question, and `agents.js` runs
+them against a notebook and draws the **Agents** view.
 
-- **Claude Code** and **Codex** carry a command-line program inside their
-  extensions (`claude` and `codex`), which runs in the background: Claude Code
-  as `claude -p --tools ""`, Codex as `codex exec -s read-only --ephemeral`.
-  Neither gets tools that write: an agent answers with text, and only the
-  extension changes the notebook. The prompt is Forgentex's rules, the
-  built-ins (`fgx builtins`), the notebook's `.fgx` text, and the request.
-- The answer's cell is checked with `fgx check` against the notebook. One that
-  does not check goes back to the same agent once, with the diagnostics; the
-  cell is then inserted after the selection, tagged with the agent's name,
-  and marked if it still does not check. Several agents asked at once give
-  their cells side by side, to compare.
-- **Google Antigravity** has no such program. A request opens a new
-  conversation in its panel, with the prompt on the clipboard to paste.
+### Accounts
 
-The **Agents** view, in the Forgentex sidebar, lists the agents installed and
-each run under its agent: its request, its status (writing, fixing what the
-checker found, inserted and checking, inserted with diagnostics, failed), and
-how long it has taken. A running agent can be stopped; clicking a run opens
-its cell, the checker's diagnostics, and the agent's whole answer. Agents use
-their own sign-in and their own account's limits.
+| Account | Program | How it is kept to text |
+|---|---|---|
+| Claude Code | `claude -p`, inside its extension | `--tools ""` |
+| Codex | `codex exec`, inside its extension | `-s read-only --ephemeral` |
+| Google Antigravity | `agy`, which its extension installs in `~/.gemini/bin` | every file, command, web, and MCP action denied by `--settings` |
+
+Each runs in an empty folder of its own, with the prompt on standard input, and
+signed in as its own program is; Forgentex holds no password or key. Codex's
+sandbox stops writes, not reads. Where `agy` is not installed, a **Generate**
+request opens in Antigravity's panel instead, with the prompt on the clipboard.
+
+An account's row in the view shows its place in the team, its model, whether it
+is signed in and on which plan, and the tokens used this session. **Choose
+Model** lists the models the program offers.
+
+When a plan does not cover the chosen model, as with a Claude model that needs
+usage credits, the run waits and asks: use another model this time, always, or
+not at all. A model is never swapped unasked.
+
+### The team
+
+`forgentex.agents.master` names the master and `forgentex.agents.workers` the
+workers. Both are user settings that a repository cannot set, since they decide
+which providers a notebook's text is sent to.
+
+A question is a prose cell. The names it starts with say who answers:
+
+- `@team`: the master replies with a plan of at most four parts, each for one
+  worker and either prose or a code cell. The parts run at the same time. The
+  master then writes the answer from the results. A plan that names an unknown
+  worker, or is not a plan, goes back once.
+- `@council`: every worker answers without seeing the others. The master gets
+  the answers in a random order, by letter, and judges them; its cell ends by
+  saying who was who.
+- `@claude`, `@codex`, `@google`: those agents answer, each by itself.
+- No name: the master answers.
+
+Answers are prose cells after the question, named `codex_answer`,
+`codex_answer_2`, and so on. An answer's first line names the agent, its model,
+the time, and the tokens. That line is in the `.fgx` file, so it survives a save
+and the next agent asked reads it.
+
+### Cells
+
+**Generate** asks one or several agents for a cell, and a `@team` part can be
+one. The prompt is Forgentex's rules, the built-ins (`fgx builtins`), the
+notebook's `.fgx` text with the new cell's place marked, and the request. The
+cell is checked with `fgx check` where it will stand. One that does not check
+goes back to the same agent once with the diagnostics. It is then inserted,
+tagged with the agent's name, and marked if it still does not check or clashes
+with a cell added meanwhile. A cell name that is taken gets a number.
+
+How often each agent's cells checked, and checked at the first try, is kept
+between sessions. The master sees it when it plans.
+
+**Second opinion** on a code cell asks an agent other than its author to review
+it, with the request it was written for.
+
+### Watching
+
+Each `@team` or `@council` question is a tree in the Agents view: the plan, each
+part with its agent, and the final answer, with status and time. A run opens
+with its cell, the checker's diagnostics, and the whole answer. Stopping a
+question stops every agent working on it.
 
 ## Project filesystem view
 

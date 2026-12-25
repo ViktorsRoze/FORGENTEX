@@ -670,10 +670,20 @@ function registerNotebook(context, vscode, runFgx) {
     return editor && editor.document.uri.fsPath.endsWith(".fgx") ? editor.document.uri : null;
   }
 
-  /** The notebook's source as the .fgx file holds it, every cell in its human text. */
-  async function humanSource(notebook) {
+  /**
+   * The notebook's source as the .fgx file holds it, every cell in its human
+   * text; with `extra` given, as it would be with that item added at `at`.
+   */
+  async function humanSource(notebook, at, extra) {
     const leading = (notebook.metadata && notebook.metadata.leading) || 0;
-    return joinItems({ leading, items: await itemsOf(notebook.getCells()) });
+    const items = await itemsOf(notebook.getCells());
+    if (extra !== undefined) {
+      items.splice(at, 0, { kind: "item", name: null, value: extra, trailing: 2 });
+      if (at > 0) {
+        items[at - 1] = { ...items[at - 1], trailing: Math.max(2, items[at - 1].trailing) };
+      }
+    }
+    return joinItems({ leading, items });
   }
 
   context.subscriptions.push(

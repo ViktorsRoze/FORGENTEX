@@ -39,6 +39,8 @@ function check(condition, label, detail) {
 }
 
 const agents = require(path.join(root, "agents.js"));
+const accounts = require(path.join(root, "accounts.js"));
+const team = require(path.join(root, "team.js"));
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "forgentex-agents-check-"));
 
 const NOTEBOOK = [
@@ -124,7 +126,8 @@ async function runOnce(agent, request = "total of all sales") {
     "openai.chatgpt": { extensionPath: codexDir },
     "google.google-antigravity": { extensionPath: scratch }
   };
-  const found = agents.findAgents((id) => extensions[id]);
+  const home = path.join(scratch, "home");
+  const found = agents.findAgents((id) => extensions[id], process.platform, home);
   check(
     found.map((agent) => `${agent.id}:${agent.mode}`).join(" ") === "claude:background codex:background antigravity:handoff" &&
       found[0].program.endsWith(path.join("native-binary", `claude${exe}`)) &&
@@ -132,15 +135,87 @@ async function runOnce(agent, request = "total of all sales") {
     "Claude Code, Codex, and Antigravity are found by their extensions, with the programs they run",
     JSON.stringify(found)
   );
+  fs.mkdirSync(path.join(home, ".gemini", "bin"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".gemini", "bin", `agy${exe}`), "");
+  const google = agents.findAgents((id) => extensions[id], process.platform, home)[2];
+  check(
+    google.mode === "background" && google.program.endsWith(`agy${exe}`),
+    "Antigravity runs in the background once its program is there",
+    JSON.stringify(google)
+  );
   check(
     agents.findAgents((id) => (id === "openai.chatgpt" ? { extensionPath: emptyDir } : undefined)).length === 0,
     "an agent whose program is missing, or which is not installed, is not offered",
     ""
   );
+  const googleArgs = agents.agentArgs({ id: "antigravity" }, "x");
+  const denied = JSON.parse(googleArgs[googleArgs.indexOf("--settings") + 1]).permissions.deny;
   check(
-    agents.agentArgs({ id: "claude" }, "x").join(" ").includes("--tools  --no-session-persistence") &&
-      agents.agentArgs({ id: "codex" }, "last.txt").join(" ") === "exec --ephemeral --skip-git-repo-check -s read-only -o last.txt",
+    agents.agentArgs({ id: "claude" }, "x").join("|").includes("--tools||--no-session-persistence") &&
+      agents.agentArgs({ id: "codex" }, "last.txt").join(" ") === "exec --ephemeral --skip-git-repo-check -s read-only --json -o last.txt" &&
+      ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"].every((rule) => denied.includes(rule)),
     "agents run with no tools and nothing written, the prompt on standard input",
+    ""
+  );
+  check(
+    agents.agentArgs({ id: "claude", model: "fable" }, "x").slice(-2).join(" ") === "--model fable" &&
+      agents.agentArgs({ id: "codex", model: "gpt-6-sol" }, "x").join(" ").includes("-m gpt-6-sol") &&
+      !agents.agentArgs({ id: "claude", model: "--dangerously-skip-permissions" }, "x").includes("--dangerously-skip-permissions"),
+    "a chosen model is passed on, and a model's name can never be an option",
+    ""
+  );
+
+  // What each program prints, as recorded from the real ones.
+  const said = (id, stdout, extra) => accounts.parseReply({ id, name: id }, { exit: 0, stdout, stderr: "", lastMessage: null, ...extra });
+  const claudeSaid = said("claude", JSON.stringify({
+    type: "result", is_error: false, result: "PONG",
+    usage: { input_tokens: 2, cache_creation_input_tokens: 3266, cache_read_input_tokens: 649, output_tokens: 5 },
+    modelUsage: { "claude-haiku-5-5": { outputTokens: 14, costUSD: 0.0001 }, "claude-opus-5-6": { outputTokens: 5, costUSD: 0.026 } }
+  }));
+  const codexSaid = said("codex", '{"type":"turn.started"}\n{"type":"turn.completed","usage":{"input_tokens":12466,"output_tokens":6}}\n', { lastMessage: "PONG" });
+  const googleSaid = said("antigravity", 'warning\n{"event":"init"}\n{"event":"result","result":{"status":"SUCCESS","response":"PONG\\n","usage":{"input_tokens":12761,"output_tokens":29}}}\n');
+  check(
+    claudeSaid.answer === "PONG" && claudeSaid.model === "claude-opus-5-6" && claudeSaid.usage.input === 3917 &&
+      codexSaid.answer === "PONG" && codexSaid.usage.input === 12466 && googleSaid.answer === "PONG\n" && googleSaid.usage.output === 29,
+    "each program's answer, model, and tokens are read from what it prints",
+    JSON.stringify([claudeSaid, codexSaid, googleSaid])
+  );
+  const noCredits = said("claude", '{"type":"result","is_error":true,"api_error_code":"credits_required","result":"Fable 5.2 requires usage credits."}', { exit: 1 });
+  const googleFailed = said("antigravity", '{"event":"result","result":{"status":"ERROR","response":"","error":"authentication required"}}', { exit: 1 });
+  check(
+    !noCredits.ok && noCredits.code === "credits_required" && /usage credits/.test(noCredits.error) && googleFailed.error === "authentication required" &&
+      said("claude", "", { exit: 1, stderr: "boom" }).error === "boom",
+    "a refused run says why, and a model the plan does not cover is told apart",
+    JSON.stringify([noCredits, googleFailed])
+  );
+  const signedIn = await accounts.accountStatus({ id: "claude" }, async () => ({ ok: true, stdout: '{"loggedIn":true,"planTier":"pro","email":"a@b.c"}' }));
+  const listed = await accounts.listModels({ id: "antigravity" }, async () => ({ ok: true, stdout: "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\r\n" }));
+  check(
+    signedIn.signedIn && signedIn.plan === "pro" && !JSON.stringify(signedIn).includes("a@b.c") &&
+      listed.length === 1 && listed[0].id === "gemini-4-neon-high" && listed[0].label === "Gemini Neon (High)",
+    "an account's sign-in, plan, and models are read, and its address is not kept",
+    JSON.stringify([signedIn, listed])
+  );
+
+  // Who a question is for, and what a plan may say.
+  const askedOf = (text) => {
+    const ask = team.parseAsk(text);
+    return `${ask.mode}:${ask.to.join("+")}:${ask.request}`;
+  };
+  check(
+    askedOf("@codex, @google what now?") === "direct:codex+antigravity:what now?" && askedOf("why?") === "direct:master:why?" &&
+      askedOf("@team build it") === "delegate::build it" && askedOf("@council which?") === "council::which?" &&
+      askedOf("@cell.load is slow") === "direct:master:@cell.load is slow" && askedOf("ask @codex") === "direct:master:ask @codex",
+    "a question goes to the agents it starts by naming, or to the master",
+    [askedOf("@codex, @google what now?"), askedOf("@cell.load is slow")].join(" | ")
+  );
+  const crew = [{ id: "codex" }, { id: "antigravity" }];
+  const problem = (text) => team.parsePlan(text, crew).problem || "ok";
+  check(
+    problem('{"tasks": []}') === "ok" && /not JSON/.test(problem("no")) && /not one of/.test(problem('{"tasks":[{"to":"x","kind":"cell","task":"t"}]}')) &&
+      /not a kind/.test(problem('{"tasks":[{"to":"codex","kind":"shell","task":"t"}]}')) &&
+      /the most is 4/.test(problem(JSON.stringify({ tasks: Array(5).fill({ to: "codex", kind: "cell", task: "t" }) }))),
+    "a master's plan is used only if it names real workers, known kinds, and few parts",
     ""
   );
 
@@ -223,7 +298,6 @@ async function runOnce(agent, request = "total of all sales") {
   const registered = {};
   const executed = [];
   let clipboard = "";
-  let applied = null;
   let picks = null;
   let request = "total of all sales";
   class TreeItem {
@@ -233,7 +307,41 @@ async function runOnce(agent, request = "total of all sales") {
     }
   }
   const notebookUri = { fsPath: path.join(scratch, "sales.fgx") };
-  const notebookStub = { notebookType: "forgentex-notebook", uri: notebookUri, cellCount: 3 };
+  // A notebook that takes edits, its cells sharing the document's source.
+  const cells = [];
+  const notebookStub = {
+    notebookType: "forgentex-notebook",
+    uri: notebookUri,
+    get cellCount() {
+      return cells.length;
+    },
+    cellAt: (index) => cells[index]
+  };
+  const addCell = (at, value, kind, metadata) => {
+    cells.splice(at, 0, { value, kind, metadata: metadata || {}, notebook: notebookStub, document: { getText: () => value }, get index() { return cells.indexOf(this); } });
+    return cells[at];
+  };
+  const sourceOf = (value, kind, name) =>
+    kind === 1 ? `cell ${name} markdown:\n${value.split("\n").map((line) => (line ? `    ${line}` : "")).join("\n")}` : value;
+  const humanSource = async (notebook, at, extra) => {
+    const parts = cells.map((cell) => sourceOf(cell.value, cell.kind, cell.metadata.name));
+    if (extra !== undefined) {
+      parts.splice(at, 0, extra);
+    }
+    return `${parts.join("\n\n\n")}\n`;
+  };
+  const resetNotebook = () => {
+    cells.length = 0;
+    addCell(0, "# Sales by city", 1, { name: "intro" });
+    addCell(1, NOTEBOOK.slice(NOTEBOOK.indexOf("struct"), NOTEBOOK.indexOf("cell load")).trimEnd(), 2);
+    addCell(2, NOTEBOOK.slice(NOTEBOOK.indexOf("cell load")).trimEnd(), 2);
+    addCell(3, "cell last effects []:\n    let shown: i64 = 1", 2);
+  };
+  resetNotebook();
+  const config = {};
+  const stored = {};
+  let warning = null;
+  let answerWarning = () => undefined;
   const vscodeStub = {
     EventEmitter: class {
       constructor() {
@@ -250,6 +358,7 @@ async function runOnce(agent, request = "total of all sales") {
       }
     },
     ThemeColor: class {},
+    ConfigurationTarget: { Global: 1 },
     NotebookCellKind: { Markup: 1, Code: 2 },
     NotebookCellData: class {
       constructor(kind, value, languageId) {
@@ -275,14 +384,23 @@ async function runOnce(agent, request = "total of all sales") {
       }
     },
     workspace: {
+      getConfiguration: () => ({
+        get: (key) => config[key],
+        update: async (key, value, target) => {
+          config[key] = value;
+          config.target = target;
+        }
+      }),
       applyEdit: async (edit) => {
-        applied = edit;
+        for (const { index, cells: added } of edit.edits) {
+          added.forEach((data, offset) => addCell(index + offset, data.value, data.kind, data.metadata));
+        }
         return true;
       },
       openTextDocument: async (options) => options
     },
     window: {
-      activeNotebookEditor: { notebook: notebookStub, selections: [{ start: 1, end: 2 }] },
+      activeNotebookEditor: { notebook: notebookStub, selections: [{ start: 2, end: 3 }] },
       registerTreeDataProvider: (id, provider) => {
         registered[`tree:${id}`] = provider;
         return { dispose: () => {} };
@@ -290,6 +408,14 @@ async function runOnce(agent, request = "total of all sales") {
       showQuickPick: async (items) => picks(items),
       showInputBox: async () => request,
       showInformationMessage: () => {},
+      showWarningMessage: async (message, ...buttons) => {
+        warning = message;
+        return answerWarning(buttons);
+      },
+      createTerminal: (options) => {
+        registered.terminal = options;
+        return { show: () => {} };
+      },
       showTextDocument: async (document) => {
         registered.shown = document;
       }
@@ -306,7 +432,18 @@ async function runOnce(agent, request = "total of all sales") {
     fake("repair", { id: "codex", name: "Codex", icon: "🌀" }),
     { id: "antigravity", name: "Google Antigravity", mode: "handoff", icon: "🪐", commands: ["antigravity.startNewConversation", "antigravity.panel.focus"] }
   ];
-  const view = agents.registerAgents({ subscriptions: [] }, vscodeStub, runFgx, { humanSource: async () => NOTEBOOK }, { findAgents: () => installed });
+  const view = agents.registerAgents(
+    { subscriptions: [], globalState: { get: (key) => stored[key], update: async (key, value) => { stored[key] = value; } } },
+    vscodeStub,
+    runFgx,
+    { humanSource },
+    {
+      findAgents: () => installed,
+      accountStatus: async (agent) => ({ signedIn: agent.id !== "codex", plan: agent.id === "claude" ? "pro" : null, expires: null }),
+      listModels: async () => [{ id: "fable", label: "fable" }, { id: "opus", label: "opus" }],
+      shuffle: (list) => [...list].reverse()
+    }
+  );
   const tree = registered["tree:forgentex.agents"];
   const roots = tree.getChildren();
   check(
@@ -315,26 +452,34 @@ async function runOnce(agent, request = "total of all sales") {
     roots.map((root) => tree.getTreeItem(root).label).join(" | ")
   );
 
-  // Two agents at once: each writes a cell, both are inserted after the selection.
+  // Two agents at once: each writes a cell, both are inserted after the
+  // selection. The second takes another name, so the notebook still checks.
   picks = (items) => items.filter((item) => item.agent.mode === "background");
-  const inserts = [];
-  vscodeStub.workspace.applyEdit = async (edit) => {
-    inserts.push(edit.edits[0]);
-    return true;
-  };
   await registered["forgentex.agents.generate"]();
   const started = Date.now();
-  while (view.runs.some((one) => ["running", "repairing"].includes(one.status)) && Date.now() - started < 60000) {
+  while (view.runs.some((one) => !one.ended) && Date.now() - started < 60000) {
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   const byAgent = Object.fromEntries(view.runs.map((one) => [one.agent.name, one.status]));
+  const both = cells.slice(3, 5);
+  const notebookChecks = async () => {
+    const file = path.join(scratch, "whole.fgx");
+    fs.writeFileSync(file, await humanSource());
+    return (await runFgx(["check", file], scratch)).code === 0;
+  };
   check(
-    byAgent["Claude Code"] === "ready" && byAgent.Codex === "ready" && inserts.length === 2 &&
-      inserts.every((edit) => edit.index === 2 && edit.cells[0].value === GOOD && edit.cells[0].languageId === "forgentex-fgx") &&
-      inserts.map((edit) => edit.cells[0].metadata.generatedBy).sort().join(",") === "Claude Code,Codex" &&
-      executed.includes("forgentex.agents.focus"),
-    "Generate with two agents runs both, and inserts each one's checked cell, tagged, after the selection",
-    `${JSON.stringify(byAgent)} ${inserts.length}`
+    byAgent["Claude Code"] === "ready" && byAgent.Codex === "ready" && cells.length === 6 &&
+      both[0].value === GOOD && both[1].value === GOOD.replace("total_sales", "total_sales_2") &&
+      both.map((cell) => cell.metadata.generatedBy).sort().join(",") === "Claude Code,Codex" &&
+      executed.includes("forgentex.agents.focus") && (await notebookChecks()),
+    "Generate with two agents inserts both checked cells after the selection, under names that do not clash",
+    `${JSON.stringify(byAgent)} ${cells.map((cell) => cell.value.split("\n")[0]).join(" | ")}`
+  );
+  const kept = stored["forgentex.agents.records"];
+  check(
+    kept.claude.first === 1 && kept.codex.asked === 1 && kept.codex.first === 0 && kept.codex.checked === 1,
+    "how each agent's cells fared with the checker is remembered",
+    JSON.stringify(kept)
   );
   const claudeRoot = roots[0];
   const claudeRuns = tree.getChildren(claudeRoot);
@@ -347,7 +492,7 @@ async function runOnce(agent, request = "total of all sales") {
   );
   const codexDetails = tree.getChildren(tree.getChildren(roots[1])[0]).map((detail) => tree.getTreeItem(detail).label);
   check(
-    codexDetails.includes("in sales.fgx, cell total_sales") && codexDetails.includes("asked again with the checker's diagnostics"),
+    codexDetails.some((line) => /^in sales\.fgx, cell total_sales(_2)?$/.test(line)) && codexDetails.includes("asked again with the checker's diagnostics"),
     "a run's details say where its cell went, and that it was asked again",
     codexDetails.join(" | ")
   );
@@ -368,6 +513,146 @@ async function runOnce(agent, request = "total of all sales") {
       executed.includes("antigravity.startNewConversation") && executed.includes("antigravity.panel.focus"),
     "Antigravity gets the request in a new conversation in its own panel, with the prompt on the clipboard",
     executed.join(" ")
+  );
+
+  // 5. The team: set up, delegate, council, one agent, and a second opinion.
+  const member = (mode, id, name, icon) => ({ ...fake(mode, { id, name, icon }), args: [fakeAgent, mode, "{none}", name], provider: `${name}'s maker`, models: ["fable", "opus"], signIn: ["login"] });
+  installed.splice(0, 3, member("team", "claude", "Claude Code", "✳️"), member("team", "codex", "Codex", "🌀"), member("team", "antigravity", "Google Antigravity", "🪐"));
+  registered["forgentex.agents.clear"]();
+  const told = [];
+  picks = (items) => {
+    told.push(...items.map((item) => item.detail).filter(Boolean));
+    return items[0].agent && items[0].picked ? items : items.find((item) => item.model === "fable") || items[0];
+  };
+  await registered["forgentex.agents.setUpTeam"]();
+  await registered["forgentex.agents.checkAccounts"]();
+  const rootItems = tree.getChildren().map((root) => tree.getTreeItem(root));
+  check(
+    config.master === "claude" && config.workers.join() === "codex,antigravity" && config.models.claude === "fable" && config.target === 1 &&
+      told.length === 2 && told[0].includes("sent to Codex's maker") &&
+      rootItems[0].label === "👑 ✳️ Claude Code" && rootItems[0].description.startsWith("master · fable · signed in, pro") &&
+      rootItems[1].description.startsWith("worker · not signed in"),
+    "setting up the team picks a master, its model, and the workers, and says whose servers see the notebook",
+    `${JSON.stringify(config)} ${rootItems.map((item) => item.description).join(" | ")}`
+  );
+
+  resetNotebook();
+  fs.writeFileSync(log, "");
+  const question = addCell(3, "@team how much was sold?", 1, { name: "question" });
+  await registered["forgentex.agents.sendCell"](question);
+  const names = () => cells.map((cell) => cell.metadata.name || cell.value.split(/[ :]/)[1]).join(" ");
+  const task = view.tasks[0];
+  const taskRuns = tree.getChildren({ task }).map((child) => tree.getTreeItem(child).label);
+  const lastCell = cells[cells.length - 2];
+  check(
+    task.status === "done" && lastCell.value.startsWith("> 👑 **Claude Code**, master · fable · ") && lastCell.value.includes("The total is **42**") &&
+      cells[cells.length - 1].value.startsWith("cell last") && names().includes("claude_answer") && names().includes("antigravity_answer") && names().includes("total_sales"),
+    "@team: the master plans, the workers do the parts, and the parts and the final answer become cells after the question",
+    `${task.status} ${task.error} ${names()}`
+  );
+  check(
+    taskRuns[0] === "✳️ Claude Code · Plan" && taskRuns.includes("🌀 Codex · Cell") && taskRuns.includes("🪐 Google Antigravity · Answer") &&
+      taskRuns[3] === "✳️ Claude Code · Answer" && tree.getTreeItem({ task }).label === "Team: how much was sold?",
+    "a task shows as a tree of who did which part",
+    taskRuns.join(" | ")
+  );
+  const teamPrompts = fs.readFileSync(log, "utf8").split("\n=====\n").filter(Boolean);
+  const final = teamPrompts.find((prompt) => prompt.includes("Write the final answer"));
+  check(
+    teamPrompts.length === 4 && teamPrompts[0].includes("codex: Codex by") && teamPrompts[0].includes("0 of its 1 code cells here checked at the first try") &&
+      final.includes("The compiler accepts this cell") && final.includes("It holds two sales, says Google Antigravity."),
+    "the master is told how each worker's code has fared, and gets the results with the compiler's verdict",
+    `${teamPrompts.length}`
+  );
+  check(await notebookChecks(), "a notebook holding answers, whatever is in them, still checks", await humanSource());
+
+  resetNotebook();
+  fs.writeFileSync(log, "");
+  await registered["forgentex.agents.sendCell"](addCell(3, "@council how much was sold?", 1, { name: "question" }));
+  const judged = fs.readFileSync(log, "utf8").split("\n=====\n").find((prompt) => prompt.includes("You judge them"));
+  const verdict = cells[cells.length - 2].value;
+  check(
+    view.tasks[0].status === "done" && judged.includes('<answer id="A">') && !/<answer id="[AB]">[^<]*\*\*(Codex|Google)/.test(judged) &&
+      !judged.includes("codex") && verdict.includes("judging unnamed answers") && verdict.includes("*A was Google Antigravity · B was Codex*"),
+    "@council: the workers answer alone, the master judges by letter, and the notebook then says who was who",
+    verdict
+  );
+
+  // The plan does not cover the master's model: the person chooses, once.
+  installed[0] = member("team", "claude", "Claude Code", "✳️");
+  const refusing = path.join(scratch, "refusing.js");
+  fs.writeFileSync(refusing, `const model = process.argv[process.argv.indexOf("--model") + 1];
+process.stdin.resume().on("end", () => console.log(JSON.stringify(model === "fable"
+  ? { type: "result", is_error: true, api_error_code: "credits_required", result: "Fable 5.2 requires usage credits." }
+  : { type: "result", is_error: false, result: "Answered by " + model, usage: { input_tokens: 1200, output_tokens: 300 } })));`);
+  // Run as the real program is, its arguments after a script's name.
+  const spawn = cp.spawn;
+  cp.spawn = (program, args, spawnOptions) => (program === refusing ? spawn(process.execPath, [refusing, ...args], spawnOptions) : spawn(program, args, spawnOptions));
+  installed[0] = { ...installed[0], program: refusing, args: undefined };
+  resetNotebook();
+  answerWarning = () => undefined;
+  await registered["forgentex.agents.sendCell"](addCell(3, "how much?", 1, { name: "question" }));
+  const refused = view.tasks[0];
+  const unchanged = cells.length;
+  answerWarning = (buttons) => buttons[0];
+  await registered["forgentex.agents.sendCell"](cells[3]);
+  check(
+    refused.status === "failed" && /usage credits/.test(refused.error) && unchanged === 5 &&
+      view.tasks[0].status === "done" && cells[4].value.includes("Answered by opus") && cells[4].value.includes("· opus ·") && cells[4].value.includes("1.5k tokens") &&
+      config.models.claude === "fable",
+    "a model the plan does not cover is never swapped unasked; choosing another for this time answers with it",
+    `${refused.error} / ${cells[4] && cells[4].value}`
+  );
+  cp.spawn = spawn;
+
+  // Plans that cannot be used.
+  installed[0] = member("badplan", "claude", "Claude Code", "✳️");
+  resetNotebook();
+  await registered["forgentex.agents.sendCell"](addCell(3, "@team go", 1, { name: "question" }));
+  const mended = view.tasks[0].status;
+  installed[0] = member("noplan", "claude", "Claude Code", "✳️");
+  resetNotebook();
+  await registered["forgentex.agents.sendCell"](addCell(3, "@team go", 1, { name: "question" }));
+  check(
+    mended === "done" && view.tasks[0].status === "failed" && /not JSON/.test(view.tasks[0].error) && cells.length === 5 && /not JSON/.test(warning),
+    "a plan that cannot be used goes back to the master once, then the task fails and says why",
+    `${mended} ${view.tasks[0].status} ${view.tasks[0].error}`
+  );
+
+  // A stopped task stops its workers and adds nothing more.
+  installed[0] = member("team", "claude", "Claude Code", "✳️");
+  installed[1] = member("slow", "codex", "Codex", "🌀");
+  resetNotebook();
+  const going = registered["forgentex.agents.sendCell"](addCell(3, "@codex go", 1, { name: "question" }));
+  while (!view.runs[0].child) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  registered["forgentex.agents.stop"]({ task: view.tasks[0] });
+  await going;
+  check(view.tasks[0].status === "stopped" && view.runs[0].status === "stopped" && cells.length === 5, "stopping a task stops the agents working on it", view.tasks[0].status);
+
+  // A second opinion never comes from the cell's own author.
+  installed[1] = member("team", "codex", "Codex", "🌀");
+  resetNotebook();
+  let offered = [];
+  picks = (items) => {
+    offered = items.map((item) => item.agent.id);
+    return items[0];
+  };
+  const reviewed = addCell(3, GOOD, 2, { generatedBy: "Claude Code", request: "total of all sales" });
+  await registered["forgentex.agents.reviewCell"](reviewed);
+  check(
+    offered.join() === "codex,antigravity" && cells[4].metadata.name === "codex_answer" && view.tasks[0].request.includes("written for this request: total of all sales"),
+    "a second opinion is offered from the other agents, and lands under the cell",
+    `${offered} ${names()}`
+  );
+
+  await registered["forgentex.agents.setMaster"]({ agent: installed[1] });
+  registered["forgentex.agents.signIn"]({ agent: installed[1] });
+  check(
+    config.master === "codex" && config.workers.sort().join() === "antigravity,claude" && registered.terminal.shellArgs.join() === "login",
+    "another agent can be made master, the old one staying as a worker, and sign-in opens its own program",
+    JSON.stringify(config)
   );
 
   // Clearing keeps only runs still working.

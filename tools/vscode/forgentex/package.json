@@ -231,6 +231,61 @@
         "command": "forgentex.agents.showRun",
         "title": "Show Agent Run",
         "category": "Forgentex"
+      },
+      {
+        "command": "forgentex.agents.ask",
+        "title": "Ask AI Team…",
+        "shortTitle": "Ask",
+        "category": "Forgentex",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "forgentex.agents.sendCell",
+        "title": "Send This Question to Its Agents",
+        "category": "Forgentex",
+        "icon": "$(send)"
+      },
+      {
+        "command": "forgentex.agents.reviewCell",
+        "title": "Second Opinion from Another Agent",
+        "category": "Forgentex",
+        "icon": "$(law)"
+      },
+      {
+        "command": "forgentex.agents.setUpTeam",
+        "title": "Set Up AI Team…",
+        "category": "Forgentex",
+        "icon": "$(organization)"
+      },
+      {
+        "command": "forgentex.agents.setMaster",
+        "title": "Make Master",
+        "category": "Forgentex",
+        "icon": "$(star-empty)"
+      },
+      {
+        "command": "forgentex.agents.toggleWorker",
+        "title": "Add to or Remove from Team",
+        "category": "Forgentex",
+        "icon": "$(person-add)"
+      },
+      {
+        "command": "forgentex.agents.chooseModel",
+        "title": "Choose Model…",
+        "category": "Forgentex",
+        "icon": "$(chip)"
+      },
+      {
+        "command": "forgentex.agents.signIn",
+        "title": "Sign In…",
+        "category": "Forgentex",
+        "icon": "$(key)"
+      },
+      {
+        "command": "forgentex.agents.checkAccounts",
+        "title": "Check Sign-ins",
+        "category": "Forgentex",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -305,6 +360,21 @@
           "command": "forgentex.agents.clear",
           "when": "view == forgentex.agents",
           "group": "navigation@20"
+        },
+        {
+          "command": "forgentex.agents.ask",
+          "when": "view == forgentex.agents",
+          "group": "navigation@5"
+        },
+        {
+          "command": "forgentex.agents.setUpTeam",
+          "when": "view == forgentex.agents",
+          "group": "navigation@15"
+        },
+        {
+          "command": "forgentex.agents.checkAccounts",
+          "when": "view == forgentex.agents",
+          "group": "navigation@18"
         }
       ],
       "view/item/context": [
@@ -320,8 +390,33 @@
         },
         {
           "command": "forgentex.agents.stop",
-          "when": "view == forgentex.agents && viewItem == run.running",
+          "when": "view == forgentex.agents && viewItem =~ /^(run|task)\\.running$/",
           "group": "inline@10"
+        },
+        {
+          "command": "forgentex.agents.setMaster",
+          "when": "view == forgentex.agents && viewItem =~ /^agent\\.(worker|idle)$/",
+          "group": "inline@20"
+        },
+        {
+          "command": "forgentex.agents.setMaster",
+          "when": "view == forgentex.agents && viewItem =~ /^agent\\.(worker|idle)$/",
+          "group": "forgentex@10"
+        },
+        {
+          "command": "forgentex.agents.toggleWorker",
+          "when": "view == forgentex.agents && viewItem =~ /^agent\\.(worker|idle)$/",
+          "group": "forgentex@20"
+        },
+        {
+          "command": "forgentex.agents.chooseModel",
+          "when": "view == forgentex.agents && viewItem =~ /^agent\\.(master|worker|idle)$/",
+          "group": "forgentex@30"
+        },
+        {
+          "command": "forgentex.agents.signIn",
+          "when": "view == forgentex.agents && viewItem =~ /^agent\\.(master|worker|idle)$/",
+          "group": "forgentex@40"
         }
       ],
       "commandPalette": [
@@ -356,11 +451,40 @@
         {
           "command": "forgentex.agents.showRun",
           "when": "false"
+        },
+        {
+          "command": "forgentex.agents.sendCell",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.reviewCell",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.setMaster",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.toggleWorker",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.chooseModel",
+          "when": "false"
+        },
+        {
+          "command": "forgentex.agents.signIn",
+          "when": "false"
         }
       ],
       "notebook/toolbar": [
         {
           "command": "forgentex.agents.generate",
+          "group": "navigation/forgentex@1",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.agents.ask",
           "group": "navigation/forgentex@1",
           "when": "notebookType == forgentex-notebook"
         },
@@ -378,6 +502,18 @@
           "command": "forgentex.openAsText",
           "group": "navigation/forgentex@3",
           "when": "notebookType == forgentex-notebook"
+        }
+      ],
+      "notebook/cell/title": [
+        {
+          "command": "forgentex.agents.sendCell",
+          "group": "inline@1",
+          "when": "notebookType == forgentex-notebook && notebookCellType == markup"
+        },
+        {
+          "command": "forgentex.agents.reviewCell",
+          "group": "inline@2",
+          "when": "notebookType == forgentex-notebook && notebookCellType == code"
         }
       ]
     },
@@ -423,6 +559,42 @@
           "type": "string",
           "default": "",
           "description": "Author recorded when this editor adds a section, for example agent:claude-opus-5 or human:viktor. Empty lets the CLI record the current user."
+        },
+        "forgentex.agents.master": {
+          "type": "string",
+          "enum": [
+            "",
+            "claude",
+            "codex",
+            "antigravity"
+          ],
+          "default": "",
+          "scope": "application",
+          "description": "The AI account that plans, hands out work, and writes the final answer. Set Up AI Team fills this in."
+        },
+        "forgentex.agents.workers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity"
+            ]
+          },
+          "uniqueItems": true,
+          "default": [],
+          "scope": "application",
+          "description": "The AI accounts the master may give work to. The notebook's text is sent to each one that is asked."
+        },
+        "forgentex.agents.models": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "scope": "application",
+          "description": "The model each AI account uses, for example {\"claude\": \"fable\"}. An account not named here uses its own default."
         }
       }
     },
@@ -527,7 +699,7 @@
           "id": "forgentex.agents",
           "name": "Agents",
           "icon": "$(hubot)",
-          "contextualTitle": "Coding agents writing notebook cells"
+          "contextualTitle": "AI accounts and what they are working on"
         },
         {
           "id": "forgentex.projectFilesystem",

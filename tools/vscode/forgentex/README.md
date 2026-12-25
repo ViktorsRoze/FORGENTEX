@@ -61,19 +61,41 @@ Two larger examples are
 - **Spelling:** with Code Spell Checker installed, Forgentex's own words are
   not flagged, and neither is the foreign code in a file.
 
-## Generate cells with coding agents
+## A team of AI accounts in one notebook
 
-**Generate** on a notebook's toolbar asks an agent you already have in VS Code
-to write a cell. The **Agents** view shows each request as it runs.
+Connect the AI accounts you already have in VS Code (**Claude Code**,
+**OpenAI Codex**, and **Google Antigravity**), make one the master, and let
+the others work for it. Questions and answers are cells of the notebook, so
+every agent can read what the others wrote, and so can you, in the file and in
+a diff.
 
-- **Claude Code** and **Codex** run in the background. Each cell is checked
-  with `fgx check`, and sent back once with the errors if it does not pass.
-- **Google Antigravity** opens a new conversation, with the request on your
-  clipboard to paste.
+**Set Up AI Team** in the Agents view picks the master, its model, and the
+workers. Then use **Ask** on the notebook's toolbar, or write a text cell that
+starts with a name and press its send button:
 
-A request includes the whole notebook's text, which goes to that agent's
-provider under your own account and counts toward its limits. Nothing is sent
-until you use Generate.
+| Start with | What happens |
+|---|---|
+| `@team` | The master splits the work, the workers do the parts at the same time, and the master writes the answer from their results. |
+| `@council` | Every worker answers alone. The master judges the answers without being told who wrote which. |
+| `@codex`, `@claude`, `@google` | That agent answers. Name several to ask them all. |
+| *(no name)* | The master answers. |
+
+- **Code is checked, not trusted.** A cell an agent writes goes through
+  `fgx check` where it will stand, and back once with the errors. The master is
+  told the compiler's verdict, and each agent's first-try rate so far.
+- **Second opinion** on a code cell has another agent review it, never the one
+  that wrote it.
+- **Generate** asks one or several agents for a cell, to compare.
+- **The Agents view** shows who is signed in, each account's model, what each
+  is working on, and the tokens used this session.
+
+Agents get no tools: they answer with text, and only this extension changes
+the notebook. Asking an agent sends the notebook's whole text to its provider
+under your own account, and counts toward its limits. One `@team` question
+makes up to six requests, and more when a cell is sent back. Some models need extra credits on some plans;
+Forgentex then asks before using another model.
+
+Nothing is sent until you ask.
 
 ## Settings
 
@@ -85,6 +107,9 @@ until you use Generate.
 | `forgentex.checkDelayMs` | `400` | Delay before a check while typing, at least `200`. |
 | `forgentex.languageServiceMode` | `cli` | `disabled` turns off checks and formatting. |
 | `forgentex.defaultDeps` | `types,effects,tests` | What *Open Symbol Context* includes. |
+| `forgentex.agents.master` | *(empty)* | The AI account that leads the team. |
+| `forgentex.agents.workers` | `[]` | The accounts the master may give work to. |
+| `forgentex.agents.models` | `{}` | The model each account uses, for example `{"claude": "fable"}`. |
 | `forgentex.author` | *(empty)* | Who to record when you add a section to a file. |
 
 The extension runs `fgx`, so it stays off in workspaces you have not trusted.
