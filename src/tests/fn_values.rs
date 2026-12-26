@@ -262,7 +262,7 @@ fn fn_effect_contract_must_cover_every_callee_effect() {
 
 #[test]
 fn closure_effects_are_part_of_the_fn_contract() {
-    let src = "fn bad() -> i32 effects [io.read]:\n    let f: Fn[i32, i32] = |x: i32| x + i32(io_read())\n    return 0\n";
+    let src = "fn bad() -> i32 effects [io.read]:\n    let f: Fn[i32, i32] = |x: i32| x + i32(read_input().len)\n    return 0\n";
     let diagnostics = crate::typecheck::check(&parse_human(src).unwrap());
     assert!(
         diagnostics
@@ -274,7 +274,7 @@ fn closure_effects_are_part_of_the_fn_contract() {
 
 #[test]
 fn indirect_closure_calls_propagate_effects_at_the_call_site() {
-    let src = "fn missing() -> i32:\n    let f: Fn[i32, i32, effects[io.read]] = |x: i32| x + i32(io_read())\n    return f(1)\n";
+    let src = "fn missing() -> i32:\n    let f: Fn[i32, i32, effects[io.read]] = |x: i32| x + i32(read_input().len)\n    return f(1)\n";
     let diagnostics = crate::typecheck::check(&parse_human(src).unwrap());
     assert!(
         diagnostics.iter().any(|diagnostic| {

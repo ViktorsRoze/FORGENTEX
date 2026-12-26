@@ -406,7 +406,7 @@ pub(crate) fn parse_application_argument(
         _ => Err(format!(
             "application_argument_type_unsupported: argument {position} '{}' has unsupported CLI type {}; expected bool, str, Path, an integer primitive, f32, or f64",
             param.name,
-            param.ty.to_human()
+            param.human_type()
         )),
     }
 }
@@ -498,7 +498,7 @@ fn argument_invalid(position: usize, param: &Param, source: &str, detail: &str) 
     format!(
         "application_argument_invalid: argument {position} '{}' expected {}, received '{}': {detail}",
         param.name,
-        param.ty.to_human(),
+        param.human_type(),
         source.escape_default()
     )
 }
@@ -513,7 +513,7 @@ fn argument_out_of_range(
     format!(
         "application_argument_out_of_range: argument {position} '{}' expected {} in {min}..{max}, received '{}'",
         param.name,
-        param.ty.to_human(),
+        param.human_type(),
         source.escape_default()
     )
 }
@@ -522,7 +522,7 @@ fn argument_out_of_range_text(position: usize, param: &Param, source: &str, rang
     format!(
         "application_argument_out_of_range: argument {position} '{}' expected {} in {range}, received '{}'",
         param.name,
-        param.ty.to_human(),
+        param.human_type(),
         source.escape_default()
     )
 }
@@ -592,6 +592,7 @@ pub(crate) fn combined_program(project: &Project) -> Program {
             .flat_map(|module| module.program.items.iter().cloned())
             .collect(),
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 

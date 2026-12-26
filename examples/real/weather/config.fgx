@@ -1,0 +1,23 @@
+module config
+
+struct City:
+    name: str
+    latitude: f64
+    longitude: f64
+
+
+struct Config:
+    service: str
+    warn_below: f64
+    cities: Vec[City]
+
+
+fn load_config(path: str) -> Result[Config, str] effects [fs.read, alloc]:
+    let text: str = read_file(path)?
+    match from_json[Config](text):
+        case Ok(config):
+            if config.cities.len == 0:
+                return Err(f"{path}: cities is empty")
+            return Ok(config)
+        case Err(why):
+            return Err(f"{path}: {why}")

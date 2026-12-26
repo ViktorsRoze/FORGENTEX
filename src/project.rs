@@ -1396,6 +1396,7 @@ fn combined_program(project: &Project) -> Program {
     Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 
@@ -1480,7 +1481,7 @@ fn public_symbols(source: &str, program: &Program) -> Vec<PublicSymbol> {
                 let params = function
                     .params
                     .iter()
-                    .map(|param| format!("{}:{}", param.name, param.ty.to_agent()))
+                    .map(|param| format!("{}:{}", param.name, param.agent_type()))
                     .collect::<Vec<_>>()
                     .join(",");
                 let effects = if function.effects.is_empty() {

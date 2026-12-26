@@ -29,6 +29,8 @@ pub(crate) struct Host {
     random: Cell<u64>,
     /// The variables a `--live` run may read; `None` for a plain run.
     env: Option<Vec<String>>,
+    /// The programs the run may start.
+    run: Vec<String>,
 }
 
 enum Clock {
@@ -45,16 +47,18 @@ impl Default for Host {
             clock: Clock::Counting(Cell::new(0)),
             random: Cell::new(RUN_SEED.load(Ordering::Relaxed)),
             env: None,
+            run: Vec::new(),
         }
     }
 }
 
 impl Host {
     /// A live run's host: the real clock and the granted variables.
-    pub(crate) fn live(env: Vec<String>) -> Self {
+    pub(crate) fn live(env: Vec<String>, run: Vec<String>) -> Self {
         Self {
             clock: Clock::Real(Instant::now()),
             env: Some(env),
+            run,
             ..Self::default()
         }
     }
@@ -67,6 +71,20 @@ impl Host {
                 .duration_since(UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_millis() as i64)
                 .unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn may_run(&self, program: &str) -> bool {
+        self.run.iter().any(|allowed| allowed == program)
+    }
+
+    /// Wait `ms`; a plain run's clock moves on by it instead.
+    pub(crate) fn sleep_ms(&self, ms: i64) {
+        match &self.clock {
+            Clock::Counting(next) => next.set(next.get().saturating_add(ms.max(0))),
+            Clock::Real(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
+            }
         }
     }
 
@@ -86,10 +104,10 @@ impl Host {
                 Ok(std::env::var(name).ok())
             }
             Some(_) => Err(format!(
-                "environment variable '{name}' is not granted; run with `--live --grant-env {name}`"
+                "environment variable '{name}' is not granted; add `--allow env:{name}`"
             )),
             None => Err(format!(
-                "a plain run reads no environment variable; run with `--live --grant-env {name}`"
+                "a plain run reads no environment variable; add `--allow env:{name}`"
             )),
         }
     }

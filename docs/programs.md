@@ -75,7 +75,7 @@ Where the console is connected depends on how the code runs:
 
 ## What a run may reach
 
-Without `--live`, a run is the deterministic interpreter's: it can print and
+A plain run is the deterministic interpreter's: it can print and
 read its input, and it reaches no file, no network, no capsule, and no
 environment variable. A built-in that would reach one traps
 (`io_unavailable`, `net_unavailable`, `env_not_granted`) and names the flag
@@ -83,8 +83,18 @@ that grants it. Its clock counts from 0, one per read, and its random numbers
 start at seed 0, so the same run gives the same output; `--seed N` starts the
 generator elsewhere, in any run.
 
-`--live` hosts the program: capsule calls reach their runtimes, and file and
-network built-ins run against what is granted.
+`--allow` names what a run is given, and is the way to say it:
+
+```sh
+fgx run tool.fgx --allow fs.read,fs.write:out,net:api.example.com -- input.txt
+```
+
+[Reaching outside the program](outside_world.md) lists what it takes and the
+built-ins for files, web services, other programs, dates, and JSON.
+
+`--live` is the older way, which also runs capsules' foreign code: capsule
+calls reach their runtimes, and file and network built-ins run against what is
+granted.
 
 ```sh
 fgx run tool.fgx --live --grant-fs fs.read,fs.write --grant-net example.com:443 -- input.txt

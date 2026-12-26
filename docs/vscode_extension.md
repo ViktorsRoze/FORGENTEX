@@ -62,8 +62,11 @@ written for the extension's users; notes for its developers belong here.
    ```
 
 `package_marketplace.py` uses Microsoft's `vsce`, whose manifest carries the
-repository links and the preview flag; `package_vsix.py` above needs no
-Node.js and is for local installs. `.vscodeignore` keeps the tests out.
+repository links and the preview flag; `package_vsix.py` above is for local
+installs. `.vscodeignore` keeps the tests out. Both first run `fetch_pdfjs.py`,
+which gets the PDF viewer, Mozilla's pdf.js, from npm at a pinned version,
+checks its hash, and puts it with its license in `vendor/pdfjs`; git ignores
+that folder.
 
 ## Scope
 
@@ -119,6 +122,13 @@ Node.js and is for local installs. `.vscodeignore` keeps the tests out.
   **Choose Model…**, and **Sign In…**
 - on a text cell **Send This Question to Its Agents**, and on a code cell
   **Second Opinion from Another Agent**
+- `Forgentex: Knowledge Graph of Notebook`: what the notebook is made of and
+  what uses what (also **Graph** on the toolbar)
+- `Forgentex: Answer an Agent's Question` (also on a waiting agent in the
+  Agents view)
+- `Forgentex: Add File to Notebook…`: a picture, sound, video, PDF, Office file,
+  table, or 3D model, kept in the notebook and shown (also **Add File** on the
+  toolbar)
 - `Forgentex: Clear Finished Runs`, and **Stop** on a running agent or task in
   the Agents view
 - `Forgentex: Open Symbol Context`
@@ -293,11 +303,30 @@ Answers are prose cells after the question, named `codex_answer`,
 the time, and the tokens. That line is in the `.fgx` file, so it survives a save
 and the next agent asked reads it.
 
+### Questions back
+
+An agent that needs something only you know asks, instead of guessing: up to
+three questions, with likely answers as buttons and room for another, on the
+board under your question. The Agents view offers **Answer** too. A
+notification stays while a question is open; cancelling it lets the agent
+decide, and it then says what it assumed. A master can ask before it plans.
+What you were asked and said is kept under the answer it led to.
+
+### Pictures, charts, graphs, and models in answers
+
+An agent may answer with a fenced block marked `svg`, `chart`, `graph`, `obj`,
+`stl`, or `html`.
+Each becomes a data section holding it (`@data.codex_picture`) and a cell that
+shows it with `show_media`, drawn at once. The file keeps it as text, so it
+shows in a diff and the next agent can read or change it. A block that is not
+what it says, does not check, or is over 256 KB stays in the answer as written.
+
 ### Cells
 
 **Generate** asks one or several agents for a cell, and a `@team` part can be
 one. The prompt is Forgentex's rules, the built-ins (`fgx builtins`), the
-notebook's `.fgx` text with the new cell's place marked, and the request. The
+notebook's `.fgx` text with the new cell's place marked, and the request. A
+file's bytes are left out of that text, and a long data section is cut. The
 cell is checked with `fgx check` where it will stand. One that does not check
 goes back to the same agent once with the diagnostics. It is then inserted,
 tagged with the agent's name, and marked if it still does not check or clashes
@@ -310,6 +339,15 @@ between sessions. The master sees it when it plans.
 it, with the request it was written for.
 
 ### Watching
+
+While agents work on a question, a cell under it shows the team as a picture,
+who planned, who works at the same time, and where the results come together,
+and then each one: its part, what
+it is doing (thinking, writing, fixing what the checker found), its last words
+as they arrive, the model, the time, and the tokens. Codex reports a step when
+it is done, so its words come at the end. The cell runs while they work, and
+stopping it stops them. It is part of the view, never of the file, and the next
+question replaces it.
 
 Each `@team` or `@council` question is a tree in the Agents view: the plan, each
 part with its agent, and the final answer, with status and time. A run opens

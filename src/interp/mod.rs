@@ -2,18 +2,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::{Capsule, Expr, FunctionDecl, MatchArm, Pattern, Program, Stmt, Type};
+use crate::ast::{Capsule, Expr, FunctionDecl, Lent, MatchArm, Pattern, Program, Stmt, Type};
 use crate::backend::{lower_program_to_run_ir, BackendIr, IrFunction, IrInstruction};
 use crate::parser::parse_expr;
 use crate::stdlib::canonical_simd_intrinsic;
 use crate::targets::is_cpu_feature_probe;
 
 mod console;
+mod decode;
 pub(crate) mod host;
 mod intrinsics;
 pub mod notebook;
 pub mod notebook_html;
 mod place;
+mod world;
 
 use console::Console;
 pub use console::ConsoleMode;
@@ -347,6 +349,10 @@ pub struct LiveGrants {
     pub net: Vec<String>,
     /// The environment variables the program may read, by name.
     pub env: Vec<String>,
+    /// The programs it may start, by name or path.
+    pub run: Vec<String>,
+    /// Whether capsules run their foreign code.
+    pub capsules: bool,
     pub policy: CapsulePolicy,
 }
 
@@ -374,15 +380,15 @@ pub fn run_main(
         Some(grants) => (
             Some(IoContext::new(grants.fs)),
             Some(NetContext::new(grants.net)),
-            Some(
+            grants.capsules.then(|| {
                 match grants.capsule_effects {
                     Some(allow) => CapsuleHost::with_effects(allow),
                     None => CapsuleHost::new(),
                 }
                 .with_warm(grants.policy.warm)
-                .with_managed_policy(grants.policy.managed),
-            ),
-            host::Host::live(grants.env),
+                .with_managed_policy(grants.policy.managed)
+            }),
+            host::Host::live(grants.env, grants.run),
         ),
         None => (None, None, None, host::Host::default()),
     };
@@ -428,7 +434,7 @@ fn main_arguments(function: &FunctionDecl, arguments: &[String]) -> Result<Vec<V
                 function
                     .params
                     .iter()
-                    .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
+                    .map(|param| format!("{}: {}", param.name, param.human_type()))
                     .collect::<Vec<_>>()
                     .join(", ")
             )
@@ -1051,6 +1057,7 @@ pub fn run_entry_json_hosted(
         fs_grants,
         net_allow,
         Vec::new(),
+        Vec::new(),
         CapsulePolicy {
             warm: false,
             ..CapsulePolicy::default()
@@ -1068,6 +1075,7 @@ pub fn run_entry_json_hosted_with_ir(
     fs_grants: Vec<String>,
     net_allow: Vec<String>,
     env_grants: Vec<String>,
+    run_grants: Vec<String>,
     policy: CapsulePolicy,
 ) -> Result<String, String> {
     run_entry_json_hosted_impl(
@@ -1079,6 +1087,7 @@ pub fn run_entry_json_hosted_with_ir(
         fs_grants,
         net_allow,
         env_grants,
+        run_grants,
         policy,
     )
 }
@@ -1121,6 +1130,7 @@ fn run_entry_json_hosted_impl(
     fs_grants: Vec<String>,
     net_allow: Vec<String>,
     env_grants: Vec<String>,
+    run_grants: Vec<String>,
     policy: CapsulePolicy,
 ) -> Result<String, String> {
     let input = RunInput::parse(input)?;
@@ -1143,7 +1153,7 @@ fn run_entry_json_hosted_impl(
         early_return: Default::default(),
         displays: Default::default(),
         console: Console::default(),
-        host: host::Host::live(env_grants),
+        host: host::Host::live(env_grants, run_grants),
     };
     let function = program
         .find_function(entry)
@@ -2881,6 +2891,9 @@ impl IoPolicy {
 /// and records a deterministic transcript of every operation (v2.14).
 pub struct IoContext {
     grants: std::collections::BTreeSet<String>,
+    /// The folders a capability is held to, `fs.read:data`; a capability not
+    /// here is for every path.
+    scopes: BTreeMap<String, Vec<PathBuf>>,
     policy: Option<IoPolicy>,
     read_bytes: std::cell::Cell<usize>,
     write_bytes: std::cell::Cell<usize>,
@@ -2891,8 +2904,28 @@ pub struct IoContext {
 
 impl IoContext {
     pub fn new<I: IntoIterator<Item = String>>(grants: I) -> Self {
+        let mut capabilities = std::collections::BTreeSet::new();
+        let mut scopes: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        let mut everywhere = BTreeSet::new();
+        for grant in grants {
+            match grant.split_once(':') {
+                Some((capability, folder)) => {
+                    capabilities.insert(capability.to_string());
+                    scopes
+                        .entry(capability.to_string())
+                        .or_default()
+                        .push(PathBuf::from(folder));
+                }
+                None => {
+                    everywhere.insert(grant.clone());
+                    capabilities.insert(grant);
+                }
+            }
+        }
+        scopes.retain(|capability, _| !everywhere.contains(capability));
         Self {
-            grants: grants.into_iter().collect(),
+            grants: capabilities,
+            scopes,
             policy: None,
             read_bytes: std::cell::Cell::new(0),
             write_bytes: std::cell::Cell::new(0),
@@ -2912,6 +2945,7 @@ impl IoContext {
         }
         Self {
             grants,
+            scopes: BTreeMap::new(),
             policy: Some(policy),
             read_bytes: std::cell::Cell::new(0),
             write_bytes: std::cell::Cell::new(0),
@@ -3416,6 +3450,7 @@ impl IoContext {
         allow_missing: bool,
     ) -> Result<PathBuf, String> {
         let Some(policy) = &self.policy else {
+            self.within_scope(path, write)?;
             return Ok(PathBuf::from(path));
         };
         let input = Path::new(path);
@@ -3956,7 +3991,7 @@ impl<'a> Interpreter<'a> {
             .ok_or_else(|| {
                 trap(
                     "io_unavailable",
-                    "this run may not reach files; grant them with `fgx run --live --grant-fs fs.read,fs.write` (or `fgx io-run`)",
+                    "this run may not reach files; add `--allow fs.read` or `--allow fs.write`, or one folder, `--allow fs.read:data`",
                 )
             })
     }
@@ -3965,7 +4000,7 @@ impl<'a> Interpreter<'a> {
         self.net.as_ref().ok_or_else(|| {
             trap(
                 "net_unavailable",
-                "this run may not reach the network; grant endpoints with `fgx run --live --grant-net host:port` (or `fgx net-run`)",
+                "this run may not reach the network; name each host it may, `--allow net:api.example.com`",
             )
         })
     }
@@ -5518,10 +5553,24 @@ impl<'a> Interpreter<'a> {
                 value: payload,
             });
         }
-        let values = args
-            .iter()
-            .map(|arg| self.eval_expr(arg, env))
-            .collect::<Result<Vec<_>, _>>()?;
+        // What is lent to be changed is a place: found once, read for the
+        // call, and written when it returns.
+        let callee = (!local_takes(env))
+            .then(|| self.program.find_function(name))
+            .flatten();
+        let mut lent = Vec::new();
+        let mut values = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let param = callee.and_then(|function| function.params.get(index));
+            match param.filter(|param| param.lent == Lent::Change) {
+                Some(param) => {
+                    let place = self.place(arg, env)?;
+                    values.push(place.get_mut(env)?.clone());
+                    lent.push((param, place));
+                }
+                None => values.push(self.eval_expr(arg, env)?),
+            }
+        }
         // Indirect call through a local (lang.4): `f(x)` where `f` is a
         // function value or closure. Locals shadow capsules and
         // program functions.
@@ -5595,8 +5644,13 @@ impl<'a> Interpreter<'a> {
                 format!("unknown function '{name}'"),
             ));
         };
-        let (value, callee_env) = self.execute_function(function, values)?;
+        let (value, mut callee_env) = self.execute_function(function, values)?;
         propagate_mutable_args(function, args, &callee_env, env);
+        for (param, place) in lent {
+            if let Some(changed) = callee_env.remove(&param.name) {
+                *place.get_mut(env)? = changed;
+            }
+        }
         Ok(value)
     }
 
@@ -5714,10 +5768,11 @@ impl<'a> Interpreter<'a> {
             &[Expr],
             &mut HashMap<String, Value>,
         ) -> Result<Option<Value>, String>;
-        let domains: [Domain<'_, '_>; 11] = [
+        let domains: [Domain<'_, '_>; 12] = [
             Interpreter::eval_console_intrinsic,
             Interpreter::eval_library_intrinsic,
             Interpreter::eval_host_intrinsic,
+            Interpreter::eval_world_intrinsic,
             Interpreter::eval_core_intrinsic,
             Interpreter::eval_concurrency_intrinsic,
             Interpreter::eval_files_intrinsic,
@@ -7665,6 +7720,19 @@ fn simd_reduce(name: &str, vector: Value) -> Result<Value, String> {
     })
 }
 
+/// A Rust `Result` as the program's.
+fn world_result(result: Result<Value, String>) -> Value {
+    let (variant, value) = match result {
+        Ok(value) => ("Ok", value),
+        Err(message) => ("Err", Value::String(message)),
+    };
+    Value::Variant {
+        enum_name: "Result".to_string(),
+        variant: variant.to_string(),
+        value: Some(Box::new(value)),
+    }
+}
+
 fn trap(code: &str, message: impl Into<String>) -> String {
     format!("trap: {code}: {}", message.into())
 }
@@ -8647,6 +8715,20 @@ pub(crate) enum JsonValue {
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
+}
+
+/// The text a JSON string holds, for reading a run's report in a test.
+#[cfg(test)]
+pub(crate) fn json_string_value(json: &str) -> String {
+    match JsonParser::new(json).parse() {
+        Ok(JsonValue::String(text)) => text,
+        other => panic!("{json} is not a JSON string: {other:?}"),
+    }
+}
+
+/// Whether `text` is one JSON value.
+pub(crate) fn is_json(text: &str) -> bool {
+    JsonParser::new(text).parse().is_ok()
 }
 
 struct JsonParser<'a> {

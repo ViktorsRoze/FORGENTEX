@@ -123,6 +123,7 @@ pub fn is_known_effect(effect: &str) -> bool {
             | "network.udp"
             | "network.http"
             | "network.websocket"
+            | "process.run"
             | "serialize"
             | "stream"
             | "crypto.sign"
@@ -739,11 +740,9 @@ fn builtin_effects(name: &str) -> Vec<&'static str> {
         }
         "readiness_arm_file_read" => vec!["fs.read"],
         "readiness_arm_file_create" => vec!["fs.write"],
-        "alloc" | "alloc_buffer" | "realloc" | "free" | "push" => vec!["alloc"],
+        "push" => vec!["alloc"],
         // A new list grown element by element, as `push` grows one.
         "vec_map" | "vec_filter" => vec!["alloc"],
-        "read_file" | "file_read" | "io_read" => vec!["io.read"],
-        "write_file" | "file_write" | "io_write" => vec!["io.write"],
         "core_fs_scope_read"
         | "core_runtime_fs_scope_read"
         | "core_fs_read_text"
@@ -777,8 +776,6 @@ fn builtin_effects(name: &str) -> Vec<&'static str> {
         "core_socket_tcp_send" => vec!["network.connect", "network.write"],
         "core_hash_sha256" | "core_hash_hmac_sha256" => vec!["crypto.hash"],
         "core_hash_ct_eq" => Vec::new(),
-        "http_get" | "net_recv" | "network_read" | "tcp_read" => vec!["network.read"],
-        "http_post" | "net_send" | "network_write" | "tcp_write" => vec!["network.write"],
         "core_net_http_get" | "core_runtime_net_http_get" => {
             vec!["network.connect", "network.read", "network.http"]
         }
@@ -832,15 +829,6 @@ fn builtin_effects(name: &str) -> Vec<&'static str> {
         "core_agent_signed_patch_hash" | "core_runtime_agent_signed_patch_hash" => {
             vec!["agent.patch", "crypto.hash"]
         }
-        "crypto_sign" => vec!["crypto.sign"],
-        "crypto_verify" => vec!["crypto.verify"],
-        "crypto_hash" => vec!["crypto.hash"],
-        _ if name.starts_with("alloc_") => vec!["alloc"],
-        _ if name.starts_with("network_write_") || name.starts_with("net_send_") => {
-            vec!["network.write"]
-        }
-        _ if name.starts_with("network_") || name.starts_with("net_") => vec!["network.read"],
-        _ if name.starts_with("crypto_") => vec!["crypto.hash"],
         _ => Vec::new(),
     }
 }

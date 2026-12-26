@@ -24,7 +24,7 @@ const AGENT_KINDS = [
     icon: "✳️",
     // Aliases for the newest model of each family; the program has no command
     // that lists them.
-    models: ["fable", "opus", "sonnet", "haiku"],
+    models: ["opus", "fable", "sonnet", "haiku"],
     signIn: ["auth", "login"]
   },
   {
@@ -116,7 +116,7 @@ function agentArgs(agent, lastMessageFile) {
   }
   const model = validModel(agent.model) ? agent.model : null;
   if (agent.id === "claude") {
-    return ["-p", "--output-format", "json", "--tools", "", "--no-session-persistence", ...(model ? ["--model", model] : [])];
+    return ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--tools", "", "--no-session-persistence", ...(model ? ["--model", model] : [])];
   }
   if (agent.id === "codex") {
     return [
@@ -153,6 +153,44 @@ function jsonLines(text) {
     }
   }
   return values;
+}
+
+/**
+ * What a line the program printed says about the work going on: `{ text }`,
+ * more of the answer; `{ doing }`, what it is at; `{ limit }`, how much of
+ * the account's five-hour allowance is used, 0 to 1; or `null`.
+ */
+function parseProgress(agent, line) {
+  let event;
+  try {
+    event = JSON.parse(line);
+  } catch (error) {
+    return null;
+  }
+  if (!event || typeof event !== "object") {
+    return null;
+  }
+  if (agent.id === "claude") {
+    const delta = event.type === "stream_event" && event.event && event.event.delta;
+    if (delta) {
+      return delta.type === "text_delta" ? { text: delta.text } : delta.type === "thinking_delta" ? { doing: "thinking" } : null;
+    }
+    const windows = event.type === "rate_limit_event" && (event.rate_limit_info || {}).unifiedWindows;
+    return windows && windows.five_hour ? { limit: windows.five_hour.utilization } : null;
+  }
+  if (agent.id === "codex") {
+    // Codex says when a step is done, not how it goes.
+    const item = event.item || {};
+    if (item.type === "agent_message" && item.text) {
+      return { text: item.text };
+    }
+    return event.type === "turn.started" || item.type === "reasoning" ? { doing: "thinking" } : null;
+  }
+  const step = event.step_update;
+  if (!step) {
+    return null;
+  }
+  return step.text_delta ? { text: step.text_delta } : step.step_type === "agent_response" ? { doing: "thinking" } : null;
 }
 
 function lastLines(text) {
@@ -272,6 +310,7 @@ module.exports = {
   agentArgs,
   agentInput,
   parseReply,
+  parseProgress,
   accountStatus,
   listModels
 };

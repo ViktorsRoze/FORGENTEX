@@ -1,0 +1,9 @@
+{
+  "service": "https://api.open-meteo.com/v1/forecast",
+  "warn_below": 0,
+  "cities": [
+    {"name": "Riga", "latitude": 56.95, "longitude": 24.11},
+    {"name": "Oslo", "latitude": 59.91, "longitude": 10.75},
+    {"name": "Cairo", "latitude": 30.04, "longitude": 31.24}
+  ]
+}

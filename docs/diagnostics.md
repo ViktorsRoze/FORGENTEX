@@ -164,6 +164,8 @@ so this index cannot quietly fall behind the checker.
 | `duplicate_module` | Two modules in the manifest share a name. |
 | `duplicate_trait` | A trait is declared more than once. |
 | `unresolved_import` | An import names a module or item that does not exist. |
+| `import_not_read` | An imported module's file cannot be read or parsed. |
+| `imported_module_invalid` | An imported module has problems of its own; the first is named, and checking that file lists them all. |
 | `import_cycle` | Modules import each other in a cycle. |
 | `reserved_type_name` | A declaration reuses a built-in runtime type name. |
 | `reserved_trait_name` | A declaration reuses a built-in trait name (`Eq`). |
@@ -237,6 +239,25 @@ so this index cannot quietly fall behind the checker.
 | `unknown_bound_param` | A bound references a type parameter that does not exist. |
 | `trait_bound_not_satisfied` | A concrete type does not satisfy a bound the callee requires. For a built-in the bound is a closed set (`Show`, `Ord`, `Num`), and the message says what the built-in takes. |
 | `unresolved_trait_bound` | A bounded type parameter cannot be inferred for a call. |
+
+### Lending
+
+| Code | Meaning |
+| --- | --- |
+| `lent_value_given_away` | A parameter taken as `&T` or `&mut T` is returned, stored, or passed on by value. |
+| `lent_parameter_shadowed` | A local takes the name of a `&mut T` parameter. |
+| `lending_function_not_a_value` | A function with a `&mut T` parameter is used as a function value. |
+| `reference_not_a_parameter` | `&T` is written for a field, a local, or a result; only a parameter is lent a value. |
+| `trait_method_lends_to_change` | A trait's method takes `&mut T`, which is not supported yet. |
+
+### Built-ins told a type, patterns, and layouts
+
+| Code | Meaning |
+| --- | --- |
+| `type_argument_needed` | `from_json` is called without the type to make, as in `from_json[User](text)`. |
+| `type_not_readable` | The type has no JSON form: a function, a map whose keys are not text, or a name that is not declared. |
+| `invalid_pattern` | A regular expression written in the call is wrong; the message says where. |
+| `invalid_layout` | A date layout written in the call has a field that does not exist. |
 
 ### Traits, implementations, and associated items
 

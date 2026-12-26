@@ -41,12 +41,13 @@ pub fn with_cells_as_functions(program: &Program) -> Program {
         items.push(Item::Function(cell_function(cell, effects, body, &session)));
         for (name, ty) in cell_bindings(body) {
             session.retain(|param| param.name != name);
-            session.push(Param { name, ty });
+            session.push(Param::new(name, ty));
         }
     }
     Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 

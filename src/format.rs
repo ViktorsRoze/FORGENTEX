@@ -15,7 +15,7 @@ pub fn format_human(program: &Program) -> String {
     } else {
         program
     };
-    let mut out = String::new();
+    let mut out = header_text(program, "module", "import");
     if program.elide.any() {
         out.push_str(&format!("@elide({})\n\n", program.elide.names().join(", ")));
     }
@@ -23,6 +23,7 @@ pub fn format_human(program: &Program) -> String {
         if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");
         }
+        let start = out.len();
         match item {
             Item::Const(decl) => format_const(&mut out, decl, false),
             Item::Struct(decl) => format_struct_human(&mut out, decl),
@@ -39,6 +40,7 @@ pub fn format_human(program: &Program) -> String {
             Item::Note(note) => format_note_human(&mut out, note),
             Item::Cell(cell) => format_cell_human(&mut out, cell),
         }
+        mark_export(&mut out, start, program, item, '@');
     }
     finish_document(out)
 }
@@ -51,7 +53,7 @@ pub fn format_agent(program: &Program) -> String {
     } else {
         program
     };
-    let mut out = String::new();
+    let mut out = header_text(program, "M", "I");
     if program.elide.any() {
         out.push_str(&format!("ELIDE {}\n", program.elide.names().join(",")));
     }
@@ -59,6 +61,7 @@ pub fn format_agent(program: &Program) -> String {
         if idx > 0 && !consts_in_a_row(program, idx) {
             out.push_str("\n\n");
         }
+        let start = out.len();
         match item {
             Item::Const(decl) => format_const(&mut out, decl, true),
             Item::Struct(decl) => format_struct_agent(&mut out, decl),
@@ -75,9 +78,51 @@ pub fn format_agent(program: &Program) -> String {
             Item::Note(note) => format_note_agent(&mut out, note),
             Item::Cell(cell) => format_cell_agent(&mut out, cell),
         }
+        mark_export(&mut out, start, program, item, 'A');
     }
     // Render high-frequency builtins with their short two-letter aliases.
     finish_document(crate::prelude::apply_aliases(&out))
+}
+
+/// A file's `module` and `import` lines, above its items.
+fn header_text(program: &Program, module: &str, import: &str) -> String {
+    let mut out = String::new();
+    if let Some(name) = &program.header.module {
+        out.push_str(&format!("{module} {name}\n"));
+    }
+    for name in &program.header.imports {
+        out.push_str(&format!("{import} {name}\n"));
+    }
+    if !out.is_empty() && !program.items.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Put an exported item's `pub` or `export` back on the line that names it,
+/// below any attributes, which start with `attribute`.
+fn mark_export(out: &mut String, start: usize, program: &Program, item: &Item, attribute: char) {
+    let Some(word) = program.header.exported.get(crate::section::item_id(item)) else {
+        return;
+    };
+    let mut at = start;
+    for line in out[start..].split_inclusive('\n') {
+        let is_attribute = if attribute == '@' {
+            line.starts_with('@')
+        } else {
+            line.starts_with("A ")
+        };
+        if !line.trim().is_empty() && !is_attribute {
+            break;
+        }
+        at += line.len();
+    }
+    let word = if attribute == '@' {
+        word.clone()
+    } else {
+        word.to_uppercase()
+    };
+    out.insert_str(at, &format!("{word} "));
 }
 
 fn finish_document(out: String) -> String {
@@ -275,7 +320,7 @@ fn format_function_human(out: &mut String, function: &FunctionDecl) {
     let params = function
         .params
         .iter()
-        .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
+        .map(|param| format!("{}: {}", param.name, param.human_type()))
         .collect::<Vec<_>>()
         .join(", ");
     if function.unsafe_fn {
@@ -583,7 +628,7 @@ fn format_function_agent(out: &mut String, function: &FunctionDecl) {
     let params = function
         .params
         .iter()
-        .map(|param| format!("{} {}", param.name, param.ty.to_agent()))
+        .map(|param| format!("{} {}", param.name, param.agent_type()))
         .collect::<Vec<_>>()
         .join(", ");
     if function.unsafe_fn {
@@ -1048,7 +1093,7 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
                 "|{}| {}",
                 params
                     .iter()
-                    .map(|param| format!("{}: {}", param.name, param.ty.to_human()))
+                    .map(|param| format!("{}: {}", param.name, param.human_type()))
                     .collect::<Vec<_>>()
                     .join(", "),
                 format_expr_prec(body, 0)

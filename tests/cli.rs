@@ -318,7 +318,8 @@ fn run_seeds_its_random_numbers_and_grants_the_environment_by_name() {
     let plain = run(&["run", &path]);
     assert_eq!(plain.status.code(), Some(1), "{}", stderr(&plain));
     assert!(
-        stderr(&plain).contains("a plain run reads no environment variable; run with `--live --grant-env FGX_CLI_PROBE`"),
+        stderr(&plain)
+            .contains("a plain run reads no environment variable; add `--allow env:FGX_CLI_PROBE`"),
         "{}",
         stderr(&plain)
     );
@@ -399,7 +400,7 @@ fn run_calls_main_with_arguments_the_console_and_an_exit_status() {
     // A run reaches no file until it is granted one, and says how.
     write("fn main(path: str) -> void effects [fs.read, io.write]:\n    println(core_io_read_file(path).len)\n");
     let refused = assert_failure(fgx(&["run", &path, "--", "Cargo.toml"]));
-    assert!(refused.contains("--live --grant-fs"), "{refused}");
+    assert!(refused.contains("--allow fs.read"), "{refused}");
     let granted = fgx(&[
         "run",
         &path,
@@ -3403,4 +3404,110 @@ fn notebook_cells_lists_item_starts_and_through_stops_after_a_cell() {
         "@cell.nope",
     ]));
     assert!(unknown.contains("has no cell @cell.nope"), "{unknown}");
+}
+
+#[test]
+fn run_check_and_test_follow_a_files_imports_and_a_scratch_copy_finds_them() {
+    let folder = std::env::temp_dir().join(format!("forgentex_cli_imports_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("elsewhere")).unwrap();
+    fs::write(
+        folder.join("stock.fgx"),
+        "fn price(cents: i64) -> i64:\n    return cents * 2\n",
+    )
+    .unwrap();
+    let shop = "import stock\n\nfn main() -> void effects [io.write]:\n    println(price(21))\n\ntest \"doubles\":\n    expect price(2) == 4\n";
+    fs::write(folder.join("shop.fgx"), shop).unwrap();
+    fs::write(folder.join("elsewhere/copy.fgx"), shop).unwrap();
+    let at = |file: &str| folder.join(file).to_string_lossy().into_owned();
+    assert_eq!(assert_success(fgx(&["run", &at("shop.fgx")])).trim(), "42");
+    assert_eq!(
+        assert_success(fgx(&["check", &at("shop.fgx")])).trim(),
+        "check: ok"
+    );
+    assert_success(fgx(&["test", &at("shop.fgx")]));
+    let lost = fgx(&["check", &at("elsewhere/copy.fgx")]);
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stdout).contains("unresolved_import"));
+    assert_success(fgx(&[
+        "check",
+        &at("elsewhere/copy.fgx"),
+        "--at",
+        &at("shop.fgx"),
+    ]));
+    let _ = fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn the_weather_example_reads_asks_and_reports_what_failed() {
+    use std::io::{BufRead, BufReader, Write};
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: no curl");
+        return;
+    }
+    // The service, on this machine: an answer for the first city, and an
+    // error for the second.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for (status, body) in [
+            (
+                "200 OK",
+                "{\"current\": {\"temperature_2m\": -3.25, \"wind_speed_10m\": 12}}",
+            ),
+            ("503 Busy", "later"),
+        ] {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let folder = std::env::temp_dir().join(format!("forgentex_weather_{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let at = |name: &str| folder.join(name).to_string_lossy().replace('\\', "/");
+    fs::write(at("config.json"), format!("{{\"service\": \"http://127.0.0.1:{port}/v1\", \"warn_below\": 0, \"cities\": [{{\"name\": \"Riga\", \"latitude\": 56.95, \"longitude\": 24.11}}, {{\"name\": \"Oslo\", \"latitude\": 59.91, \"longitude\": 10.75}}]}}")).unwrap();
+    let allow = format!("fs.read:{0},fs.write:{0},net:127.0.0.1", at(""));
+    let run = |config: &str| {
+        fgx(&[
+            "run",
+            "examples/real/weather/main.fgx",
+            "--allow",
+            &allow,
+            "--",
+            config,
+            &at("report.md"),
+        ])
+    };
+    let done = run(&at("config.json"));
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert_eq!(
+        done.status.code(),
+        Some(1),
+        "{said}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(said.starts_with("1 of 2 cities"), "{said}");
+    let report = fs::read_to_string(at("report.md")).unwrap();
+    assert!(
+        report.contains("| Riga | -3.2 | 12.0 | cold |")
+            || report.contains("| Riga | -3.3 | 12.0 | cold |"),
+        "{report}"
+    );
+    assert!(
+        report.contains("## Not reached\n\n- Oslo: HTTP 503: later"),
+        "{report}"
+    );
+    let missing = run(&at("none.json"));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("none.json: not found"));
+    assert_success(fgx(&["test", "examples/real/weather/weather.fgx"]));
+    let _ = fs::remove_dir_all(&folder);
 }

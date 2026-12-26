@@ -35,6 +35,7 @@ pub fn generate_map_with_options(
             let token_cost = crate::tokens::estimate(&format_human(&Program {
                 items: vec![item.clone()],
                 elide: Default::default(),
+                header: Default::default(),
             }));
             match item {
                 Item::Data(section) => out.push_str(&format!(
@@ -280,6 +281,7 @@ pub fn get_symbol(root: &Path, target: &str, deps: Option<&str>) -> Result<Strin
     Ok(format_human(&Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }))
 }
 

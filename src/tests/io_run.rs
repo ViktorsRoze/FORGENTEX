@@ -208,6 +208,7 @@ fn hosted_run_with_ir_executes_fir_body_instead_of_ast_body() {
         grants(&["fs.read"]),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         crate::interp::CapsulePolicy {
             warm: false,
             ..Default::default()

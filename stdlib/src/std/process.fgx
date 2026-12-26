@@ -1,0 +1,16 @@
+module std.process
+
+struct ProgramOutput:
+    status: i64
+    out: str
+    err: str
+
+
+export fn run_program_with(program: str, arguments: Vec[str], input: str) -> Result[ProgramOutput, str] effects [process.run, alloc]:
+    let parts: Vec[str] = program_exchange(program, arguments, input)?
+    let status: i64 = parts[0].to_int().ok_or("the program has no status")?
+    return Ok(ProgramOutput(status: status, out: parts[1], err: parts[2]))
+
+
+export fn run_program(program: str, arguments: Vec[str]) -> Result[ProgramOutput, str] effects [process.run, alloc]:
+    return run_program_with(program, arguments, "")

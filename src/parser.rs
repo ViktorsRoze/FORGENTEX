@@ -132,6 +132,7 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
     let lines = source_lines(source);
     let mut program = Program::empty();
     let mut index = 0;
+    let mut exports = Exports::default();
     let mut pending_attrs = Vec::new();
     while index < lines.len() {
         let line = &lines[index];
@@ -146,6 +147,7 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
             ));
         }
         if is_human_module_marker(&line.text) {
+            read_module_marker(&mut program, &line.text);
             index += 1;
             continue;
         }
@@ -169,6 +171,7 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
             continue;
         }
         let item_text = strip_visibility_marker(&line.text);
+        exports.see(&mut program, &line.text);
         if let Some(name) = item_text
             .strip_prefix("trait ")
             .and_then(|text| text.strip_suffix(':'))
@@ -420,6 +423,7 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
     }
     // What the file declared it left out is put back here, so every pass
     // after the parser sees the explicit program.
+    exports.settle(&mut program);
     crate::elide::restore(&mut program);
     Ok(program)
 }
@@ -1377,13 +1381,16 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
         .collect();
     let mut program = Program::empty();
     let mut index = 0;
+    let mut exports = Exports::default();
     let mut pending_attrs = Vec::new();
     while index < lines.len() {
         let line = strip_agent_visibility_marker(&lines[index]);
         if is_agent_module_marker(line) {
+            read_module_marker(&mut program, line);
             index += 1;
             continue;
         }
+        exports.see(&mut program, &lines[index]);
         if let Some(kinds) = line.strip_prefix("ELIDE ") {
             declare_elisions(&mut program, kinds, !pending_attrs.is_empty(), "ELIDE")?;
             index += 1;
@@ -1643,6 +1650,7 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
         }
         return Err(format!("unknown agent item: {line}"));
     }
+    exports.settle(&mut program);
     crate::elide::restore(&mut program);
     Ok(program)
 }
@@ -2639,23 +2647,10 @@ fn open_brackets(text: &str) -> i64 {
 /// A line without its `#` comment. A `#` inside a string literal, `"x#y"` or
 /// `f"{n:#>6}"`, is text, not a comment.
 fn strip_comment(line: &str) -> &str {
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, ch) in line.char_indices() {
-        if in_string {
-            match ch {
-                _ if escaped => escaped = false,
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-        } else if ch == '"' {
-            in_string = true;
-        } else if ch == '#' {
-            return &line[..index];
-        }
+    match crate::lexer::comment_start(line) {
+        Some(index) => &line[..index],
+        None => line,
     }
-    line
 }
 
 fn parse_quoted_name(value: &str) -> Result<String, String> {
@@ -2667,6 +2662,51 @@ fn parse_quoted_name(value: &str) -> Result<String, String> {
         .replace("\\\"", "\"")
         .replace("\\n", "\n")
         .replace("\\\\", "\\"))
+}
+
+/// Keep a `module` or `import` line, in either syntax, on the program.
+fn read_module_marker(program: &mut Program, text: &str) {
+    let mut words = text.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("module" | "M"), Some(name)) => program.header.module = Some(name.to_string()),
+        (Some("import" | "I" | "IMPORT"), Some(name))
+            if !program.header.imports.iter().any(|known| known == name) =>
+        {
+            program.header.imports.push(name.to_string());
+        }
+        _ => {}
+    }
+}
+
+/// Which items carry `pub` or `export`. The word is on the item's first line
+/// and the item is known only once it is read, so each is noted at the next
+/// line after it.
+#[derive(Default)]
+struct Exports {
+    waiting: Option<(usize, &'static str)>,
+}
+
+impl Exports {
+    fn see(&mut self, program: &mut Program, line: &str) {
+        self.settle(program);
+        self.waiting = ["pub", "export"]
+            .into_iter()
+            .find(|word| {
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|first| first == *word || first == word.to_uppercase())
+            })
+            .map(|word| (program.items.len(), word));
+    }
+
+    fn settle(&mut self, program: &mut Program) {
+        if let Some((index, word)) = self.waiting.take() {
+            if let Some(item) = program.items.get(index) {
+                let id = crate::section::item_id(item).to_string();
+                program.header.exported.insert(id, word.to_string());
+            }
+        }
+    }
 }
 
 fn is_human_module_marker(text: &str) -> bool {
@@ -2944,10 +2984,7 @@ fn parse_human_params(raw: &str) -> Result<Vec<Param>, String> {
         }
         let (name, ty) = split_once(part, ":")
             .ok_or_else(|| format!("human parameter must be name: Type, got {part}"))?;
-        params.push(Param {
-            name: name.trim().to_string(),
-            ty: Type::parse(ty),
-        });
+        params.push(Param::parse(name.trim(), ty));
     }
     Ok(params)
 }
@@ -3389,14 +3426,11 @@ fn parse_agent_params(raw: &str) -> Result<Vec<Param>, String> {
         let name = pieces
             .next()
             .ok_or_else(|| format!("invalid agent parameter: {part}"))?;
-        let ty = pieces.collect::<Vec<_>>().join("");
+        let ty = pieces.collect::<Vec<_>>().join(" ");
         if ty.is_empty() {
             return Err(format!("agent parameter missing type: {part}"));
         }
-        params.push(Param {
-            name: name.to_string(),
-            ty: Type::parse(&ty),
-        });
+        params.push(Param::parse(name, &ty));
     }
     Ok(params)
 }
@@ -3498,6 +3532,11 @@ fn parse_enum_variant(text: &str) -> Result<EnumVariant, String> {
         let payload = text[open + 1..]
             .strip_suffix(')')
             .ok_or_else(|| format!("enum variant payload must close with ')': {text}"))?;
+        if split_top_level(payload, ',').len() > 1 {
+            return Err(format!(
+                "a variant holds one value; put several in a struct and hold that, `{name}({name}Data)`: {text}"
+            ));
+        }
         Ok(EnumVariant {
             name,
             payload: Some(Type::parse(payload.trim())),
@@ -3842,62 +3881,17 @@ fn tokenize_expr(source: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if ch == 'f' && chars.get(index + 1) == Some(&'"') {
-            // A format string is one token, `f"..."`, up to the quote that
-            // closes it — not a quote inside a `{...}` hole, which belongs to
-            // a string in the hole's expression.
+            // A format string is one token, `f"..."`.
             let start = index;
-            index += 2;
-            let mut in_hole = false;
-            let mut in_hole_string = false;
-            let mut escaped = false;
-            let mut closed = false;
-            while index < chars.len() {
-                let current = chars[index];
-                index += 1;
-                if escaped {
-                    escaped = false;
-                    // `\u{1F600}`: the braces belong to the escape.
-                    if current == 'u' && !in_hole && chars.get(index) == Some(&'{') {
-                        while index < chars.len() && chars[index] != '}' {
-                            index += 1;
-                        }
-                        index = (index + 1).min(chars.len());
-                    }
-                } else if current == '\\' {
-                    escaped = true;
-                } else if in_hole_string {
-                    in_hole_string = current != '"';
-                } else if in_hole {
-                    match current {
-                        '"' => in_hole_string = true,
-                        '}' => in_hole = false,
-                        _ => {}
-                    }
-                } else {
-                    match current {
-                        '"' => {
-                            closed = true;
-                            break;
-                        }
-                        '{' if chars.get(index) == Some(&'{') => index += 1,
-                        '}' if chars.get(index) == Some(&'}') => index += 1,
-                        '{' => in_hole = true,
-                        _ => {}
-                    }
+            index = match crate::lexer::format_string_end(&chars, start) {
+                Ok(end) => end,
+                Err(what) => {
+                    return Err(format!(
+                        "{what}: {}",
+                        chars[start..].iter().collect::<String>()
+                    ))
                 }
-            }
-            if !closed {
-                // A hole left open swallows the closing quote, so say which.
-                let what = if in_hole {
-                    "unclosed '{' in format string"
-                } else {
-                    "unterminated format string"
-                };
-                return Err(format!(
-                    "{what}: {}",
-                    chars[start..].iter().collect::<String>()
-                ));
-            }
+            };
             tokens.push(chars[start..index].iter().collect());
             continue;
         }
@@ -4197,6 +4191,22 @@ impl ExprParser {
                 continue;
             }
             if self.consume("[") {
+                // `from_json[User](text)`: the type is part of which function
+                // is called, so it is kept in the call's name.
+                if let Expr::Var(name) = &expr {
+                    if crate::builtins::TYPED_CALLS.contains(&name.as_str()) {
+                        let ty = self.parse_trait_const_type()?;
+                        self.expect("(")?;
+                        let (args, labels) = self.parse_args()?;
+                        expr = Expr::Call {
+                            name: format!("{name}[{}]", ty.to_human()),
+                            args,
+                            method: false,
+                            labels,
+                        };
+                        continue;
+                    }
+                }
                 // `xs[.. n]` starts at 0 and `xs[n ..]` runs to `xs.len`. The
                 // bounds are written out in the program, so the formatter
                 // shows them; an open end reads the base twice, so it is only
@@ -4299,10 +4309,7 @@ impl ExprParser {
             if ty_tokens.is_empty() {
                 return Err("closure parameter needs a type annotation".to_string());
             }
-            params.push(Param {
-                name,
-                ty: Type::parse(&ty_tokens.join(" ")),
-            });
+            params.push(Param::new(name, Type::parse(&ty_tokens.join(" "))));
             if self.consume(",") {
                 continue;
             }

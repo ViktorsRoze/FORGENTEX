@@ -117,6 +117,7 @@ pub fn context_json(
     let item_program = Program {
         items: vec![located.item.clone()],
         elide: Default::default(),
+        header: Default::default(),
     };
     let canonical_symbol_source = format_human(&item_program);
     let unencoded_symbol_tokens = token_count(&canonical_symbol_source);
@@ -132,6 +133,7 @@ pub fn context_json(
             token_count(&format_human(&Program {
                 items: vec![item.clone()],
                 elide: Default::default(),
+                header: Default::default(),
             }))
         })
         .sum::<usize>();
@@ -143,6 +145,7 @@ pub fn context_json(
                 &format_human(&Program {
                     items: vec![item.clone()],
                     elide: Default::default(),
+                    header: Default::default(),
                 }),
             )
             .map(|source| token_count(&source))
@@ -1175,6 +1178,7 @@ fn combined_program(project: &Project) -> Program {
     Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 
@@ -1479,6 +1483,7 @@ fn push_type_slice(out: &mut String, indent: usize, types: &[Item], trailing: bo
         let source = format_human(&Program {
             items: vec![item.clone()],
             elide: Default::default(),
+            header: Default::default(),
         });
         push_prop(out, indent + 2, "id", &quoted(item_id(item)), true);
         push_prop(out, indent + 2, "source", &quoted(&source), true);
@@ -1522,6 +1527,7 @@ fn push_type_slice_encoded(
         let canonical = format_human(&Program {
             items: vec![item.clone()],
             elide: Default::default(),
+            header: Default::default(),
         });
         let source = match codebook {
             Some(codebook) => codebook.encode_text(&canonical)?,

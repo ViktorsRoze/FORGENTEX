@@ -19,14 +19,15 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { AGENT_KINDS, findAgents, agentArgs, agentInput, parseReply, accountStatus, listModels } = require("./accounts");
-const { parseAsk, freeName, tokens, runTask } = require("./team");
+const { AGENT_KINDS, findAgents, agentArgs, agentInput, parseReply, parseProgress, accountStatus, listModels } = require("./accounts");
+const { withoutPayloads } = require("./files");
+const { parseAsk, freeName, findArtifacts, artifactCell, tokens, runTask } = require("./team");
 
 // A run that has said nothing by then is stopped. A large model thinking over
 // a long notebook can take minutes.
 const AGENT_TIMEOUT_MS = 10 * 60 * 1000;
 
-const ACTIVE = ["running", "repairing", "waiting"];
+const ACTIVE = ["running", "repairing", "waiting", "asking"];
 
 // ---------------------------------------------------------------- prompts
 
@@ -38,6 +39,7 @@ const RULES = [
   "- Format strings: f\"{value}\", f\"{price:.2}\", f\"{name:<10}\". Map literals: {\"a\": 1}. Two integer types are never mixed: convert with i64(n).",
   "- Types: i64, f64, str, bool, usize, Vec[T], Map[K, V], Option[T], Result[T, E]. Closures: |x: i64| x * 2.",
   "- show(value) displays a value (a list of structs shows as a table); markdown(text) shows prose; bar_chart(title, labels, values) draws a chart.",
+  "- show_media(title, mime, bytes) shows a picture, sound, 3D model, or page the cell computes: show_media(\"Star\", \"image/svg+xml\", str_bytes(svg)), or \"model/obj\" for 3D, or \"application/vnd.forgentex.graph+json\" with str_bytes(to_json(graph)) for a graph of nodes and edges; for \"audio/wav\" build the header and samples as a Vec[u8]. A text block is \"\"\"...\"\"\".",
   "- Cells share a session: a binding an earlier cell made is in scope in later cells. Functions and structs are top-level items, outside any cell."
 ].join("\n");
 
@@ -122,12 +124,12 @@ function checkCell(runFgx, notebookSource, cell, name) {
 }
 
 /** `fgx check` on a notebook's whole text: `{ ok }`, or the diagnostics. */
-async function checkSource(runFgx, source, name) {
+async function checkSource(runFgx, source, name, at) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "forgentex-agent-check-"));
   const file = path.join(dir, name);
   fs.writeFileSync(file, source);
   try {
-    const result = await runFgx(["check", file], dir);
+    const result = await runFgx(["check", file, ...(at ? ["--at", at] : [])], dir);
     if (result.code === 0) {
       return { ok: true };
     }
@@ -153,6 +155,26 @@ function removeDir(dir) {
   }
 }
 
+/** Keep what a run's program says of its work: its last words, for the board. */
+function noteProgress(run, progress) {
+  if (!progress) {
+    return;
+  }
+  if (progress.text !== undefined) {
+    run.preview = `${run.preview || ""}${progress.text}`.slice(-600);
+    run.doing = "writing";
+  }
+  if (progress.doing) {
+    run.doing = progress.doing;
+  }
+  if (progress.limit !== undefined) {
+    run.limit = progress.limit;
+  }
+  if (run.onProgress) {
+    run.onProgress();
+  }
+}
+
 /**
  * Run an agent's program once with `prompt` on standard input, in an empty
  * folder of its own, so what it knows of the project is what the prompt says.
@@ -170,6 +192,8 @@ function callAgent(agent, prompt, run) {
       return;
     }
     run.child = child;
+    run.preview = "";
+    run.doing = null;
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -180,8 +204,14 @@ function callAgent(agent, prompt, run) {
     // Decoded as streams, so a character split between two chunks survives.
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    let line = "";
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
+      const lines = (line + chunk).split("\n");
+      line = lines.pop();
+      for (const full of lines) {
+        noteProgress(run, agent.args ? { text: `${full}\n` } : parseProgress(agent, full));
+      }
     });
     child.stderr.on("data", (chunk) => {
       stderr += chunk;
@@ -335,6 +365,7 @@ const STATUS = {
   running: { icon: "loading~spin", text: "working" },
   repairing: { icon: "sync~spin", text: "fixing what the checker found" },
   waiting: { icon: "question", color: "problemsWarningIcon.foreground", text: "waiting for you to choose a model" },
+  asking: { icon: "question", color: "problemsWarningIcon.foreground", text: "waiting for your answer" },
   ready: { icon: "pass", color: "testing.iconPassed", text: "cell inserted · checks" },
   unchecked: { icon: "warning", color: "problemsWarningIcon.foreground", text: "cell inserted · does not check yet" },
   clash: { icon: "warning", color: "problemsWarningIcon.foreground", text: "cell inserted · clashes with another cell" },
@@ -345,9 +376,13 @@ const STATUS = {
   "handed off": { icon: "link-external", text: "handed to its panel" }
 };
 
-const RUN_LABELS = { plan: "Plan", judge: "Judge", cell: "Cell", answer: "Answer" };
+const RUN_LABELS = { plan: "Plan", judge: "Judge", cell: "Cell", answer: "Answer", final: "Answer" };
 const MODE_LABELS = { direct: "Ask", delegate: "Team", council: "Council" };
 const RECORDS = "forgentex.agents.records";
+const MEDIA_MIME = "application/vnd.forgentex.media+json";
+// An answer's picture is kept in the file and sent to the next agent asked.
+const MAX_ARTIFACT_BYTES = 256 * 1024;
+const RENDERER = "forgentex-renderer";
 const EXPIRES_SOON_MS = 7 * 24 * 60 * 60 * 1000;
 
 function elapsed(run) {
@@ -383,6 +418,10 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
   let ticker = null;
   let installed = null;
   let inserting = Promise.resolve();
+  const boards = new Set();
+  const limits = new Map();
+  // Questions agents have open for the person, by id.
+  const asked = new Map();
 
   const settings = () => vscode.workspace.getConfiguration("forgentex.agents");
   // The team is the person's, not the project's: a repository's own settings
@@ -412,6 +451,9 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
 
   function refresh() {
     changed.fire();
+    for (const board of boards) {
+      board.update();
+    }
     const active = runs.some((run) => ACTIVE.includes(run.status));
     if (active && !ticker) {
       ticker = setInterval(() => changed.fire(), 1000);
@@ -650,7 +692,8 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
       isMaster ? "master" : isWorker ? "worker" : null,
       agent.model || null,
       busy > 0 ? `${busy} working` : accountText(agent),
-      used > 0 ? `${tokens(used)} tokens` : null
+      used > 0 ? `${tokens(used)} tokens` : null,
+      limits.has(agent.id) ? `${Math.round(limits.get(agent.id) * 100)}% of the 5-hour limit` : null
     ].filter(Boolean).join(" · ");
     item.tooltip = [
       `${agent.name}, ${accountText(agent)}`,
@@ -715,7 +758,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
         }
         item.tooltip = `${run.agent.name}: ${run.request}`;
         item.id = `run.${run.id}`;
-        item.contextValue = ACTIVE.includes(run.status) ? "run.running" : "run.done";
+        item.contextValue = run.status === "asking" ? "run.asking" : ACTIVE.includes(run.status) ? "run.running" : "run.done";
         item.command = { command: "forgentex.agents.showRun", title: "Show the run", arguments: [run] };
         return item;
       }
@@ -782,7 +825,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
   async function checkAt(place, cell) {
     const { text } = await named(place, cell);
     const source = await notebooks.humanSource(place.notebook, position(place), text);
-    return checkSource(runFgx, source, path.basename(place.notebook.uri.fsPath));
+    return checkSource(runFgx, source, path.basename(place.notebook.uri.fsPath), place.notebook.uri.fsPath);
   }
 
   /**
@@ -825,6 +868,14 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
       started: Date.now(),
       status: "running",
       notebookName: path.basename(notebook.uri.fsPath),
+      onProgress: () => {
+        if (run.limit !== undefined) {
+          limits.set(agent.id, run.limit);
+        }
+        for (const board of boards) {
+          board.soon();
+        }
+      },
       ...extra
     };
     runs.unshift(run);
@@ -840,6 +891,179 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     refresh();
   }
 
+  // ---------------------------------------------------------------- the board
+  //
+  // While agents work on a question, a cell under it shows each one: its part,
+  // what it is doing, its last words as they arrive, time, and tokens. The
+  // cell runs while they do, and stopping it stops them. It is never written
+  // to the file: what stays there is the answers.
+
+  function rowOf(run) {
+    const status = STATUS[run.status] || STATUS.running;
+    const active = ACTIVE.includes(run.status);
+    const used = run.usage ? run.usage.input + run.usage.output : 0;
+    return {
+      who: `${run.agent.icon} ${run.agent.name}`,
+      kind: run.kind,
+      last: run.kind === "final" || run.kind === "judge",
+      part: `${RUN_LABELS[run.kind]}${run.task && run.request === run.task.request ? "" : `: ${shorten(run.request, 160)}`}`,
+      state: run.status === "running" && run.doing ? run.doing : status.text,
+      tone: active ? "active"
+        : ["ready", "answered", "done"].includes(run.status) ? "good"
+          : ["unchecked", "clash"].includes(run.status) ? "warn" : "bad",
+      time: elapsed(run),
+      tokens: used > 0 ? `${tokens(used)} tokens` : "",
+      model: run.model || run.agent.model || "",
+      // A plan and a cell are shown elsewhere once they are done.
+      preview: active ? (run.status === "asking" ? "" : run.preview || "") : run.error ? run.error.split("\n")[0] : ""
+    };
+  }
+
+  const STEPS = { delegate: ["Plan", "Parts", "Answer"], council: ["Answers", "Judgement"] };
+
+  function stepOf(mode, mine) {
+    if (mode === "council") {
+      return mine.some((run) => run.kind === "judge") ? 1 : 0;
+    }
+    const parts = mine.filter((run) => run.kind !== "plan");
+    return parts.length === 0 ? 0 : mine.some((run) => run.kind === "final") ? 2 : 1;
+  }
+
+  /**
+   * Open a board after `place` for the runs `mine()` gives, oldest first.
+   * `subject` has the question's `status`, `started`, and `ended`.
+   */
+  async function openBoard(place, title, mode, subject, mine, stopAll) {
+    const silent = { close: () => {} };
+    if (!notebooks.startBoard) {
+      return silent;
+    }
+    const data = new vscode.NotebookCellData(
+      vscode.NotebookCellKind.Code, `# ${shorten(title, 100)} (progress, not saved in the file)`, "forgentex-fgx"
+    );
+    data.metadata = { forgentexBoard: true };
+    let work;
+    try {
+      const cell = await serially(async () => {
+        await removeOldBoards(place);
+        return insertAt(place, data);
+      });
+      work = await notebooks.startBoard(cell);
+      if (!work) {
+        await serially(() => removeOldBoards(place, true));
+        return silent;
+      }
+    } catch (error) {
+      // The view in the sidebar shows the same work.
+      return silent;
+    }
+    let timer = null;
+    let asking = "";
+    const board = {
+      place,
+      update() {
+        const questions = [...asked].filter(([, one]) => mine().includes(one.run)).map(([id, one]) => ({ id, who: `${one.run.agent.icon} ${one.run.agent.name}`, items: one.items }));
+        const ids = questions.map((one) => one.id).join();
+        if (ids !== "" && ids === asking) {
+          // Drawn again, the board would lose what is being typed into it.
+          return;
+        }
+        asking = ids;
+        const status = STATUS[subject.status] || STATUS.running;
+        work.show({
+          title: shorten(title, 100),
+          state: `${status.text} · ${elapsed(subject)}`,
+          steps: subject.status === "running" ? STEPS[mode] || [] : [],
+          step: stepOf(mode, mine()),
+          rows: mine().map(rowOf),
+          questions
+        });
+      },
+      // Words arrive many times a second; the board is drawn a few.
+      soon() {
+        if (!timer) {
+          timer = setTimeout(() => {
+            timer = null;
+            board.update();
+          }, 250);
+        }
+      },
+      close() {
+        clearTimeout(timer);
+        board.update();
+        boards.delete(board);
+        work.end(subject.status === "done");
+      }
+    };
+    boards.add(board);
+    work.onStop(stopAll);
+    board.update();
+    return board;
+  }
+
+  /** Take away boards whose work is over, so a notebook holds one at a time. */
+  async function removeOldBoards(place, all = false) {
+    const { notebook } = place;
+    const busy = [...boards].some((board) => board.place.notebook === notebook);
+    if (busy && !all) {
+      return;
+    }
+    const old = [];
+    for (let index = 0; index < notebook.cellCount; index += 1) {
+      const cell = notebook.cellAt(index);
+      if ((cell.metadata || {}).forgentexBoard === true) {
+        old.push(cell);
+      }
+    }
+    for (const cell of old) {
+      if (place.after === cell) {
+        place.after = cell.index > 0 ? notebook.cellAt(cell.index - 1) : null;
+        place.index = cell.index;
+      }
+      const edit = new vscode.WorkspaceEdit();
+      edit.set(notebook.uri, [vscode.NotebookEdit.deleteCells(new vscode.NotebookRange(cell.index, cell.index + 1))]);
+      await vscode.workspace.applyEdit(edit);
+    }
+  }
+
+  /**
+   * Add an answer. Each picture, model, or page in it becomes a data section
+   * and a cell that shows it, drawn at once: showing it runs nothing of the
+   * notebook. One the checker refuses stays in the answer as it was written.
+   */
+  async function insertAnswer(place, run, prose) {
+    const drawn = [];
+    let text = prose;
+    for (const artifact of findArtifacts(prose)) {
+      const source = await notebooks.humanSource(place.notebook);
+      const names = `${source}\n${drawn.map((one) => `data ${one.name} x:`).join("\n")}`;
+      const name = freeName(`${run.agent.id}_${artifact.noun}`, names);
+      const title = artifact.title || `A ${artifact.noun} by ${run.agent.name}`;
+      const cell = artifactCell(name, artifact, title);
+      // As the section holds it: its lines, each ended.
+      const bytes = Buffer.from(`${artifact.source}\n`, "utf8");
+      if (bytes.length > MAX_ARTIFACT_BYTES || !(await checkAt(place, cell)).ok) {
+        continue;
+      }
+      text = text.replace(artifact.block, () => `*Drawn below: ${title}, in \`@data.${name}\`.*`);
+      drawn.push({ name, title, cell, artifact, bytes });
+    }
+    await insertProse(place, `${run.agent.id}_answer`, text);
+    for (const { title, cell, artifact, bytes } of drawn) {
+      const data = new vscode.NotebookCellData(vscode.NotebookCellKind.Code, cell, "forgentex-fgx");
+      data.metadata = { generatedBy: run.agent.name, request: run.request, checks: true };
+      data.outputs = [
+        new vscode.NotebookCellOutput([
+          vscode.NotebookCellOutputItem.text(
+            JSON.stringify({ title, mime: artifact.mime, bytes: bytes.length, base64: bytes.toString("base64") }),
+            MEDIA_MIME
+          )
+        ])
+      ];
+      await serially(() => insertAt(place, data));
+    }
+  }
+
   const PLACE_MARK = "# --- the new cell goes here; bindings made below it are not in scope ---";
 
   async function writeCell(run, place, chooseModel) {
@@ -847,7 +1071,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
       const before = await notebooks.humanSource(place.notebook);
       run.cellName = cellNameFor(run.request, before);
       await runBackground(run, {
-        notebook: await notebooks.humanSource(place.notebook, position(place), PLACE_MARK),
+        notebook: withoutPayloads(await notebooks.humanSource(place.notebook, position(place), PLACE_MARK)),
         builtins: await builtins(),
         file: path.basename(place.notebook.uri.fsPath),
         changed: refresh,
@@ -875,6 +1099,78 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
   function noAgents() {
     vscode.window.showInformationMessage(
       "No coding agent is installed. Forgentex works with Claude Code, Codex, and Google Antigravity."
+    );
+  }
+
+  // ---------------------------------------------------------------- questions
+  //
+  // An agent that needs something only the person knows asks on the board,
+  // with buttons. A notification says so while the question is open, for when
+  // the board is out of view; cancelling it leaves the choice to the agent.
+
+  function askPerson(run, items) {
+    return new Promise((resolve) => {
+      const id = crypto.randomBytes(6).toString("hex");
+      const settle = (answers) => {
+        const open = asked.get(id);
+        if (asked.delete(id)) {
+          if (open.close) {
+            open.close();
+          }
+          run.settle = null;
+          if (run.status === "asking") {
+            run.status = "running";
+          }
+          refresh();
+          resolve(answers);
+        }
+      };
+      asked.set(id, { run, items, settle });
+      run.status = "asking";
+      run.settle = () => settle(null);
+      refresh();
+      const title = `${run.agent.name} asks: ${items[0].text} Answer under your question, or cancel to let it decide.`;
+      vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, (_, token) => {
+        token.onCancellationRequested(() => settle(null));
+        return new Promise((close) => {
+          asked.get(id).close = close;
+        });
+      });
+    });
+  }
+
+  /** Answer an open question in VS Code's own prompts, from the Agents view. */
+  async function answerQuestion(element) {
+    const run = element && element.run;
+    const open = [...asked.values()].find((one) => !run || one.run === run);
+    if (!open) {
+      vscode.window.showInformationMessage("No agent is waiting for an answer.");
+      return;
+    }
+    const answers = [];
+    for (const item of open.items) {
+      answers.push(await answerInWindow(open.run, item));
+    }
+    open.settle(answers);
+  }
+
+  async function answerInWindow(run, item) {
+    const title = `${run.agent.name} asks`;
+    const other = "Something else…";
+    const picked = item.options.length > 0
+      ? await vscode.window.showQuickPick([...item.options, other], { title, placeHolder: item.text })
+      : other;
+    return picked === other ? (await vscode.window.showInputBox({ title, prompt: item.text })) || "" : picked || "";
+  }
+
+  if (vscode.notebooks && vscode.notebooks.createRendererMessaging) {
+    context.subscriptions.push(
+      vscode.notebooks.createRendererMessaging(RENDERER).onDidReceiveMessage(({ message }) => {
+        const open = message && message.type === "forgentex.answer" && asked.get(message.id);
+        if (open && Array.isArray(message.answers)) {
+          open.settle(open.items.map((_, index) => String(message.answers[index] || "").slice(0, 2000)));
+        }
+      })
     );
   }
 
@@ -912,15 +1208,35 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     }
     const { notebook } = open;
     const place = placeAfter(notebook, open.index);
+    const mine = [];
+    const work = [];
     for (const { agent } of picked) {
       const run = newRun(agent, request, notebook, { kind: "cell" });
       if (agent.mode === "handoff") {
         await handOff(agent, run, notebook).catch((error) => broken(run, error));
       } else {
-        writeCell(run, place, chooseAnother);
+        mine.push(run);
       }
     }
     vscode.commands.executeCommand("forgentex.agents.focus");
+    if (mine.length === 0) {
+      return;
+    }
+    const subject = { status: "running", started: Date.now() };
+    const board = await openBoard(place, `Generate: ${request}`, "direct", subject, () => mine, () => {
+      mine.forEach(stopRun);
+      refresh();
+    });
+    work.push(...mine.map((run) => writeCell(run, place, chooseAnother)));
+    Promise.all(work).then(() => {
+      subject.status = mine.every((run) => run.status === "ready") ? "done" : mine.some((run) => run.status === "stopped") ? "stopped" : "failed";
+      if (subject.status === "failed" && mine.some((run) => run.cell)) {
+        subject.status = "unchecked";
+      }
+      subject.ended = Date.now();
+      board.close();
+      refresh();
+    });
   }
 
   async function handOff(agent, run, notebook) {
@@ -929,7 +1245,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     run.cellName = cellNameFor(run.request, source);
     const prompt = cellPrompt({
       request: run.request,
-      notebook: source,
+      notebook: withoutPayloads(source),
       builtins: await builtins(),
       cellName: run.cellName,
       file: path.basename(filePath)
@@ -969,6 +1285,14 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     tasks.unshift(task);
     refresh();
     vscode.commands.executeCommand("forgentex.agents.focus");
+    const board = await openBoard(
+      place,
+      `${MODE_LABELS[task.mode]}: ${task.title || task.request}`,
+      task.mode,
+      task,
+      () => runs.filter((run) => run.task === task).reverse(),
+      () => stop({ task })
+    );
     // A model chosen in place of one the plan does not cover holds for the
     // whole task, so the person is asked once.
     const instead = {};
@@ -981,7 +1305,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     };
     try {
       await runTask(task, {
-        notebook: await notebooks.humanSource(notebook),
+        notebook: withoutPayloads(await notebooks.humanSource(notebook)),
         file: path.basename(notebook.uri.fsPath),
         master: members.master,
         workers: members.workers,
@@ -998,14 +1322,16 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
           return run;
         },
         ask: (run, prompt) => askForAnswer(run, prompt, { changed: refresh, chooseModel }),
+        askPerson,
         writeCell: (run) => writeCell(run, place, chooseModel),
-        insertAnswer: (run, prose) => insertProse(place, `${run.agent.id}_answer`, prose)
+        insertAnswer: (run, prose) => insertAnswer(place, run, prose)
       });
     } catch (error) {
       task.status = "failed";
       task.error = error.message;
       task.ended = Date.now();
     }
+    board.close();
     if (task.status === "failed") {
       vscode.window.showWarningMessage(`Forgentex: ${task.error}`);
     }
@@ -1095,7 +1421,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
       "",
       cell.document.getText()
     ].join("\n");
-    await startTask({ mode: "direct", to: [picked.agent.id], request }, placeAfter(cell.notebook, cell.index + 1));
+    await startTask({ mode: "direct", to: [picked.agent.id], request, title: `a second opinion from ${picked.agent.name}` }, placeAfter(cell.notebook, cell.index + 1));
   }
 
   // ---------------------------------------------------------------- runs
@@ -1109,7 +1435,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
       run.cell ? `\n## The cell\n\n\`\`\`fgx\n${run.cell}\n\`\`\`` : "",
       run.diagnostics ? `\n## What the checker said\n\n\`\`\`\n${run.diagnostics}\n\`\`\`` : "",
       run.error ? `\n## Error\n\n\`\`\`\n${run.error}\n\`\`\`` : "",
-      run.answer ? `\n## The agent's answer\n\n${run.kind === "answer" || run.kind === "judge" ? run.answer.trim() : `\`\`\`\n${run.answer.trim()}\n\`\`\``}` : ""
+      run.answer ? `\n## The agent's answer\n\n${["answer", "final", "judge"].includes(run.kind) ? run.answer.trim() : `\`\`\`\n${run.answer.trim()}\n\`\`\``}` : ""
     ];
     const document = await vscode.workspace.openTextDocument({
       language: "markdown",
@@ -1119,9 +1445,12 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
   }
 
   function stopRun(run) {
-    if (ACTIVE.includes(run.status)) {
+    if (ACTIVE.includes(run.status) && !run.ended) {
       run.status = "stopped";
       run.ended = Date.now();
+      if (run.settle) {
+        run.settle();
+      }
       if (run.child) {
         run.child.kill();
       }
@@ -1162,6 +1491,7 @@ function registerAgents(context, vscode, runFgx, notebooks, options = {}) {
     vscode.commands.registerCommand("forgentex.agents.signIn", signIn),
     vscode.commands.registerCommand("forgentex.agents.checkAccounts", checkAccounts),
     vscode.commands.registerCommand("forgentex.agents.showRun", showRun),
+    vscode.commands.registerCommand("forgentex.agents.answer", answerQuestion),
     vscode.commands.registerCommand("forgentex.agents.stop", stop),
     vscode.commands.registerCommand("forgentex.agents.clear", clearFinished),
     vscode.extensions.onDidChange(() => {

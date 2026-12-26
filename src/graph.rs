@@ -1018,6 +1018,7 @@ fn build_graph_from_seeds(
     let program = Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     };
     let effects = analyze_effects(&program)
         .into_iter()

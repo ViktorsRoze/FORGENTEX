@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::ast::{
-    body_has_asm, Expr, FunctionDecl, Item, Pattern, Program, Stmt, StructDecl, Type,
+    body_has_asm, Expr, FunctionDecl, Item, Lent, Pattern, Program, Stmt, StructDecl, Type,
 };
 use crate::diag::Diagnostic;
 use crate::effects::{
@@ -202,6 +202,8 @@ impl<'a> TypeEnvironment<'a> {
 #[derive(Clone, Default)]
 struct LocalTypeEnv {
     bindings: HashMap<String, Type>,
+    /// The parameters that are lent to this function, and how.
+    lent: HashMap<String, Lent>,
     type_params: BTreeSet<String>,
     trait_bounds: HashMap<String, BTreeSet<String>>,
 }
@@ -212,6 +214,12 @@ impl LocalTypeEnv {
         for param in &function.params {
             bindings.insert(param.name.clone(), param.ty.clone());
         }
+        let lent = function
+            .params
+            .iter()
+            .filter(|param| param.lent != Lent::No)
+            .map(|param| (param.name.clone(), param.lent))
+            .collect();
         let type_params = function.type_params.iter().cloned().collect();
         let trait_bounds = function
             .type_bounds
@@ -225,6 +233,7 @@ impl LocalTypeEnv {
             .collect();
         Self {
             bindings,
+            lent,
             type_params,
             trait_bounds,
         }
@@ -262,6 +271,8 @@ impl LocalTypeEnv {
     }
 
     fn insert(&mut self, name: String, ty: Type) {
+        // A local that takes a lent parameter's name is its own value.
+        self.lent.remove(&name);
         self.bindings.insert(name, ty);
     }
 
@@ -355,6 +366,8 @@ impl BorrowPlace {
 #[derive(Clone, Debug)]
 struct OwnershipBinding {
     ty: Type,
+    /// A parameter lent for the call, which this function cannot give away.
+    lent: Lent,
     moved: bool,
     moved_paths: BTreeSet<String>,
     origin: ReferenceOrigin,
@@ -377,6 +390,7 @@ impl OwnershipEnv {
                 param.name.clone(),
                 OwnershipBinding {
                     ty: param.ty.clone(),
+                    lent: param.lent,
                     moved: false,
                     moved_paths: BTreeSet::new(),
                     origin: ReferenceOrigin::Parameter,
@@ -415,6 +429,7 @@ impl OwnershipEnv {
             name,
             OwnershipBinding {
                 ty,
+                lent: Lent::No,
                 moved: false,
                 moved_paths: BTreeSet::new(),
                 origin,
@@ -625,6 +640,7 @@ impl<'a> Checker<'a> {
             self.check_safety_function(function);
         }
         self.check_effects();
+        self.check_declared_lending();
     }
 
     /// A const has a written scalar or text type and a value known before the
@@ -1041,7 +1057,7 @@ impl<'a> Checker<'a> {
                         function,
                         &expected_params,
                         &expected_ret,
-                    );
+                    ) && same_lending(&function.params, &contract.params);
                     if !signature_matches {
                         self.diagnostics.push(
                             Diagnostic::new(
@@ -1320,8 +1336,52 @@ impl<'a> Checker<'a> {
                 == *expected_ret
     }
 
+    /// A `&T` anywhere but on a parameter, and a lent parameter whose name
+    /// the body takes for something else.
+    fn check_lending(&mut self, function: &FunctionDecl) {
+        let mut named = Vec::new();
+        collect_let_types(&function.body, &mut named);
+        named.push(("what it returns".to_string(), function.ret.clone()));
+        for (place, ty) in named {
+            self.refuse_stored_reference(&ty, &place, &function.id);
+        }
+        let mut bound = Vec::new();
+        collect_bound_names(&function.body, &mut bound);
+        for param in &function.params {
+            if param.lent == Lent::Change && bound.contains(&param.name) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "lent_parameter_shadowed",
+                        &function.id,
+                        format!(
+                            "'{}' is lent to be changed, so its name cannot be taken for another value; call that something else",
+                            param.name
+                        ),
+                    )
+                    .suggest("rename_local"),
+                );
+            }
+        }
+    }
+
+    fn refuse_stored_reference(&mut self, ty: &Type, place: &str, node: &str) {
+        if let Some(name) = names_a_reference(ty) {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "reference_not_a_parameter",
+                    node,
+                    format!(
+                        "{place} cannot be `{name}`: only a parameter is lent a value; hold the value itself"
+                    ),
+                )
+                .suggest("use_owned_type"),
+            );
+        }
+    }
+
     fn check_function(&mut self, function: &FunctionDecl) {
         self.validate_type_param_bounds(function);
+        self.check_lending(function);
         if !function.unsafe_fn && body_has_asm(&function.body) {
             self.diagnostics.push(
                 Diagnostic::new(
@@ -1362,7 +1422,8 @@ impl<'a> Checker<'a> {
         let mut locals = LocalTypeEnv::for_function(function);
         for param in &function.params {
             let normalized = self.normalize_associated_type_projections(&param.ty, &locals);
-            locals.insert(param.name.clone(), normalized);
+            // Its type only: it stays lent, if it is.
+            locals.bindings.insert(param.name.clone(), normalized);
         }
         let enclosing = self.return_type.replace(function.ret.clone());
         self.check_body(&function.body, &function.ret, &mut locals, function);
@@ -2111,6 +2172,20 @@ impl<'a> Checker<'a> {
                         );
                         return Type::Unknown;
                     }
+                    if let Some(param) = function.params.iter().find(|param| param.lent == Lent::Change) {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "lending_function_not_a_value",
+                                node,
+                                format!(
+                                    "'{name}' changes '{}' in place, so it cannot be used as a function value; call it by name",
+                                    param.name
+                                ),
+                            )
+                            .suggest("wrap_in_closure"),
+                        );
+                        return Type::Unknown;
+                    }
                     return fn_value_type(function);
                 }
                 self.diagnostics.push(
@@ -2422,7 +2497,7 @@ impl<'a> Checker<'a> {
                     return ty;
                 }
                 // The built-ins typed by hand that change their first argument.
-                if matches!(name.as_str(), "push" | "pop" | "map_set" | "map_remove") {
+                if matches!(name.as_str(), "push" | "pop" | "map_set") {
                     if let Some(first) = args.first() {
                         self.check_changed_argument(name, first, locals, node);
                     }
@@ -2538,6 +2613,10 @@ impl<'a> Checker<'a> {
                 if let Some(ty) = self.infer_chart(name, args, locals, node) {
                     return ty;
                 }
+                if let Some(ty) = self.infer_typed_call(name, args, locals, node) {
+                    return ty;
+                }
+                self.check_written_layout(name, args, node);
                 if name == "show" {
                     if args.len() != 1 {
                         self.diagnostics.push(
@@ -3227,6 +3306,11 @@ impl<'a> Checker<'a> {
                     .enumerate()
                 {
                     if first_reported && index == 0 {
+                        continue;
+                    }
+                    if param.lent == Lent::Change
+                        && self.check_changed_argument(spoken, arg, locals, node)
+                    {
                         continue;
                     }
                     let expected = substitute_type_params(&param.ty, &type_params, &bindings);
@@ -4306,6 +4390,134 @@ impl<'a> Checker<'a> {
                 Some(Type::Void)
             }
             _ => None,
+        }
+    }
+
+    /// `from_json[User](text)`: a built-in told which type to make. `None` for
+    /// any other name.
+    fn infer_typed_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Option<Type> {
+        if crate::builtins::TYPED_CALLS.contains(&name) && self.table_builtin(name).is_some() {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "type_argument_needed",
+                    node,
+                    format!("'{name}' is told the type to make, as in `{name}[User](...)`"),
+                )
+                .suggest("add_type_argument"),
+            );
+            return Some(Type::Unknown);
+        }
+        let (base, ty) = crate::builtins::typed_call(name)?;
+        let found = args
+            .iter()
+            .map(|arg| self.infer_expr(arg, locals, node))
+            .collect::<Vec<_>>();
+        let text = Type::Primitive("str".to_string());
+        if found.len() != 1 {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "call_arity",
+                    node,
+                    format!("builtin '{base}' expects 1 argument, the text"),
+                )
+                .suggest("fix_call_arguments"),
+            );
+        } else if found[0] != text && found[0] != Type::Unknown {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "argument_type_mismatch",
+                    node,
+                    format!("'{base}' reads text, not {}", describe_found(&found[0])),
+                )
+                .with_types(&text, &found[0])
+                .suggest("replace_call_argument"),
+            );
+        }
+        if let Some(why) = self.not_from_json(&ty, &mut BTreeSet::new()) {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "type_not_readable",
+                    node,
+                    format!("'{base}' cannot make a {}: {why}", ty.to_human()),
+                )
+                .suggest("replace_type_argument"),
+            );
+        }
+        Some(Type::Generic {
+            name: "Result".to_string(),
+            args: vec![ty, text],
+        })
+    }
+
+    /// Why a type has no JSON form, if it has none.
+    fn not_from_json(&self, ty: &Type, seen: &mut BTreeSet<String>) -> Option<String> {
+        match ty {
+            Type::Bool | Type::Void => None,
+            Type::Primitive(name) if name == "str" || crate::ast::is_numeric_name(name) => None,
+            Type::Array { elem, .. } => self.not_from_json(elem, seen),
+            Type::Generic { name, args }
+                if matches!(name.as_str(), "Vec" | "Option" | "Result") =>
+            {
+                args.iter().find_map(|arg| self.not_from_json(arg, seen))
+            }
+            Type::Generic { name, args } if name == "Map" && args.len() == 2 => {
+                if args[0] != Type::Primitive("str".to_string()) {
+                    return Some("an object's keys are text, so a Map's must be str".to_string());
+                }
+                self.not_from_json(&args[1], seen)
+            }
+            Type::Named(name) if !seen.insert(name.clone()) => None,
+            Type::Named(name) => {
+                if let Some(decl) = self.type_env.structs.get(name).copied() {
+                    return decl.fields.iter().find_map(|field| {
+                        self.not_from_json(&field.ty, seen)
+                            .map(|why| format!("in {name}.{}, {why}", field.name))
+                    });
+                }
+                match self.program.enums().find(|decl| decl.name == *name) {
+                    Some(decl) => decl
+                        .variants
+                        .iter()
+                        .filter_map(|variant| variant.payload.as_ref())
+                        .find_map(|payload| self.not_from_json(payload, seen)),
+                    None => Some(format!("there is no struct or enum '{name}'")),
+                }
+            }
+            other => Some(format!("JSON has nothing for {}", other.to_human())),
+        }
+    }
+
+    /// A pattern or a date layout written out in the call is read here, so a
+    /// mistake in one is found before the program runs.
+    fn check_written_layout(&mut self, name: &str, args: &[Expr], node: &str) {
+        let Some(Expr::String(written)) = args.get(1) else {
+            return;
+        };
+        let problem = match name {
+            "str_matches" | "str_match_first" | "str_match_all" | "str_match_groups"
+            | "str_match_replace" => crate::regex::Regex::new(written).err().map(|why| {
+                (
+                    "invalid_pattern",
+                    format!("the pattern \"{written}\" is wrong: {why}"),
+                )
+            }),
+            "time_format" => crate::datetime::format(0, written)
+                .err()
+                .map(|why| ("invalid_layout", why)),
+            "time_parse" => crate::datetime::check_reading(written)
+                .err()
+                .map(|why| ("invalid_layout", why)),
+            _ => None,
+        };
+        if let (Some((code, message)), Some(_)) = (problem, self.table_builtin(name)) {
+            self.diagnostics
+                .push(Diagnostic::new(code, node, message).suggest("fix_literal"));
         }
     }
 
@@ -5476,6 +5688,42 @@ impl<'a> Checker<'a> {
         self.check_safety_body(&function.body, &ret, &mut env, function, &BTreeSet::new());
     }
 
+    /// References held where they could outlive the call they were lent for,
+    /// and trait methods that would change what they are lent.
+    fn check_declared_lending(&mut self) {
+        for decl in self.program.structs() {
+            for field in &decl.fields {
+                let place = format!("'{}.{}'", decl.name, field.name);
+                self.refuse_stored_reference(&field.ty, &place, &decl.id);
+            }
+        }
+        for decl in self.program.enums() {
+            for variant in &decl.variants {
+                if let Some(payload) = &variant.payload {
+                    let place = format!("'{}::{}'", decl.name, variant.name);
+                    self.refuse_stored_reference(payload, &place, &decl.id);
+                }
+            }
+        }
+        for decl in self.program.traits() {
+            for method in &decl.methods {
+                if method.params.iter().any(|param| param.lent == Lent::Change) {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "trait_method_lends_to_change",
+                            &decl.id,
+                            format!(
+                                "'{}::{}' takes `&mut`, which a trait's method cannot yet; take `&` or the value, and return what changed",
+                                decl.name, method.name
+                            ),
+                        )
+                        .suggest("return_changed_value"),
+                    );
+                }
+            }
+        }
+    }
+
     fn check_effects(&mut self) {
         for report in analyze_effects(self.program) {
             for effect in &report.invalid {
@@ -5986,7 +6234,9 @@ impl<'a> Checker<'a> {
                 self.check_move_path_available(name, &[], env, node);
                 if value_use == ValueUse::Move {
                     if let Some(binding) = env.get(name) {
-                        if self.moves_into_type(&binding.ty) {
+                        if self.moves_into_type(&binding.ty)
+                            && !self.gives_away_what_is_lent(name, &[], env, node)
+                        {
                             env.mark_moved(name);
                         }
                     }
@@ -6062,7 +6312,9 @@ impl<'a> Checker<'a> {
                     self.check_move_path_available(&root, &path, env, node);
                     if value_use == ValueUse::Move {
                         let field_ty = self.safety_expr_type(expr, env);
-                        if self.moves_into_type(&field_ty) {
+                        if self.moves_into_type(&field_ty)
+                            && !self.gives_away_what_is_lent(&root, &path, env, node)
+                        {
                             env.mark_path_moved(&root, &path);
                         }
                     }
@@ -6392,6 +6644,7 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|param| crate::ast::Param {
                 name: param.name.clone(),
+                lent: param.lent,
                 ty: self.normalize_safety_type(&substitute_type_params(
                     &param.ty,
                     &callee.type_params,
@@ -6422,12 +6675,100 @@ impl<'a> Checker<'a> {
                     .suggest("replace_pointer_with_slice"),
                 );
             }
-            let value_use = if self.moves_into_type(&param.ty) {
+            let value_use = if param.lent == Lent::No && self.moves_into_type(&param.ty) {
                 ValueUse::Move
             } else {
                 ValueUse::Read
             };
             self.check_expr_ownership(arg, env, function, node, value_use, liveness);
+            if param.lent == Lent::Change {
+                self.check_live_borrow_alias_write(arg, env, node, liveness);
+            }
+        }
+        self.check_lent_twice(name, &params, args, node);
+    }
+
+    /// Whether giving away `name`, or a field of it, would give away what is
+    /// only lent to this function; if so, it is reported.
+    fn gives_away_what_is_lent(
+        &mut self,
+        name: &str,
+        path: &[String],
+        env: &OwnershipEnv,
+        node: &str,
+    ) -> bool {
+        let Some(binding) = env.get(name).filter(|binding| binding.lent != Lent::No) else {
+            return false;
+        };
+        let label = move_path_label(name, path);
+        let written = crate::ast::Param {
+            name: name.to_string(),
+            ty: binding.ty.clone(),
+            lent: binding.lent,
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                "lent_value_given_away",
+                node,
+                format!(
+                    "'{label}' is lent, as `{name}: {}`, so it cannot be returned, stored, or passed on by value; pass `{label}.clone()`, or lend it on",
+                    written.human_type()
+                ),
+            )
+            .suggest("clone_value"),
+        );
+        true
+    }
+
+    /// Something lent to be changed is lent to one parameter alone: another
+    /// holding it, or part of it, would not see the change, or would see it
+    /// half made.
+    fn check_lent_twice(
+        &mut self,
+        name: &str,
+        params: &[crate::ast::Param],
+        args: &[Expr],
+        node: &str,
+    ) {
+        for (index, (param, arg)) in params.iter().zip(args).enumerate() {
+            if param.lent != Lent::Change {
+                continue;
+            }
+            for (other, (other_param, other_arg)) in params.iter().zip(args).enumerate() {
+                let holds = other_param.lent != Lent::No
+                    || is_borrow_type(&other_param.ty)
+                    || self.moves_into_type(&other_param.ty);
+                // Two that are both lent to be changed are reported once.
+                if other == index || !holds || (other_param.lent == Lent::Change && other < index) {
+                    continue;
+                }
+                let (Some(root), Some(other_root)) = (root_var(arg), root_var(other_arg)) else {
+                    continue;
+                };
+                let apart = match (move_path(arg), move_path(other_arg)) {
+                    (Some((_, path)), Some((_, other_path))) => {
+                        !path_is_prefix(&path, &other_path) && !path_is_prefix(&other_path, &path)
+                    }
+                    _ => false,
+                };
+                if root != other_root || apart {
+                    continue;
+                }
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "mutable_borrow_alias",
+                        node,
+                        format!(
+                            "'{name}' is lent `{}` to change as '{}', and `{}` as '{}' at the same time",
+                            crate::format::format_expr(arg),
+                            param.name,
+                            crate::format::format_expr(other_arg),
+                            other_param.name
+                        ),
+                    )
+                    .suggest("avoid_aliasing_mutable_argument"),
+                );
+            }
         }
     }
 
@@ -6777,9 +7118,21 @@ impl<'a> Checker<'a> {
     }
 
     fn push_use_after_move(&mut self, node: &str, label: String, expected: Type, found: &str) {
+        // What moved it took it by value; say how it could have been lent.
+        let lend = match &expected {
+            Type::Generic { name, args } if name == "Vec" && args.len() == 1 => format!(
+                "; to keep it, lend it to a `&[{}]` parameter, or pass a `.clone()`",
+                args[0].to_human()
+            ),
+            Type::Named(_) | Type::Generic { .. } => format!(
+                "; to keep it, lend it to a `&{}` parameter, or pass a `.clone()`",
+                expected.to_human()
+            ),
+            _ => "; to keep it, pass a `.clone()`".to_string(),
+        };
         self.push_use_after_move_with_message(
             node,
-            format!("value '{label}' is used after it was moved"),
+            format!("value '{label}' is used after it was moved{lend}"),
             expected,
             found,
         );
@@ -7129,7 +7482,7 @@ impl<'a> Checker<'a> {
         // what they change: `push` and `pop` a `Vec`, the others a `Map`.
         let wanted = match name {
             "push" | "pop" => "Vec",
-            "map_set" | "map_remove" => "Map",
+            "map_set" => "Map",
             _ => return false,
         };
         let fits = found == Type::Unknown
@@ -7154,6 +7507,9 @@ impl<'a> Checker<'a> {
     /// the name another language uses for something here, or the nearest name
     /// this call could have reached.
     fn did_you_mean(&self, name: &str, receiver: Option<&Type>) -> String {
+        if let Some(module) = crate::stdlib::std_module_with(name) {
+            return format!("; it is in `{module}`: add `import {module}` at the top");
+        }
         let kind = receiver.map(receiver_kind).unwrap_or("call");
         if let Some(here) = crate::suggest::foreign_name(name, kind) {
             return format!("; did you mean {here}?");
@@ -7352,6 +7708,23 @@ impl<'a> Checker<'a> {
             let (base, element) = match place {
                 Expr::Field { base, .. } => (base.as_ref(), false),
                 Expr::Index { base, .. } => (base.as_ref(), true),
+                Expr::Var(name) => {
+                    if locals.lent.get(name) == Some(&Lent::Read) {
+                        let ty = locals.get(name).map(Type::to_human).unwrap_or_default();
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "immutable_write",
+                                node,
+                                format!(
+                                    "`{}` cannot change: '{name}' is lent to read, as `{name}: &{ty}`; to change it here, take it as `{name}: &mut {ty}`",
+                                    crate::format::format_expr(target)
+                                ),
+                            )
+                            .suggest("change_parameter_to_mutable_reference"),
+                        );
+                    }
+                    return;
+                }
                 _ => return,
             };
             // Typed again only to judge the place; the assignment has already
@@ -7858,6 +8231,54 @@ fn builtin_variants(ty: &Type) -> Option<BuiltinVariants> {
 
 /// Whether an expression names a place: a variable, a field of a place, or an
 /// element of a place.
+/// A `&T` written where a type is, by how it was written: the type parser
+/// reads the `&` as part of a name.
+fn names_a_reference(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Named(name) if name.starts_with('&') => Some(name.clone()),
+        Type::Generic { name, .. } if name.starts_with('&') => Some(ty.to_human()),
+        Type::Generic { args, .. } => args.iter().find_map(names_a_reference),
+        Type::Array { elem, .. } | Type::Slice { elem, .. } | Type::Pointer { elem, .. } => {
+            names_a_reference(elem)
+        }
+        _ => None,
+    }
+}
+
+fn collect_let_types(body: &[Stmt], out: &mut Vec<(String, Type)>) {
+    for stmt in body {
+        match stmt {
+            Stmt::Let {
+                name, ty: Some(ty), ..
+            } => out.push((format!("'{name}'"), ty.clone())),
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_let_types(then_body, out);
+                collect_let_types(else_body, out);
+            }
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+                collect_let_types(body, out);
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    collect_let_types(&arm.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether two parameter lists lend alike.
+fn same_lending(left: &[crate::ast::Param], right: &[crate::ast::Param]) -> bool {
+    left.iter()
+        .map(|param| param.lent)
+        .eq(right.iter().map(|param| param.lent))
+}
+
 fn is_place_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Var(name) => !name.contains("::"),
@@ -8745,8 +9166,6 @@ fn builtin_call_type(name: &str) -> Option<Type> {
             args: vec![Type::Unknown, Type::Unknown],
         }),
         "map_set" => Some(Type::Void),
-        "map_get" | "map_remove" => Some(Type::Unknown),
-        "map_has" => Some(Type::Bool),
         "is_some" | "is_none" | "is_ok" | "is_err" => Some(Type::Bool),
         "aligned" | "crypto_verify" => Some(Type::Bool),
         "core_fs_scope_read"
@@ -8785,23 +9204,10 @@ fn builtin_call_type(name: &str) -> Option<Type> {
         | "core_runtime_serialize_text_len"
         | "core_stream_count_bytes"
         | "core_runtime_stream_count_bytes" => Some(Type::Primitive("usize".to_string())),
-        "read_file" | "file_read" | "io_read" | "http_get" | "net_recv" | "network_read"
-        | "tcp_read" | "crypto_sign" | "crypto_hash" => Some(Type::Unknown),
-        "write_file" | "file_write" | "io_write" | "http_post" | "net_send" | "network_write"
-        | "tcp_write" | "free" => Some(Type::Void),
-        "alloc" | "alloc_buffer" | "realloc" => Some(Type::Pointer {
-            mutable: true,
-            elem: Box::new(Type::Primitive("u8".to_string())),
+        _ => crate::builtins::typed_call(name).map(|(_, ty)| Type::Generic {
+            name: "Result".to_string(),
+            args: vec![ty, Type::Primitive("str".to_string())],
         }),
-        _ if name.starts_with("alloc_")
-            || name.starts_with("network_")
-            || name.starts_with("net_")
-            || name.starts_with("crypto_")
-            || name.starts_with("simd_") =>
-        {
-            Some(Type::Unknown)
-        }
-        _ => None,
     }
 }
 

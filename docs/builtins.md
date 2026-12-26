@@ -104,10 +104,35 @@ operators is.
 | --- | --- |
 | `time_now_ms() -> i64 effects [clock.read]` | Milliseconds since the Unix epoch. A plain run's clock counts from 0, one per read, so a run repeats; `--live` reads the real one. |
 | `time_monotonic_ns() -> i64 effects [clock.read]` | Nanoseconds since the run started, on a clock that only moves forward, for measuring how long something takes. Counts like `time_now_ms` in a plain run. |
+| `time_format(ms: i64, layout: str) -> str` | An instant, in milliseconds since 1970 UTC, as text: `%Y-%m-%d %H:%M:%S` and `%L` milliseconds, `%a %A` weekday, `%b %B` month, `%j` day of the year, `%s` seconds since 1970, `%%`. |
+| `time_parse(text: str, layout: str) -> Option[i64]` | The instant a text names, read by the same layout, in UTC; `None` if it does not fit or is no real date. |
+| `time_sleep_ms(ms: i64) -> void effects [clock.read]` | Waits. A plain run does not: its clock moves on by `ms`. |
 | `env_get(name: str) -> Option[str] effects [env.read]` | The environment variable `name`, or `None` if it is unset. Only a `--live` run reads one, and only one it was granted, `--grant-env NAME`; any other traps. |
 | `random_int(low: i64, high: i64) -> i64 effects [random]` | A number from `low` up to, not including, `high`. The generator starts at seed 0, or the run's `--seed N`, so a run repeats. |
 | `random_float() -> f64 effects [random]` | A number from 0 up to, not including, 1. |
 | `random_seed(seed: i64) -> void effects [random]` | Restarts the generator at `seed`. |
+
+### Files
+
+| Built-in | What it does |
+| --- | --- |
+| `read_file(path: str) -> Result[str, str] effects [fs.read]` | A file's text, or why it cannot be read, as `notes.txt: not found`. A run reaches files only when it is given them, `--allow fs.read` or `--allow fs.read:data`; without that the call stops it. |
+| `read_bytes(path: str) -> Result[Vec[u8], str] effects [fs.read, alloc]` | A file's bytes, or why it cannot be read. |
+| `write_file(path: str, text: str) -> Result[void, str] effects [fs.write]` | Writes a file, in place of what it held. Needs `--allow fs.write`. |
+| `write_bytes(path: str, bytes: &[u8]) -> Result[void, str] effects [fs.write]` | Writes a file's bytes, in place of what it held. |
+| `append_file(path: str, text: str) -> Result[void, str] effects [fs.write]` | Adds text at the end of a file, made if it is not there. |
+| `list_dir(path: str) -> Result[Vec[str], str] effects [fs.read, alloc]` | The names in a folder, sorted. |
+| `file_exists(path: str) -> bool effects [fs.read]` | Whether there is a file at `path`. |
+| `dir_exists(path: str) -> bool effects [fs.read]` | Whether there is a folder at `path`. |
+| `make_dir(path: str) -> Result[void, str] effects [fs.write]` | Makes a folder, and those above it. One that is there already is no error. |
+| `remove_file(path: str) -> Result[void, str] effects [fs.write]` | Removes a file; never a folder. |
+
+### HTTP and programs
+
+| Built-in | What it does |
+| --- | --- |
+| `http_exchange(method: str, url: str, headers: Map[str, str], body: str) -> Result[Vec[str], str] effects [network.http, alloc]` | What `import std.http` is made of; use its `http_get`, `http_post_json`, and `http_request`. One request and its response, `[status, body, name, value, ...]`, following redirects. Needs `--allow net:HOST` for every host it reaches. |
+| `program_exchange(program: str, arguments: Vec[str], input: str) -> Result[Vec[str], str] effects [process.run, alloc]` | What `import std.process` is made of; use its `run_program`. Runs a program to its end: `[exit status, output, error output]`. No shell reads the arguments. Needs `--allow run:PROGRAM`; the program is given no environment variable that this run was not. |
 
 ### Numbers
 
@@ -119,6 +144,25 @@ operators is.
 | `clamp[T: Ord](value: T, low: T, high: T) -> T` | `value` kept between `low` and `high`. Traps if `low` is above `high`. |
 | `sqrt(value: f64) -> f64` | The square root. Traps on a negative number. |
 | `pow(base: f64, exponent: f64) -> f64` | `base` raised to `exponent`. Traps if the result is not a number. |
+| `pi() -> f64` | The ratio of a circle's circumference to its diameter, 3.141592653589793. |
+| `sin(radians: f64) -> f64` | The sine of an angle in radians. |
+| `cos(radians: f64) -> f64` | The cosine of an angle in radians. |
+| `tan(radians: f64) -> f64` | The tangent of an angle in radians. |
+| `asin(value: f64) -> f64` | The angle whose sine is `value`, from -pi/2 to pi/2. Traps outside -1 to 1. |
+| `acos(value: f64) -> f64` | The angle whose cosine is `value`, from 0 to pi. Traps outside -1 to 1. |
+| `atan(value: f64) -> f64` | The angle whose tangent is `value`, from -pi/2 to pi/2. |
+| `atan2(y: f64, x: f64) -> f64` | The angle of the point (`x`, `y`) from the x axis, from -pi to pi, in the right quadrant. `y` comes first. |
+| `sinh(value: f64) -> f64` | The hyperbolic sine. |
+| `cosh(value: f64) -> f64` | The hyperbolic cosine. |
+| `tanh(value: f64) -> f64` | The hyperbolic tangent. |
+| `to_radians(degrees: f64) -> f64` | Degrees as radians. |
+| `to_degrees(radians: f64) -> f64` | Radians as degrees. |
+| `exp(value: f64) -> f64` | e raised to `value`; `exp(1.0)` is e. |
+| `log(value: f64) -> f64` | The natural logarithm, in base e. Traps on zero or a negative number. |
+| `log2(value: f64) -> f64` | The logarithm in base 2. Traps on zero or a negative number. |
+| `log10(value: f64) -> f64` | The logarithm in base 10. Traps on zero or a negative number. |
+| `cbrt(value: f64) -> f64` | The cube root, of a negative number too. |
+| `hypot(a: f64, b: f64) -> f64` | The length of the hypotenuse, `sqrt(a*a + b*b)` without overflow on the way. |
 | `floor(value: f64) -> f64` | The nearest whole number at or below `value`. |
 | `ceil(value: f64) -> f64` | The nearest whole number at or above `value`. |
 | `round(value: f64) -> f64` | The nearest whole number, halves away from zero. |
@@ -146,6 +190,11 @@ operators is.
 | `str_code_point(text: str) -> Option[u32]` | The code point of the first character, or `None` for an empty string. |
 | `str_from_code_point(code: u32) -> Option[str]` | The one-character string for a code point, or `None` if it names no character. |
 | `str_from_bytes(bytes: &[u8]) -> Option[str]` | Text from UTF-8 bytes, or `None` if they are not UTF-8. |
+| `str_matches(text: str, pattern: str) -> bool` | Whether a regular expression matches anywhere in the text; `^` and `$` hold it to the ends. Write a backslash twice: `\\d+`. Takes time in proportion to the text, whatever the pattern. |
+| `str_match_first(text: str, pattern: str) -> Option[str]` | The first match. |
+| `str_match_all(text: str, pattern: str) -> Vec[str] effects [alloc]` | Every match, in order. |
+| `str_match_groups(text: str, pattern: str) -> Option[Vec[str]] effects [alloc]` | The first match and then each `( )` group in it, empty for one that took no part. |
+| `str_match_replace(text: str, pattern: str, with: str) -> str` | The text with every match replaced; in `with`, `$1` is a group, `$0` the match, `$$` a dollar sign. |
 
 ### Lists
 
@@ -182,6 +231,9 @@ operators is.
 | `map_of[K, V](keys: Vec[K], values: Vec[V]) -> Map[K, V] effects [alloc]` | A map from each key to the value at its position, as the literal `{k: v, ...}` writes it; a key given again takes the later value. Traps if the lists differ in length. |
 | `map_keys[K, V](map: Map[K, V]) -> Vec[K] effects [alloc]` | The keys, in the order they were first set. |
 | `map_values[K, V](map: Map[K, V]) -> Vec[V] effects [alloc]` | The values, in the order their keys were first set. |
+| `map_get[K, V](map: Map[K, V], key: K) -> Option[V]` | The value for `key`, or `None` if it has none. |
+| `map_has[K, V](map: Map[K, V], key: K) -> bool` | Whether the map has an entry for `key`. |
+| `map_remove[K, V](map: Map[K, V], key: K) -> Option[V]` | Takes the entry for `key` out, and gives its value back, or `None` if there was none. |
 | `map_is_empty[K, V](map: Map[K, V]) -> bool` | Whether the map has no entries. |
 | `map_get_or[K, V](map: Map[K, V], key: K, fallback: V) -> V` | The value for `key`, or `fallback` if it has none. |
 | `map_clear[K, V](map: Map[K, V]) -> void` | Removes every entry. |
@@ -191,6 +243,14 @@ operators is.
 | Built-in | What it does |
 | --- | --- |
 | `to_json[T](value: T) -> str` | The value as compact JSON: a struct an object with its fields in declared order, a list an array, a map with text keys an object, `None` null and `Some(x)` x, `Ok(x)` `{"ok":x}` and `Err(e)` `{"err":e}`, an enum variant its name or `{"Name":x}`. Traps on a value JSON cannot hold: a function, a float that is not finite, a map with other keys. |
+| `from_json[T](text: str) -> Result[T, str]` | JSON as a `T`, written with the type, `from_json[User](text)`: what `to_json` writes, read back. An unknown field is passed over, a missing one is `None` if the field is an `Option`. An `Err` says where: `items[2].price: expected a number, found "x"`. |
+| `json_get(text: str, path: str) -> Option[str]` | What stands at a path in JSON text, `user.roles[0].name`, for picking out one thing: text as itself, anything else as JSON. |
+
+### Notebook media
+
+| Built-in | What it does |
+| --- | --- |
+| `show_media(title: str, mime: str, bytes: &[u8]) -> void` | Shows a file's bytes in a notebook as what `mime` names: a picture (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`, `image/svg+xml`), sound (`audio/wav`, `audio/mpeg`, `audio/ogg`), video (`video/mp4`, `video/webm`), a 3D model to turn (`model/stl`, `model/obj`, `model/gltf-binary`), a document (`application/pdf`, `text/csv`, `text/tab-separated-values`, `application/json`, `text/plain`, `text/x-latex`, and Word, Excel, and PowerPoint by their full types), a graph of nodes and edges (`application/vnd.forgentex.graph+json`), or a page (`text/html`). Traps on another type, on bytes that are not of the type, and past 8 MB. `str_bytes(text)` gives the bytes of SVG, OBJ, or HTML written as text. |
 
 ### Option and Result
 
@@ -211,11 +271,6 @@ operators is.
 | --- | --- |
 | `assert(condition: bool, message: str) -> void` | Traps with `message` when `condition` is false. |
 | `panic(message: str) -> void` | Stops the program with `message`. |
-
-<!-- builtins:end -->
-
-Console output is an effect, `io.write`, and input is `io.read`; see
-[running a program](programs.md) for where they go.
 
 ## Built-ins typed by hand
 
@@ -288,9 +343,6 @@ To show values in text, a [format string](grammar_human_fgx.md),
 | `pop(list)` | `Option[T]` | Removes the last element. |
 | `map_new()` | `Map[K, V]` | |
 | `map_set(map, key, value)` | `void` | Inserts or replaces; changes the map. |
-| `map_get(map, key)` | `Option[V]` | |
-| `map_has(map, key)` | `bool` | |
-| `map_remove(map, key)` | `Option[V]` | Changes the map. |
 
 ### Lists and functions
 

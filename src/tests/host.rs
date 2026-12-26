@@ -93,22 +93,17 @@ fn a_plain_run_reads_no_environment_and_says_how_to_grant_one() {
     assert!(crate::typecheck::check(&program).is_empty());
     let error = run_entry_json(&program, "home", "{\"args\": {}}").unwrap_err();
     assert!(error.contains("env_not_granted"), "{error}");
-    assert!(
-        error.contains("run with `--live --grant-env HOME`"),
-        "{error}"
-    );
+    assert!(error.contains("add `--allow env:HOME`"), "{error}");
 }
 
 #[test]
 fn a_live_run_reads_only_what_it_was_granted() {
     use crate::interp::host::Host;
-    let host = Host::live(vec!["PATH".to_string()]);
+    let host = Host::live(vec!["PATH".to_string()], Vec::new());
     assert!(host.env_get("PATH").unwrap().is_some());
     let refused = host.env_get("HOME").unwrap_err();
     assert!(
-        refused.contains(
-            "environment variable 'HOME' is not granted; run with `--live --grant-env HOME`"
-        ),
+        refused.contains("environment variable 'HOME' is not granted; add `--allow env:HOME`"),
         "{refused}"
     );
     // A live clock is the real one: well past the epoch.

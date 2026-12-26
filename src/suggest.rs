@@ -148,6 +148,18 @@ const FOREIGN: &[(&str, &str, &str)] = &[
     ("toString", "", "`to_str`"),
     ("to_string", "", "`to_str`"),
     // Plain calls.
+    ("tg", "", "`tan`"),
+    ("ctg", "", "`1.0 / tan(x)`"),
+    ("cot", "", "`1.0 / tan(x)`"),
+    ("arcsin", "", "`asin`"),
+    ("arccos", "", "`acos`"),
+    ("arctan", "", "`atan`"),
+    ("arctg", "", "`atan`"),
+    ("arctan2", "", "`atan2`"),
+    ("lg", "", "`log10`"),
+    ("PI", "", "`pi()`"),
+    ("radians", "", "`to_radians`"),
+    ("degrees", "", "`to_degrees`"),
     (
         "int",
         "call",

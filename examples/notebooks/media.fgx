@@ -1,0 +1,122 @@
+cell intro markdown:
+    # Pictures, sound, and shapes
+
+    `show_media(title, mime, bytes)` shows a file's bytes as what its type
+    names. The bytes can come from a section of this file or be computed by
+    the cell. Here is a falling star, five ways.
+
+
+data star svg:
+    content:
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 200" width="480" height="200">
+          <defs><linearGradient id="t"><stop offset="0" stop-color="#ffb347" stop-opacity="0"/><stop offset="1" stop-color="#ffd27f"/></linearGradient></defs>
+          <rect width="480" height="200" fill="#0b1026"/>
+          <circle cx="60" cy="50" r="1.5" fill="#fff"/><circle cx="420" cy="40" r="1.2" fill="#fff"/><circle cx="250" cy="28" r="1" fill="#fff"/><circle cx="130" cy="150" r="1.2" fill="#fff"/>
+          <path d="M70 34 L340 128 L332 144 Z" fill="url(#t)"/>
+          <path d="M352 112 l7 17 18 1 -14 12 5 18 -16 -10 -16 10 5 -18 -14 -12 18 -1z" fill="#fff3d6"/>
+        </svg>
+
+
+data sky html:
+    content:
+        <style>body{margin:0;background:#0b1026;color:#fff;font:14px sans-serif}canvas{display:block;width:100%;height:180px}p{margin:8px}</style>
+        <canvas id="c" width="640" height="180"></canvas><p>Click the sky for another star.</p>
+        <script>
+        const c = document.getElementById("c"), g = c.getContext("2d"), stars = [[80, 20]];
+        c.onclick = (e) => stars.push([e.offsetX * 640 / c.clientWidth, e.offsetY]);
+        const draw = () => {
+          g.fillStyle = "rgba(11,16,38,.18)"; g.fillRect(0, 0, 640, 180); g.fillStyle = "#ffd27f";
+          for (const s of stars) { g.beginPath(); g.arc(s[0], s[1], 3, 0, 7); g.fill(); s[0] += 3; s[1] += 1; if (s[0] > 640 || s[1] > 180) { s[0] = Math.random() * 400; s[1] = 0; } }
+          requestAnimationFrame(draw);
+        };
+        draw();
+        </script>
+
+
+# A number as `count` bytes, the lowest first, as WAV and BMP headers want it.
+fn low_bytes(value: i64, count: i64) -> Vec[u8] effects [alloc]:
+    let bytes: Vec[u8] = []
+    let rest: i64 = value
+    for i: i64 in 0 .. count:
+        push(bytes, u8(rest % 256))
+        rest = rest / 256
+    return bytes
+
+
+# A mono WAV of 8-bit samples.
+fn wav(samples: Vec[u8], rate: i64) -> Vec[u8] effects [alloc]:
+    let size: i64 = i64(samples.len)
+    let file: Vec[u8] = str_bytes("RIFF")
+    file.extend(low_bytes(36 + size, 4))
+    file.extend(str_bytes("WAVEfmt "))
+    file.extend(low_bytes(16, 4))
+    file.extend(low_bytes(1, 2))
+    file.extend(low_bytes(1, 2))
+    file.extend(low_bytes(rate, 4))
+    file.extend(low_bytes(rate, 4))
+    file.extend(low_bytes(1, 2))
+    file.extend(low_bytes(8, 2))
+    file.extend(str_bytes("data"))
+    file.extend(low_bytes(size, 4))
+    file.extend(samples)
+    return file
+
+
+cell picture effects [alloc]:
+    show_media("A falling star", "image/svg+xml", section_bytes("@data.star"))
+
+
+cell sound effects [alloc]:
+    let rate: i64 = 8000
+    let samples: Vec[u8] = []
+    let phase: f64 = 0.0
+    for i: i64 in 0 .. 9600:
+        let t: f64 = f64(i) / f64(rate)
+        # The pitch falls as the star does, and the sound fades.
+        phase += 2.0 * pi() * (1400.0 - 700.0 * t) / f64(rate)
+        push(samples, u8(i64(128.0 + 100.0 * exp(-2.5 * t) * sin(phase))))
+    show_media("How it falls", "audio/wav", wav(samples, rate))
+
+
+cell shape effects [alloc]:
+    let model: Vec[str] = ["v 0 0 0.35", "v 0 0 -0.35"]
+    for i: i64 in 0 .. 10:
+        let angle: f64 = pi() / 2.0 + f64(i) * pi() / 5.0
+        let reach: f64 = 0.45
+        if i % 2 == 0:
+            reach = 1.0
+        push(model, f"v {reach * cos(angle):.4} {reach * sin(angle):.4} 0")
+    for i: i64 in 0 .. 10:
+        let here: i64 = i + 3
+        let next: i64 = (i + 1) % 10 + 3
+        push(model, f"f 1 {here} {next}")
+        push(model, f"f 2 {next} {here}")
+    show_media("The star, to turn", "model/obj", str_bytes(model.join("\n")))
+
+
+cell pixels effects [alloc]:
+    let width: i64 = 96
+    let height: i64 = 48
+    let size: i64 = width * height * 3
+    let file: Vec[u8] = str_bytes("BM")
+    file.extend(low_bytes(54 + size, 4))
+    file.extend(low_bytes(0, 4))
+    file.extend(low_bytes(54, 4))
+    file.extend(low_bytes(40, 4))
+    file.extend(low_bytes(width, 4))
+    file.extend(low_bytes(height, 4))
+    file.extend(low_bytes(1, 2))
+    file.extend(low_bytes(24, 2))
+    file.extend(low_bytes(0, 24))
+    for y: i64 in 0 .. height:
+        for x: i64 in 0 .. width:
+            let far: f64 = hypot(f64(x) - 70.0, f64(y) - 16.0)
+            let glow: f64 = exp(-far / 9.0)
+            push(file, u8(i64(38.0 + 150.0 * glow)))
+            push(file, u8(i64(16.0 + 220.0 * glow)))
+            push(file, u8(i64(11.0 + 244.0 * glow)))
+    show_media("Its glow, computed", "image/bmp", file)
+
+
+cell page effects [alloc]:
+    show_media("A sky to click", "text/html", section_bytes("@data.sky"))

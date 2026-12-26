@@ -417,3 +417,11 @@ fn payload_enum_c_compiles_under_a_host_compiler() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_variant_with_two_values_is_refused_where_it_is_declared() {
+    let error = parse_human("enum Shape:\n    Rect(f64, f64)\n").unwrap_err();
+    assert!(error.contains("a variant holds one value"), "{error}");
+    parse_human("enum Shape:\n    Named(Map[str, f64])\n")
+        .expect("one value, with a comma in its type");
+}

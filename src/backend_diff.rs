@@ -260,17 +260,13 @@ fn harness_source(
             format!(
                 "parameter '{}' has type {} which the harness cannot construct",
                 param.name,
-                param.ty.to_agent()
+                param.agent_type()
             )
         })?;
         match shape {
             Argument::Scalar(scalar) => {
                 let literal = scalar.literal(value).map_err(|err| {
-                    format!(
-                        "parameter '{}' ({}): {err}",
-                        param.name,
-                        param.ty.to_agent()
-                    )
+                    format!("parameter '{}' ({}): {err}", param.name, param.agent_type())
                 })?;
                 body.push_str(&format!(
                     "    {} arg{index} = ({}){literal};\n",

@@ -147,6 +147,7 @@ fn average_symbol_tokens(program: &Program) -> usize {
             let single = Program {
                 items: vec![Item::Function((*f).clone())],
                 elide: Default::default(),
+                header: Default::default(),
             };
             estimate(&format_human(&single))
         })

@@ -374,6 +374,7 @@ fn required_effect_permissions(
     for function in analyze_effects(&Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }) {
         for effect in function
             .declared

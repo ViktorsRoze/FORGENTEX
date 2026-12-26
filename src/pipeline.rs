@@ -4689,7 +4689,8 @@ mod reviewed_buffer_tests {
         assert!(value_matches_type(
             &Program {
                 items: Vec::new(),
-                elide: Default::default()
+                elide: Default::default(),
+                header: Default::default()
             },
             &value,
             &ty
@@ -4710,7 +4711,8 @@ mod reviewed_buffer_tests {
         assert!(!value_matches_type(
             &Program {
                 items: Vec::new(),
-                elide: Default::default()
+                elide: Default::default(),
+                header: Default::default()
             },
             &out_of_range,
             &u16_vector
@@ -4722,7 +4724,8 @@ mod reviewed_buffer_tests {
         assert!(!value_matches_type(
             &Program {
                 items: Vec::new(),
-                elide: Default::default()
+                elide: Default::default(),
+                header: Default::default()
             },
             &negative_unsigned,
             &u64_vector
@@ -4782,7 +4785,8 @@ mod reviewed_buffer_tests {
             assert!(!value_matches_type(
                 &Program {
                     items: Vec::new(),
-                    elide: Default::default()
+                    elide: Default::default(),
+                    header: Default::default()
                 },
                 &value,
                 &f32_vector
@@ -4794,7 +4798,8 @@ mod reviewed_buffer_tests {
         assert!(!value_matches_type(
             &Program {
                 items: Vec::new(),
-                elide: Default::default()
+                elide: Default::default(),
+                header: Default::default()
             },
             &not_exact_at_f32_width,
             &f32_vector

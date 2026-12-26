@@ -1,0 +1,39 @@
+import config
+import weather
+
+struct Row:
+    city: str
+    temperature: str
+    wind: str
+    cold: bool
+
+
+fn row_for(city: str, reading: &Reading, warn_below: f64) -> Row:
+    return Row(city: city, temperature: f"{reading.temperature_2m:.1}", wind: f"{reading.wind_speed_10m:.1}", cold: reading.temperature_2m < warn_below)
+
+
+fn table(rows: &[Row]) -> str effects [alloc]:
+    let lines: Vec[str] = ["| City | °C | Wind, km/h | |", "| --- | ---: | ---: | --- |"]
+    for row in rows:
+        let mark: str = "cold" if row.cold else ""
+        push(lines, f"| {row.city} | {row.temperature} | {row.wind} | {mark} |")
+    return lines.join("\n")
+
+
+fn main(config_path: str, report_path: str) -> Result[i32, str] effects [fs.read, fs.write, network.http, clock.read, io.write, alloc]:
+    let config: Config = load_config(config_path)?
+    let rows: Vec[Row] = []
+    let failures: Vec[str] = []
+    for city in config.cities:
+        match fetch_reading(config.service, city.latitude, city.longitude):
+            case Ok(reading):
+                push(rows, row_for(city.name, reading, config.warn_below))
+            case Err(why):
+                push(failures, f"- {city.name}: {why}")
+    let when: str = time_format(time_now_ms(), "%A %d %B %Y, %H:%M UTC")
+    let report: str = f"# Weather\n\n{when}\n\n{table(rows)}\n"
+    if failures.len > 0:
+        report = f"{report}\n## Not reached\n\n{failures.join("\n")}\n"
+    write_file(report_path, report)?
+    println(f"{rows.len} of {config.cities.len} cities, in {report_path}")
+    return Ok(1 if failures.len > 0 else 0)

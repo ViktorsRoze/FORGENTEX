@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
@@ -8,6 +8,20 @@ pub struct Program {
     /// out, so the canonical form, which leaves this out, is the explicit
     /// one. See `elide.rs`.
     pub elide: Elisions,
+    /// What the file says about itself as a module: its name, what it
+    /// imports, and what it exports. Not an item, and not in the canonical
+    /// form; the formatter writes it back, and `imports.rs` follows it.
+    pub header: ModuleHeader,
+}
+
+/// A file's `module`, `import`, and `pub` lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleHeader {
+    pub module: Option<String>,
+    /// The modules imported, in the order written.
+    pub imports: Vec<String>,
+    /// The items marked `pub` or `export`, by id, with the word used.
+    pub exported: BTreeMap<String, String>,
 }
 
 /// The elisions a file declares at its top. Each kind has one rule for what
@@ -442,6 +456,76 @@ pub struct TypeParamBound {
 pub struct Param {
     pub name: String,
     pub ty: Type,
+    /// How the caller's value is taken: given, or lent for the call.
+    pub lent: Lent,
+}
+
+/// How a parameter takes its argument. `order: Order` is given the value;
+/// `order: &Order` is lent it to read, and `order: &mut Order` to change where
+/// it is, and the caller keeps it. Lending belongs to the parameter and not
+/// to the type, so a reference cannot be stored or outlive the call. (A list
+/// slice, `&[T]`, is a type of its own.)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lent {
+    #[default]
+    No,
+    Read,
+    Change,
+}
+
+impl Param {
+    pub fn new(name: impl Into<String>, ty: Type) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            lent: Lent::No,
+        }
+    }
+
+    /// A parameter from its type as written, `&Order` or `&mut Order` too.
+    pub fn parse(name: &str, ty: &str) -> Self {
+        let written = ty.trim();
+        let (lent, rest) = match written.strip_prefix('&') {
+            Some(rest) => match rest.trim_start().strip_prefix("mut ") {
+                Some(rest) => (Lent::Change, rest.trim_start()),
+                None => (Lent::Read, rest.trim_start()),
+            },
+            None => (Lent::No, written),
+        };
+        // `&[T]`, `&mut [T]`, and `&mut str` are types, with or without the
+        // space, which the agent view leaves out.
+        let compact = written.replace(' ', "");
+        let is_type = ["&[", "&mut["]
+            .iter()
+            .any(|start| compact.starts_with(start))
+            || matches!(compact.as_str(), "&mutstr" | "&mutString");
+        if lent == Lent::No || is_type {
+            return Self::new(name, Type::parse(written));
+        }
+        Self {
+            name: name.to_string(),
+            ty: Type::parse(rest),
+            lent,
+        }
+    }
+
+    fn lending(&self) -> &'static str {
+        match self.lent {
+            Lent::No => "",
+            Lent::Read => "&",
+            Lent::Change => "&mut ",
+        }
+    }
+
+    /// The parameter's type as written in a `.fgx` file.
+    pub fn human_type(&self) -> String {
+        format!("{}{}", self.lending(), self.ty.to_human())
+    }
+
+    /// The parameter's type as written in a `.fgai` file.
+    pub fn agent_type(&self) -> String {
+        format!("{}{}", self.lending(), self.ty.to_agent())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1010,6 +1094,7 @@ impl Program {
         Self {
             items: Vec::new(),
             elide: Elisions::default(),
+            header: ModuleHeader::default(),
         }
     }
 
@@ -1863,7 +1948,7 @@ fn item_to_json(item: &Item, indent: usize) -> String {
                 out.push_str(&format!(
                     "{{\"name\":\"{}\",\"type\":\"{}\"}}",
                     escape(&param.name),
-                    escape(&param.ty.to_agent())
+                    escape(&param.agent_type())
                 ));
             }
             out.push_str(&format!(
@@ -2044,7 +2129,7 @@ fn trait_to_canonical_json(out: &mut String, decl: &TraitDecl, indent: usize) {
             let params = method
                 .params
                 .iter()
-                .map(|param| param.ty.to_agent())
+                .map(|param| param.agent_type())
                 .collect::<Vec<_>>()
                 .join(",");
             let mut signature = format!("{}({})->{}", method.name, params, method.ret.to_agent());
@@ -2735,13 +2820,7 @@ fn param_to_canonical_json(
         true,
     );
     push_prop(out, indent + 1, "name", &quoted(&param.name), true);
-    push_prop(
-        out,
-        indent + 1,
-        "type",
-        &quoted(&param.ty.to_agent()),
-        false,
-    );
+    push_prop(out, indent + 1, "type", &quoted(&param.agent_type()), false);
     push_line(out, indent, "}");
 }
 
@@ -3262,7 +3341,7 @@ fn expr_to_canonical_json(out: &mut String, expr: &Expr, id: &str, indent: usize
                     format!(
                         "{{\"name\": {}, \"type\": {}}}",
                         quoted(&param.name),
-                        quoted(&param.ty.to_agent())
+                        quoted(&param.agent_type())
                     )
                 })
                 .collect::<Vec<_>>()
@@ -3615,7 +3694,7 @@ fn expr_to_inline_text(expr: &Expr) -> String {
             "|{}| {}",
             params
                 .iter()
-                .map(|param| format!("{}: {}", param.name, param.ty.to_agent()))
+                .map(|param| format!("{}: {}", param.name, param.agent_type()))
                 .collect::<Vec<_>>()
                 .join(", "),
             expr_to_inline_text(body)

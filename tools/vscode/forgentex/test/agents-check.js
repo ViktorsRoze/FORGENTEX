@@ -197,6 +197,21 @@ async function runOnce(agent, request = "total of all sales") {
     JSON.stringify([signedIn, listed])
   );
 
+  const seen = [
+    ["claude", '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}}'],
+    ["claude", '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x"}}}'],
+    ["claude", '{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.09}}}}'],
+    ["codex", '{"type":"turn.started"}'],
+    ["codex", '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'],
+    ["antigravity", '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"A st"}}'],
+    ["antigravity", "warning: x"]
+  ].map(([id, line]) => JSON.stringify(accounts.parseProgress({ id }, line)));
+  check(
+    seen.join(" ") === '{"text":"Hi"} {"doing":"thinking"} {"limit":0.09} {"doing":"thinking"} {"text":"Done"} {"text":"A st"} null',
+    "what each program says while it works is read: its words, that it thinks, and how much of the limit is used",
+    seen.join(" ")
+  );
+
   // Who a question is for, and what a plan may say.
   const askedOf = (text) => {
     const ask = team.parseAsk(text);
@@ -324,7 +339,8 @@ async function runOnce(agent, request = "total of all sales") {
   const sourceOf = (value, kind, name) =>
     kind === 1 ? `cell ${name} markdown:\n${value.split("\n").map((line) => (line ? `    ${line}` : "")).join("\n")}` : value;
   const humanSource = async (notebook, at, extra) => {
-    const parts = cells.map((cell) => sourceOf(cell.value, cell.kind, cell.metadata.name));
+    at -= cells.slice(0, at).filter((cell) => cell.metadata.forgentexBoard).length;
+    const parts = cells.filter((cell) => !cell.metadata.forgentexBoard).map((cell) => sourceOf(cell.value, cell.kind, cell.metadata.name));
     if (extra !== undefined) {
       parts.splice(at, 0, extra);
     }
@@ -338,6 +354,17 @@ async function runOnce(agent, request = "total of all sales") {
     addCell(3, "cell last effects []:\n    let shown: i64 = 1", 2);
   };
   resetNotebook();
+  let fromBoard = null;
+  let notice = null;
+  let withBoard = false;
+  const boardShown = [];
+  let boardStop = null;
+  let boardEnded = null;
+  const startBoard = () => {
+    boardShown.length = 0;
+    boardEnded = null;
+    return { show: (board) => boardShown.push(board), end: (ok) => { boardEnded = ok; }, onStop: (stop) => { boardStop = stop; } };
+  };
   const config = {};
   const stored = {};
   let warning = null;
@@ -365,7 +392,18 @@ async function runOnce(agent, request = "total of all sales") {
         Object.assign(this, { kind, value, languageId });
       }
     },
-    NotebookEdit: { insertCells: (index, cells) => ({ index, cells }) },
+    NotebookEdit: { insertCells: (index, cells) => ({ index, cells }), deleteCells: (range) => ({ index: range.start, cells: [], remove: range.end - range.start }) },
+    NotebookRange: class {
+      constructor(start, end) {
+        Object.assign(this, { start, end });
+      }
+    },
+    NotebookCellOutput: class {
+      constructor(items) {
+        this.items = items;
+      }
+    },
+    NotebookCellOutputItem: { text: (data, mime) => ({ data, mime }) },
     WorkspaceEdit: class {
       set(uri, edits) {
         this.uri = uri;
@@ -374,6 +412,9 @@ async function runOnce(agent, request = "total of all sales") {
     },
     extensions: { getExtension: () => undefined, onDidChange: () => ({ dispose: () => {} }) },
     env: { clipboard: { writeText: async (text) => { clipboard = text; } } },
+    notebooks: {
+      createRendererMessaging: () => ({ onDidReceiveMessage: (handler) => { fromBoard = handler; return { dispose: () => {} }; } })
+    },
     commands: {
       registerCommand: (id, handler) => {
         registered[id] = handler;
@@ -392,14 +433,23 @@ async function runOnce(agent, request = "total of all sales") {
         }
       }),
       applyEdit: async (edit) => {
-        for (const { index, cells: added } of edit.edits) {
-          added.forEach((data, offset) => addCell(index + offset, data.value, data.kind, data.metadata));
+        for (const { index, cells: added, remove } of edit.edits) {
+          cells.splice(index, remove || 0);
+          added.forEach((data, offset) => {
+            addCell(index + offset, data.value, data.kind, data.metadata).outputs = data.outputs;
+          });
         }
         return true;
       },
       openTextDocument: async (options) => options
     },
+    ProgressLocation: { Notification: 15 },
     window: {
+      withProgress: async (options, work) => {
+        notice = { title: options.title, open: true };
+        await work({}, { onCancellationRequested: (cancel) => { notice.cancel = cancel; } });
+        notice.open = false;
+      },
       activeNotebookEditor: { notebook: notebookStub, selections: [{ start: 2, end: 3 }] },
       registerTreeDataProvider: (id, provider) => {
         registered[`tree:${id}`] = provider;
@@ -436,7 +486,7 @@ async function runOnce(agent, request = "total of all sales") {
     { subscriptions: [], globalState: { get: (key) => stored[key], update: async (key, value) => { stored[key] = value; } } },
     vscodeStub,
     runFgx,
-    { humanSource },
+    { humanSource, startBoard: (cell) => (withBoard ? startBoard(cell) : null) },
     {
       findAgents: () => installed,
       accountStatus: async (agent) => ({ signedIn: agent.id !== "codex", plan: agent.id === "claude" ? "pro" : null, expires: null }),
@@ -630,6 +680,121 @@ process.stdin.resume().on("end", () => console.log(JSON.stringify(model === "fab
   registered["forgentex.agents.stop"]({ task: view.tasks[0] });
   await going;
   check(view.tasks[0].status === "stopped" && view.runs[0].status === "stopped" && cells.length === 5, "stopping a task stops the agents working on it", view.tasks[0].status);
+
+  // The board: a cell under the question that shows each agent at work.
+  withBoard = true;
+  installed[1] = member("team", "codex", "Codex", "🌀");
+  resetNotebook();
+  await registered["forgentex.agents.sendCell"](addCell(3, "@team how much was sold?", 1, { name: "question" }));
+  const lastBoard = boardShown[boardShown.length - 1];
+  const working = boardShown.find((board) => board.rows.length === 3 && board.rows.some((row) => row.tone === "active"));
+  check(
+    boardEnded === true && cells[4].metadata.forgentexBoard === true && lastBoard.rows.length === 4 && lastBoard.rows.every((row) => row.tone === "good") &&
+      /^done · /.test(lastBoard.state) && working && working.steps.join() === "Plan,Parts,Answer" && working.step === 1 &&
+      cells[cells.length - 1].value.startsWith("cell last"),
+    "a board under the question shows each agent's part, state, and time while the team works, and how it ended",
+    `${boardEnded} ${JSON.stringify(lastBoard)}`
+  );
+
+  // A picture in an answer is drawn, and kept in the file as data.
+  await registered["forgentex.agents.sendCell"](addCell(3, "@codex draw it", 1, { name: "question_2" }));
+  const boardsNow = cells.filter((cell) => cell.metadata.forgentexBoard).length;
+  const drawing = cells.find((cell) => cell.value.startsWith("data codex_picture svg:"));
+  const written = cells.find((cell) => cell.value.includes("Here it is."));
+  const pixels = drawing && JSON.parse(drawing.outputs[0].items[0].data);
+  check(
+    boardsNow === 1 && drawing && drawing.value.includes('show_media("A \\"red\\" dot", "image/svg+xml", section_bytes("@data.codex_picture"))') &&
+      pixels.mime === "image/svg+xml" && Buffer.from(pixels.base64, "base64").toString().includes('<circle r="4"/>') &&
+      written.value.includes("*Drawn below: ") && written.value.includes("```svg\nsorry\n```") && drawing.index === written.index + 1 && (await notebookChecks()),
+    "a picture in an answer is drawn under it and kept in the file; what is not one stays as text; an old board makes way",
+    `${boardsNow} ${drawing && drawing.value} ${written && written.value}`
+  );
+  const drawnFile = path.join(scratch, "drawn.fgx");
+  fs.writeFileSync(drawnFile, await humanSource());
+  const again = JSON.parse((await runFgx(["notebook", "run", drawnFile, "--json"], scratch)).stdout);
+  const same = again.cells.find((cell) => cell.name === "codex_picture").outputs[0].data;
+  check(same.base64 === pixels.base64 && same.title === pixels.title, "running that cell later shows the very same picture", JSON.stringify(same).slice(0, 200));
+
+  // An agent that needs to know something asks, on the board, and goes on.
+  const parsed = team.parseQuestions('```question\n{"questions": [{"text": " A? ", "options": ["x", 3, ""]}, {"text": ""}, {"text": "B?"}]}\n```');
+  check(
+    JSON.stringify(parsed) === '[{"text":"A?","options":["x"]},{"text":"B?","options":[]}]' &&
+      team.parseQuestions("Here:\n```question\nnot json\n```") === null && team.parseQuestions("An answer.") === null,
+    "questions are read out of a reply, and an answer is not taken for one",
+    JSON.stringify(parsed)
+  );
+  const boardQuestion = async () => {
+    for (;;) {
+      const board = boardShown[boardShown.length - 1];
+      if (board && board.questions && board.questions.length > 0) {
+        return board.questions[0];
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  };
+  installed[1] = member("asks", "codex", "Codex", "🌀");
+  resetNotebook();
+  const asking = registered["forgentex.agents.sendCell"](addCell(3, "@codex how much?", 1, { name: "question" }));
+  const openQuestion = await boardQuestion();
+  const drawnBefore = boardShown.length;
+  view.runs[0].onProgress();
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  const drawnAfter = boardShown.length;
+  fromBoard({ message: { type: "forgentex.answer", id: "other", answers: ["no"] } });
+  fromBoard({ message: { type: "forgentex.answer", id: openQuestion.id, answers: ["Oslo"] } });
+  await asking;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const closed = !notice.open && notice.title.includes("Codex asks: Which city?");
+  const told2 = cells.find((cell) => cell.value.includes("So: Oslo."));
+  check(
+    closed && openQuestion.items.length === 2 && openQuestion.items[0].options.join() === "Riga,Oslo" && drawnBefore === drawnAfter &&
+      view.tasks[0].status === "done" && told2 && told2.value.includes("*You were asked: Which city? You said: Oslo*") && told2.value.includes("Since when? You said: nothing"),
+    "an agent's questions are shown with their options, left alone while they are answered, and the answer is kept with what it led to",
+    `${drawnBefore} ${drawnAfter} ${view.tasks[0].error} ${told2 && told2.value}`
+  );
+  installed[1] = member("team", "codex", "Codex", "🌀");
+  installed[0] = member("asks", "claude", "Claude Code", "✳️");
+  resetNotebook();
+  fs.writeFileSync(log, "");
+  const planningAsk = registered["forgentex.agents.sendCell"](addCell(3, "@team how much?", 1, { name: "question" }));
+  await boardQuestion();
+  notice.cancel();
+  await planningAsk;
+  const decided = fs.readFileSync(log, "utf8").split("\n=====\n").find((prompt) => prompt.includes("Write the final answer"));
+  check(
+    view.tasks[0].status === "done" && decided.includes("The person was asked, and answered:") && decided.includes("decide, and say what you assumed"),
+    "a master may ask before it plans, and is told when the person leaves it to decide",
+    `${view.tasks[0].status} ${view.tasks[0].error}`
+  );
+  installed[0] = member("team", "claude", "Claude Code", "✳️");
+  installed[1] = member("asks", "codex", "Codex", "🌀");
+  resetNotebook();
+  const inView = registered["forgentex.agents.sendCell"](addCell(3, "@codex how much?", 1, { name: "question" }));
+  await boardQuestion();
+  const itsRun = { run: view.runs[0] };
+  const context = tree.getTreeItem(itsRun).contextValue;
+  picks = (items) => items[0];
+  request = "Monday";
+  await registered["forgentex.agents.answer"](itsRun);
+  await inView;
+  check(
+    context === "run.asking" && cells.some((cell) => cell.value.includes("You said: Riga*") && cell.value.includes("You said: Monday*")),
+    "a question can be answered from the Agents view as well",
+    context
+  );
+  installed[1] = member("team", "codex", "Codex", "🌀");
+
+  // Stopping the board's cell stops the agents.
+  installed[1] = member("slow", "codex", "Codex", "🌀");
+  resetNotebook();
+  const slow = registered["forgentex.agents.sendCell"](addCell(3, "@codex go", 1, { name: "question" }));
+  while (!view.runs[0].child || view.runs[0].request !== "go") {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  boardStop();
+  await slow;
+  check(view.tasks[0].status === "stopped" && boardEnded === false, "stopping the board stops the agents on it", view.tasks[0].status);
+  withBoard = false;
 
   // A second opinion never comes from the cell's own author.
   installed[1] = member("team", "codex", "Codex", "🌀");

@@ -56,9 +56,43 @@ diagnostic rather than silently starting to move.
 read, so it stays usable. A clone of a value that owns a list or a map makes
 new ones, so it carries `alloc`; a clone of plain data does not.
 
-Until struct borrows exist (see Deferred Work), a struct that holds a list and
-is needed after a call is either cloned for the call or kept in a closure's
-captures, which a closure call copies.
+A value needed after a call is lent to it, not cloned for it: see the next
+section.
+
+## Lending
+
+```fgx
+fn total(order: &Order) -> i64:
+    return order.lines.map(|line: Line| line.cents).sum()
+
+fn add(order: &mut Order, line: Line) -> void effects [alloc]:
+    push(order.lines, line)
+
+fn main() -> void effects [io.write, alloc]:
+    let order: Order = Order(lines: [])
+    add(order, Line(cents: 5))
+    order.add(Line(cents: 7))
+    println(total(order))
+```
+
+`&T` lends a parameter its argument to read, and `&mut T` to change where it
+is. The caller keeps the value and passes it as it would any other. `T` is any
+type: a struct, a `Map`, a `Vec`, a number.
+
+- What is lent with `&T` cannot change, and neither form can be returned,
+  stored, or passed on by value: pass `.clone()`, or lend it on.
+- What is lent to `&mut T` is a place: a variable, a field, or an element. A
+  change made before an early `return` or a `?` stays.
+- A value lent to be changed is lent to one parameter alone, so
+  `merge(a, a)` is refused; two separate fields of a struct are two values.
+- Lending belongs to a parameter. A `&T` is not the type of a field, a local,
+  or a result, so it cannot outlive the call and there are no lifetimes to
+  write. A function with a `&mut` parameter is called by name and not passed
+  as a value, and a trait's method may take `&Self` but not `&mut Self`.
+
+A list's elements are also lent as a slice, `&[T]`, which a fixed array fits
+too. Native builds refuse a function with a lent parameter for now, as
+`lent_parameter:name`.
 
 The v0.14 ownership increment tracks moves through owned struct fields. Moving
 `pair.left` does not move `pair.right`, but it does leave `pair` partially moved
@@ -200,8 +234,9 @@ unsafe fn ok(ptr: *const u8) -> u8:
 
 These pieces are intentionally deferred:
 
-- borrows of structs (`&T` for a struct `T`) and explicit borrow expressions
-  such as `&x`.
+- explicit borrow expressions such as `&x`: a call lends by its parameter.
+- refusing a slice, `&[T]`, as a struct's field, as `&T` is refused; five
+  examples and the FFI's block types hold one today.
 - named lifetime parameters.
 - proving disjoint slice ranges and other advanced alias proofs.
 - full interprocedural lifetime inference.

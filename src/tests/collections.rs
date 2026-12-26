@@ -2243,7 +2243,7 @@ fn unsupported_native_vec_shapes_remain_explicit_fir_blockers() {
     .unwrap();
     std::fs::write(
         dir.join("src/vectors.fgx"),
-        "enum Choice:\n    One\n    Two\n\nfn nested_element() -> usize effects [alloc]:\n    let values: Vec[Option[i32]] = vec_new()\n    return values.len\n\nfn alias() -> usize effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    let moved: Vec[i32] = values\n    return moved.len\n\nfn match_alias(choice: Choice) -> usize effects [alloc]:\n    let result: usize = 0\n    match choice:\n        case Choice::One:\n            let values: Vec[i32] = vec_new()\n            let moved: Vec[i32] = values\n            result = moved.len\n        case Choice::Two:\n            result = 0\n    return result\n\nfn pop_value() -> i32 effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    let value: Option[i32] = pop(values)\n    return 0\n\nfn observing_fallback() -> i32 effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    push(values, 2)\n    return unwrap_or(pop(values), values[0])\n\nfn smuggle_allocator() -> usize effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    alloc()\n    return values.len\n\nfn signature(values: Vec[i32]) -> usize:\n    return values.len\n",
+        "enum Choice:\n    One\n    Two\n\nfn nested_element() -> usize effects [alloc]:\n    let values: Vec[Option[i32]] = vec_new()\n    return values.len\n\nfn alias() -> usize effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    let moved: Vec[i32] = values\n    return moved.len\n\nfn match_alias(choice: Choice) -> usize effects [alloc]:\n    let result: usize = 0\n    match choice:\n        case Choice::One:\n            let values: Vec[i32] = vec_new()\n            let moved: Vec[i32] = values\n            result = moved.len\n        case Choice::Two:\n            result = 0\n    return result\n\nfn pop_value() -> i32 effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    let value: Option[i32] = pop(values)\n    return 0\n\nfn observing_fallback() -> i32 effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    push(values, 1)\n    push(values, 2)\n    return unwrap_or(pop(values), values[0])\n\nfn smuggle_allocator() -> usize effects [alloc]:\n    let values: Vec[i32] = vec_new()\n    let more: Vec[i32] = vec_reversed(values)\n    return more.len\n\nfn signature(values: Vec[i32]) -> usize:\n    return values.len\n",
     )
     .unwrap();
 
@@ -2258,7 +2258,7 @@ fn unsupported_native_vec_shapes_remain_explicit_fir_blockers() {
             error.contains("native_vec:pop_requires_discarded_local_native_vec"),
             "{error}"
         );
-        assert!(error.contains("intrinsic:alloc"), "{error}");
+        assert!(error.contains("intrinsic:vec_reversed"), "{error}");
     }
     assert!(!dir.join("out-c").exists());
     assert!(!dir.join("out-zig").exists());

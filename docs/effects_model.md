@@ -10,14 +10,14 @@ Human `.fgx` functions can declare effects after the return type:
 
 ```forgentex
 fn read_byte() -> u8 effects [io.read]:
-    return io_read()
+    return u8(read_input().len)
 ```
 
 Agent `.fgai` uses the compact canonical form:
 
 ```text
 F read_byte() -> u8 effects[io.read] {
-  R io_read()
+  R read_input()
 }
 ```
 
@@ -84,9 +84,8 @@ example `target.x86_64`, `target.aarch64`, and `target.riscv64`.
 The checker infers effects from:
 
 - calls to functions with declared effects.
-- builtin effectful calls such as `io_read`, `io_write`, `network_read`,
-  `network_write`, `crypto_sign`, `crypto_verify`, `crypto_hash`, and
-  `alloc_buffer`.
+- calls to effectful built-ins, such as `read_input`, `println`, and `env_get`;
+  `fgx builtins` lists each with its effects.
 - Stage 17 standard runtime calls such as `core_fs_read_text`,
   `core_fs_copy_text`, `core_net_http_get`, `core_net_tcp_send`,
   `core_serialize_text_len`, and `core_stream_count_bytes`.
@@ -113,14 +112,14 @@ effect, `fgx check` reports `undeclared_effect`.
 
 ```forgentex
 fn bad() -> u8:
-    return io_read()     # undeclared_effect: io.read
+    return u8(read_input().len)     # undeclared_effect: io.read
 ```
 
 Adding the declaration makes the capability boundary explicit:
 
 ```forgentex
 fn ok() -> u8 effects [io.read]:
-    return io_read()
+    return u8(read_input().len)
 ```
 
 First-class function values carry the same boundary in their type. A bare

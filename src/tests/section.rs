@@ -539,3 +539,29 @@ fn reading_a_payload_is_blocked_for_native_lowering_rather_than_ignored() {
     assert!(error.contains("intrinsic:section_bytes"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_file_is_kept_as_what_its_extension_says() {
+    use crate::section::{media_type_for, text_shape_for};
+    use std::path::Path;
+    for (name, shape) in [
+        ("a.svg", "svg"),
+        ("a.HTM", "html"),
+        ("a.tex", "tex"),
+        ("a.obj", "obj"),
+    ] {
+        assert_eq!(text_shape_for(Path::new(name)), Some(shape), "{name}");
+    }
+    for (name, media) in [
+        ("a.pdf", "application/pdf"),
+        ("a.stl", "model/stl"),
+        ("a.glb", "model/gltf-binary"),
+        ("a.ogg", "audio/ogg"),
+        ("a.unknown", "application/octet-stream"),
+    ] {
+        assert_eq!(text_shape_for(Path::new(name)), None, "{name}");
+        assert_eq!(media_type_for(Path::new(name)), media, "{name}");
+    }
+    assert!(media_type_for(Path::new("a.docx")).ends_with("wordprocessingml.document"));
+    assert!(media_type_for(Path::new("a.pptx")).ends_with("presentationml.presentation"));
+}

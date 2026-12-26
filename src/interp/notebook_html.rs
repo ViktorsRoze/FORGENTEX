@@ -21,6 +21,26 @@ pub enum PageForm {
     Fragment,
 }
 
+/// The viewer for media, the one the editor uses, module by module, each
+/// after those it imports.
+const VIEWER: &[&str] = &[
+    include_str!("../../tools/vscode/forgentex/viewer_math.js"),
+    include_str!("../../tools/vscode/forgentex/viewer_documents.js"),
+    include_str!("../../tools/vscode/forgentex/viewer_graphs.js"),
+    include_str!("../../tools/vscode/forgentex/renderer.js"),
+];
+
+/// The viewer as one script, for a page to carry: the modules in order,
+/// without the lines that import one from another.
+fn viewer_script() -> String {
+    VIEWER
+        .iter()
+        .flat_map(|module| module.lines())
+        .filter(|line| !line.starts_with("import {"))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
 impl NotebookRun {
     /// The run as an HTML page. `program` supplies each cell's source and
     /// declared effects; `file` names the notebook.
@@ -41,6 +61,17 @@ impl NotebookRun {
         body.push_str(
             "<footer class=\"foot\">Rendered by <code>fgx notebook render</code> from a run of every cell, in order, in one session.</footer>\n",
         );
+        let shows_media = self
+            .cells
+            .iter()
+            .flat_map(|cell| &cell.outputs)
+            .any(|display| display.mime == crate::media::MEDIA_MIME);
+        if shows_media {
+            body.push_str(&format!(
+                "<script type=\"module\">\n{}mountAll();\n</script>\n",
+                viewer_script()
+            ));
+        }
         let head = format!(
             "<title>{}</title>\n<meta name=\"claude:viewport-fit-sides\" content=\"cover\">\n<style>\n{}</style>\n",
             escape(&title),
@@ -180,6 +211,16 @@ fn display_html(display: &Display) -> String {
                 ),
                 None => data,
             }
+        }
+        (crate::media::MEDIA_MIME, Some(_)) => {
+            // Inside a script element only `<` could end it early, and JSON
+            // may spell it as an escape. Without scripts, a line says what
+            // is not shown.
+            let text = display.also.first().map(display_html).unwrap_or_default();
+            format!(
+                "<div class=\"media\" data-fgx-media><script type=\"application/json\">{}</script><noscript>{text}</noscript></div>\n",
+                display.data.replace('<', "\\u003c")
+            )
         }
         _ => raw(display),
     }

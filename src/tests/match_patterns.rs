@@ -183,7 +183,7 @@ fn a_payload_bound_by_a_pattern_is_owned_by_its_arm() {
     // it is for an enum's payload.
     assert_eq!(
         lines("fn take(xs: Vec[i64]) -> usize:\n    return xs.len\n\nfn twice(o: Option[Vec[i64]]) -> usize:\n    match o:\n        case Some(xs):\n            let first: usize = take(xs)\n            return first + take(xs)\n        case None:\n            return 0\n"),
-        vec!["use_after_move @function.twice: value 'xs' is used after it was moved (expected Vec[i64], found moved_value)"]
+        vec!["use_after_move @function.twice: value 'xs' is used after it was moved; to keep it, lend it to a `&[i64]` parameter, or pass a `.clone()` (expected Vec[i64], found moved_value)"]
     );
 }
 

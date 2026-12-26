@@ -19,23 +19,23 @@
   {
    "file": "examples/agent/payment_receipt.fgx",
    "human": {
-    "o200k_base": 128,
-    "cl100k_base": 123
+    "o200k_base": 136,
+    "cl100k_base": 131
    },
    "agent": {
-    "o200k_base": 125,
-    "cl100k_base": 120
+    "o200k_base": 133,
+    "cl100k_base": 128
    }
   },
   {
    "file": "examples/agent/signed_patch.fgx",
    "human": {
-    "o200k_base": 131,
-    "cl100k_base": 127
+    "o200k_base": 139,
+    "cl100k_base": 135
    },
    "agent": {
-    "o200k_base": 131,
-    "cl100k_base": 127
+    "o200k_base": 139,
+    "cl100k_base": 135
    }
   },
   {
@@ -52,12 +52,12 @@
   {
    "file": "examples/apps/directory_inventory/src/main.fgx",
    "human": {
-    "o200k_base": 46,
-    "cl100k_base": 46
+    "o200k_base": 50,
+    "cl100k_base": 50
    },
    "agent": {
-    "o200k_base": 47,
-    "cl100k_base": 47
+    "o200k_base": 51,
+    "cl100k_base": 51
    }
   },
   {
@@ -85,12 +85,12 @@
   {
    "file": "examples/apps/wav_waveform/src/main.fgx",
    "human": {
-    "o200k_base": 1102,
-    "cl100k_base": 1093
+    "o200k_base": 1106,
+    "cl100k_base": 1097
    },
    "agent": {
-    "o200k_base": 1153,
-    "cl100k_base": 1144
+    "o200k_base": 1157,
+    "cl100k_base": 1148
    }
   },
   {
@@ -173,12 +173,12 @@
   {
    "file": "examples/audio/src/dsp.fgx",
    "human": {
-    "o200k_base": 870,
-    "cl100k_base": 869
+    "o200k_base": 887,
+    "cl100k_base": 886
    },
    "agent": {
-    "o200k_base": 878,
-    "cl100k_base": 877
+    "o200k_base": 895,
+    "cl100k_base": 894
    }
   },
   {
@@ -1284,12 +1284,12 @@
   {
    "file": "examples/crypto/hashing.fgx",
    "human": {
-    "o200k_base": 90,
-    "cl100k_base": 90
+    "o200k_base": 94,
+    "cl100k_base": 94
    },
    "agent": {
-    "o200k_base": 90,
-    "cl100k_base": 90
+    "o200k_base": 94,
+    "cl100k_base": 94
    }
   },
   {
@@ -1328,23 +1328,23 @@
   {
    "file": "examples/io/file_copy.fgx",
    "human": {
-    "o200k_base": 64,
-    "cl100k_base": 64
+    "o200k_base": 72,
+    "cl100k_base": 72
    },
    "agent": {
-    "o200k_base": 63,
-    "cl100k_base": 63
+    "o200k_base": 71,
+    "cl100k_base": 71
    }
   },
   {
    "file": "examples/io/real_copy.fgx",
    "human": {
-    "o200k_base": 81,
-    "cl100k_base": 81
+    "o200k_base": 85,
+    "cl100k_base": 85
    },
    "agent": {
-    "o200k_base": 82,
-    "cl100k_base": 82
+    "o200k_base": 86,
+    "cl100k_base": 86
    }
   },
   {
@@ -1372,56 +1372,56 @@
   {
    "file": "examples/media/audio_mix.fgx",
    "human": {
-    "o200k_base": 151,
-    "cl100k_base": 151
+    "o200k_base": 159,
+    "cl100k_base": 159
    },
    "agent": {
-    "o200k_base": 128,
-    "cl100k_base": 128
+    "o200k_base": 136,
+    "cl100k_base": 136
    }
   },
   {
    "file": "examples/media/audio_mix_simd.fgx",
    "human": {
-    "o200k_base": 391,
-    "cl100k_base": 391
+    "o200k_base": 400,
+    "cl100k_base": 400
    },
    "agent": {
-    "o200k_base": 387,
-    "cl100k_base": 383
+    "o200k_base": 396,
+    "cl100k_base": 392
    }
   },
   {
    "file": "examples/media/bitreader.fgx",
    "human": {
-    "o200k_base": 87,
-    "cl100k_base": 87
+    "o200k_base": 91,
+    "cl100k_base": 91
    },
    "agent": {
-    "o200k_base": 78,
-    "cl100k_base": 78
+    "o200k_base": 82,
+    "cl100k_base": 82
    }
   },
   {
    "file": "examples/media/h264_nal_header.fgx",
    "human": {
-    "o200k_base": 133,
-    "cl100k_base": 136
+    "o200k_base": 137,
+    "cl100k_base": 140
    },
    "agent": {
-    "o200k_base": 127,
-    "cl100k_base": 130
+    "o200k_base": 131,
+    "cl100k_base": 134
    }
   },
   {
    "file": "examples/media/idct4x4.fgx",
    "human": {
-    "o200k_base": 61,
-    "cl100k_base": 61
+    "o200k_base": 65,
+    "cl100k_base": 65
    },
    "agent": {
-    "o200k_base": 56,
-    "cl100k_base": 56
+    "o200k_base": 60,
+    "cl100k_base": 60
    }
   },
   {
@@ -1471,45 +1471,56 @@
   {
    "file": "examples/native/src/exact_math.fgx",
    "human": {
-    "o200k_base": 141,
-    "cl100k_base": 141
+    "o200k_base": 145,
+    "cl100k_base": 145
    },
    "agent": {
-    "o200k_base": 140,
-    "cl100k_base": 140
+    "o200k_base": 144,
+    "cl100k_base": 144
    }
   },
   {
    "file": "examples/network/agent_ping.fgx",
    "human": {
-    "o200k_base": 108,
-    "cl100k_base": 107
+    "o200k_base": 116,
+    "cl100k_base": 115
    },
    "agent": {
-    "o200k_base": 106,
-    "cl100k_base": 105
+    "o200k_base": 114,
+    "cl100k_base": 113
    }
   },
   {
    "file": "examples/network/tcp_ping.fgx",
    "human": {
-    "o200k_base": 63,
-    "cl100k_base": 63
+    "o200k_base": 67,
+    "cl100k_base": 67
    },
    "agent": {
-    "o200k_base": 63,
-    "cl100k_base": 63
+    "o200k_base": 67,
+    "cl100k_base": 67
+   }
+  },
+  {
+   "file": "examples/notebooks/media.fgx",
+   "human": {
+    "o200k_base": 1606,
+    "cl100k_base": 1588
+   },
+   "agent": {
+    "o200k_base": 1615,
+    "cl100k_base": 1598
    }
   },
   {
    "file": "examples/notebooks/polyglot.fgx",
    "human": {
-    "o200k_base": 826,
-    "cl100k_base": 822
+    "o200k_base": 1603,
+    "cl100k_base": 1596
    },
    "agent": {
-    "o200k_base": 841,
-    "cl100k_base": 837
+    "o200k_base": 1611,
+    "cl100k_base": 1602
    }
   },
   {
@@ -1526,23 +1537,23 @@
   {
    "file": "examples/packages/codec_app/src/app.fgx",
    "human": {
-    "o200k_base": 27,
-    "cl100k_base": 27
+    "o200k_base": 36,
+    "cl100k_base": 36
    },
    "agent": {
-    "o200k_base": 26,
-    "cl100k_base": 26
+    "o200k_base": 35,
+    "cl100k_base": 35
    }
   },
   {
    "file": "examples/packages/codec_common/src/common.fgx",
    "human": {
-    "o200k_base": 25,
-    "cl100k_base": 25
+    "o200k_base": 30,
+    "cl100k_base": 30
    },
    "agent": {
-    "o200k_base": 24,
-    "cl100k_base": 24
+    "o200k_base": 29,
+    "cl100k_base": 29
    }
   },
   {
@@ -1757,45 +1768,45 @@
   {
    "file": "examples/project/media/audio.fgx",
    "human": {
-    "o200k_base": 128,
-    "cl100k_base": 128
+    "o200k_base": 146,
+    "cl100k_base": 146
    },
    "agent": {
-    "o200k_base": 111,
-    "cl100k_base": 111
+    "o200k_base": 129,
+    "cl100k_base": 129
    }
   },
   {
    "file": "examples/project/media/bitstream.fgx",
    "human": {
-    "o200k_base": 190,
-    "cl100k_base": 192
+    "o200k_base": 210,
+    "cl100k_base": 212
    },
    "agent": {
-    "o200k_base": 181,
-    "cl100k_base": 183
+    "o200k_base": 201,
+    "cl100k_base": 203
    }
   },
   {
    "file": "examples/project/media/types.fgx",
    "human": {
-    "o200k_base": 53,
-    "cl100k_base": 54
+    "o200k_base": 59,
+    "cl100k_base": 60
    },
    "agent": {
-    "o200k_base": 41,
-    "cl100k_base": 42
+    "o200k_base": 47,
+    "cl100k_base": 48
    }
   },
   {
    "file": "examples/project/music/timeline.fgx",
    "human": {
-    "o200k_base": 272,
-    "cl100k_base": 276
+    "o200k_base": 288,
+    "cl100k_base": 292
    },
    "agent": {
-    "o200k_base": 272,
-    "cl100k_base": 276
+    "o200k_base": 288,
+    "cl100k_base": 292
    }
   },
   {
@@ -1812,34 +1823,67 @@
   {
    "file": "examples/public_0_1/arrays_and_borrows.fgx",
    "human": {
-    "o200k_base": 69,
-    "cl100k_base": 69
+    "o200k_base": 71,
+    "cl100k_base": 71
    },
    "agent": {
-    "o200k_base": 68,
-    "cl100k_base": 68
+    "o200k_base": 70,
+    "cl100k_base": 70
    }
   },
   {
    "file": "examples/public_0_1/collections.fgx",
    "human": {
-    "o200k_base": 109,
-    "cl100k_base": 109
-   },
-   "agent": {
     "o200k_base": 110,
     "cl100k_base": 110
+   },
+   "agent": {
+    "o200k_base": 111,
+    "cl100k_base": 111
    }
   },
   {
    "file": "examples/public_0_1/portable_core.fgx",
    "human": {
-    "o200k_base": 187,
-    "cl100k_base": 187
+    "o200k_base": 188,
+    "cl100k_base": 188
    },
    "agent": {
-    "o200k_base": 198,
-    "cl100k_base": 198
+    "o200k_base": 199,
+    "cl100k_base": 199
+   }
+  },
+  {
+   "file": "examples/real/weather/config.fgx",
+   "human": {
+    "o200k_base": 133,
+    "cl100k_base": 132
+   },
+   "agent": {
+    "o200k_base": 133,
+    "cl100k_base": 132
+   }
+  },
+  {
+   "file": "examples/real/weather/main.fgx",
+   "human": {
+    "o200k_base": 453,
+    "cl100k_base": 449
+   },
+   "agent": {
+    "o200k_base": 457,
+    "cl100k_base": 453
+   }
+  },
+  {
+   "file": "examples/real/weather/weather.fgx",
+   "human": {
+    "o200k_base": 264,
+    "cl100k_base": 260
+   },
+   "agent": {
+    "o200k_base": 267,
+    "cl100k_base": 263
    }
   },
   {
@@ -1900,12 +1944,12 @@
   {
    "file": "examples/smoke/loop_sum.fgx",
    "human": {
-    "o200k_base": 52,
-    "cl100k_base": 52
+    "o200k_base": 56,
+    "cl100k_base": 56
    },
    "agent": {
-    "o200k_base": 50,
-    "cl100k_base": 50
+    "o200k_base": 54,
+    "cl100k_base": 54
    }
   },
   {
@@ -1933,12 +1977,12 @@
   {
    "file": "examples/smoke/slice_write.fgx",
    "human": {
-    "o200k_base": 39,
-    "cl100k_base": 39
+    "o200k_base": 43,
+    "cl100k_base": 43
    },
    "agent": {
-    "o200k_base": 35,
-    "cl100k_base": 35
+    "o200k_base": 39,
+    "cl100k_base": 39
    }
   },
   {
@@ -1988,12 +2032,12 @@
  ],
  "totals": {
   "human": {
-   "o200k_base": 48170,
-   "cl100k_base": 48057
+   "o200k_base": 51591,
+   "cl100k_base": 51448
   },
   "agent": {
-   "o200k_base": 47760,
-   "cl100k_base": 47484
+   "o200k_base": 51190,
+   "cl100k_base": 50883
   }
  }
 }

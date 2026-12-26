@@ -15,6 +15,7 @@
 //   team          the part the prompt gives it: a master's plan, a judgement, a
 //                 final answer, a checked cell, or a worker's answer signed
 //                 with the name after the mode
+//   asks          as team, but it first asks the person two questions
 //   badplan       as team, but its first plan names a worker that is not there
 //   noplan        as team, but its plan is never JSON
 //
@@ -34,6 +35,13 @@ const GOOD = [
 ].join("\n");
 /** A team member's reply, by what the prompt asks of it. */
 function teamReply(prompt, name) {
+  if (mode === "asks" && !prompt.includes("You asked the person")) {
+    const questions = { questions: [{ text: "Which city?", options: ["Riga", "Oslo"] }, { text: "Since when?" }] };
+    return prompt.includes("Reply with JSON only") ? JSON.stringify(questions) : `\`\`\`question\n${JSON.stringify(questions)}\n\`\`\``;
+  }
+  if (mode === "asks" && !prompt.includes("Reply with JSON only") && !prompt.includes("Write the final answer")) {
+    return `So: ${/- Which city\? (.*)/.exec(prompt)[1]}.`;
+  }
   if (prompt.includes("Reply with JSON only")) {
     if (mode === "noplan") {
       return "I would ask Codex.";
@@ -48,6 +56,9 @@ function teamReply(prompt, name) {
   }
   if (prompt.includes("Write the final answer")) {
     return "The total is **42**; both parts agree.";
+  }
+  if (prompt.includes("draw it")) {
+    return "Here it is.\n\n```svg A \"red\" dot\n<svg xmlns=\"http://www.w3.org/2000/svg\">\n\n  <circle r=\"4\"/>\n</svg>\n```\n\nAnd not a picture:\n\n```svg\nsorry\n```\n";
   }
   return prompt.includes("Write a cell named") ? GOOD : `It holds two sales, says ${name}.\n\n    foreign x python:\n\tcell y:\n`;
 }
@@ -65,6 +76,7 @@ process.stdin.on("end", () => {
   const repairing = prompt.includes("does not check");
   switch (mode) {
     case "team":
+    case "asks":
     case "badplan":
     case "noplan":
       process.stdout.write(teamReply(prompt, process.argv[4]));

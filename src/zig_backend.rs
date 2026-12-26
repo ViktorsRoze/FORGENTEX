@@ -1287,6 +1287,7 @@ fn combined_program(project: &Project) -> Program {
     Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 

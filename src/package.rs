@@ -668,6 +668,7 @@ fn combined_program(project: &Project) -> crate::ast::Program {
     crate::ast::Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 

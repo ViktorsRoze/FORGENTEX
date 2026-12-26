@@ -1158,10 +1158,7 @@ fn parse_params(source: &str) -> Result<Vec<Param>, String> {
         let (name, ty) = part
             .split_once(':')
             .ok_or_else(|| format!("param must use name:type syntax: {part}"))?;
-        params.push(Param {
-            name: name.trim().to_string(),
-            ty: Type::parse(ty),
-        });
+        params.push(Param::parse(name.trim(), ty));
     }
     Ok(params)
 }
@@ -1334,6 +1331,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
             &Program {
                 items: vec![Item::Struct(decl.clone())],
                 elide: Default::default(),
+                header: Default::default(),
             }
             .to_canonical_json(),
         ));
@@ -1349,6 +1347,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
             &Program {
                 items: vec![Item::Function(function.clone())],
                 elide: Default::default(),
+                header: Default::default(),
             }
             .to_canonical_json(),
         ));
@@ -1364,6 +1363,7 @@ pub fn node_hash(program: &Program, node: &str) -> Option<String> {
         &Program {
             items: vec![item.clone()],
             elide: Default::default(),
+            header: Default::default(),
         }
         .to_canonical_json(),
     ))

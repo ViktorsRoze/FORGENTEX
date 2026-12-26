@@ -57,15 +57,15 @@ pub fn run_notebook_live(
         Some(grants) => (
             Some(IoContext::new(grants.fs)),
             Some(NetContext::new(grants.net)),
-            Some(
+            grants.capsules.then(|| {
                 match grants.capsule_effects {
                     Some(allow) => CapsuleHost::with_effects(allow),
                     None => CapsuleHost::new(),
                 }
                 .with_warm(grants.policy.warm)
-                .with_managed_policy(grants.policy.managed),
-            ),
-            host::Host::live(grants.env),
+                .with_managed_policy(grants.policy.managed)
+            }),
+            host::Host::live(grants.env, grants.run),
         ),
         None => (None, None, None, host::Host::default()),
     };
@@ -127,7 +127,7 @@ pub fn run_notebook_live(
                 failed = run.status != "ok";
                 for (name, ty) in crate::notebook::cell_bindings(body) {
                     session.retain(|param| param.name != name);
-                    session.push(Param { name, ty });
+                    session.push(Param::new(name, ty));
                 }
             }
         }
@@ -319,6 +319,15 @@ pub(in crate::interp) fn chart_display(chart: &crate::chart::Chart) -> Display {
                 also: Vec::new(),
             },
         ],
+    }
+}
+
+/// Media: its bytes for a viewer, and a line about it for a terminal.
+pub(in crate::interp) fn media_display(media: &crate::media::Media) -> Display {
+    Display {
+        mime: crate::media::MEDIA_MIME.to_string(),
+        data: media.to_json(),
+        also: vec![text_display(&media.to_text())],
     }
 }
 

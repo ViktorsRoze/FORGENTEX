@@ -677,7 +677,9 @@ fn generate_file_backend_ir(input: &Path) -> Result<BackendIr, String> {
         .map_err(|err| format!("failed to read {}: {err}", input.display()))?;
     let program = parse_file(input, &source)
         .map_err(|err| format!("failed to parse {}: {err}", input.display()))?;
-    let diagnostics = check(&program);
+    let linked = crate::imports::link(input, program);
+    let diagnostics = linked.check();
+    let program = linked.program;
     if !diagnostics.is_empty() {
         return Err(format!(
             "file has diagnostics and IR was not generated:\n{}",
@@ -1213,7 +1215,7 @@ fn lower_function(
             .iter()
             .map(|param| IrParam {
                 name: param.name.clone(),
-                ty: param.ty.to_agent(),
+                ty: param.agent_type(),
             })
             .collect(),
         effects: function.effects.clone(),
@@ -1442,6 +1444,11 @@ fn backend_blockers(
     match backend {
         "interp" => {}
         "c" | "zig" => {
+            for param in &function.params {
+                if param.lent != crate::ast::Lent::No {
+                    blockers.insert(format!("lent_parameter:{}", param.name));
+                }
+            }
             // Generic (type-parameterized) functions need monomorphization,
             // which the source backends do not do yet (lang.4): block honestly.
             if !function.type_params.is_empty() {
@@ -2538,6 +2545,7 @@ fn combined_program(project: &Project) -> Program {
     Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     }
 }
 

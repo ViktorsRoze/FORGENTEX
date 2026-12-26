@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ast::{Expr, FunctionDecl, Item, Program, Stmt, StructDecl, Type};
+use crate::ast::{Expr, FunctionDecl, Item, Lent, Program, Stmt, StructDecl, Type};
 use crate::cfg::{build_cfg, liveness, Block, Cfg, Inst, InstKind};
 use crate::diag::Diagnostic;
 use crate::lifetimes::analyze_contracts;
@@ -45,6 +45,9 @@ struct ProgramContext<'a> {
     functions: HashMap<String, &'a FunctionDecl>,
     structs: HashMap<String, &'a StructDecl>,
     mutating_params: HashMap<String, BTreeSet<usize>>,
+    /// How each trait method takes its arguments, by `Trait::method` and, for
+    /// a method only one trait requires, by its name.
+    trait_lending: HashMap<String, Vec<Lent>>,
 }
 
 impl<'a> ProgramContext<'a> {
@@ -79,10 +82,25 @@ impl<'a> ProgramContext<'a> {
                 .collect::<BTreeSet<_>>();
             mutating_params.insert(contract.function.clone(), indices);
         }
+        let mut trait_lending = HashMap::new();
+        for decl in program.traits() {
+            for method in &decl.methods {
+                let lending = method
+                    .params
+                    .iter()
+                    .map(|param| param.lent)
+                    .collect::<Vec<_>>();
+                if program.traits_requiring(&method.name).len() == 1 {
+                    trait_lending.insert(method.name.clone(), lending.clone());
+                }
+                trait_lending.insert(format!("{}::{}", decl.name, method.name), lending);
+            }
+        }
         Self {
             functions,
             structs,
             mutating_params,
+            trait_lending,
         }
     }
 
@@ -96,7 +114,23 @@ impl<'a> ProgramContext<'a> {
         self.callee(name).is_none() && crate::builtins::lookup(name).is_some()
     }
 
+    /// How a call's argument is taken, when it calls the program's function.
+    fn lending(&self, name: &str, index: usize) -> Lent {
+        match self.callee(name) {
+            Some(function) => function.params.get(index).map(|param| param.lent),
+            None => self
+                .trait_lending
+                .get(name)
+                .and_then(|lending| lending.get(index))
+                .copied(),
+        }
+        .unwrap_or_default()
+    }
+
     fn callee_mutates(&self, function: &FunctionDecl, param_index: usize) -> bool {
+        if function.params.get(param_index).map(|param| param.lent) == Some(Lent::Change) {
+            return true;
+        }
         self.mutating_params
             .get(&function.id)
             .map(|indices| indices.contains(&param_index))
@@ -417,11 +451,15 @@ fn mark_value_moves(
     match expr {
         Expr::Call { name, args, .. } => {
             mark_affine_call(name, state, types);
-            for arg in args {
-                // `clone` reads its argument to copy it, and a built-in reads
-                // what it is given, as the staged checker has it; every other
-                // call takes its arguments by value.
-                if name == "clone" || context.reads_arguments(name) {
+            for (index, arg) in args.iter().enumerate() {
+                // `clone` reads its argument to copy it, a built-in reads
+                // what it is given, as the staged checker has it, and a `&T`
+                // parameter is only lent its own; every other call takes its
+                // arguments by value.
+                if name == "clone"
+                    || context.reads_arguments(name)
+                    || context.lending(name, index) != Lent::No
+                {
                     mark_call_moves_only(arg, state, types, context);
                 } else {
                     mark_value_moves(arg, state, types, context);
@@ -462,11 +500,15 @@ fn mark_call_moves_only(
     match expr {
         Expr::Call { name, args, .. } => {
             mark_affine_call(name, state, types);
-            for arg in args {
-                // `clone` reads its argument to copy it, and a built-in reads
-                // what it is given, as the staged checker has it; every other
-                // call takes its arguments by value.
-                if name == "clone" || context.reads_arguments(name) {
+            for (index, arg) in args.iter().enumerate() {
+                // `clone` reads its argument to copy it, a built-in reads
+                // what it is given, as the staged checker has it, and a `&T`
+                // parameter is only lent its own; every other call takes its
+                // arguments by value.
+                if name == "clone"
+                    || context.reads_arguments(name)
+                    || context.lending(name, index) != Lent::No
+                {
                     mark_call_moves_only(arg, state, types, context);
                 } else {
                     mark_value_moves(arg, state, types, context);
@@ -776,7 +818,7 @@ impl<'a> FunctionChecker<'a> {
                     let Some(param) = callee.params.get(idx) else {
                         continue;
                     };
-                    if is_mut_borrow(&param.ty) {
+                    if is_mut_borrow(&param.ty) || param.lent == Lent::Change {
                         let places = expr_places(arg, state);
                         if !places.is_empty() {
                             mut_args.push((idx, arg, places));

@@ -4,6 +4,7 @@
 //! this file is only what each one does.
 
 use super::super::*;
+use crate::interp::notebook::media_display;
 use std::cmp::Ordering;
 
 /// The most elements a built-in will make at once, so a mistaken count is a
@@ -23,6 +24,22 @@ impl Interpreter<'_> {
         }
         let arity = match name {
             "sqrt"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "to_radians"
+            | "to_degrees"
+            | "exp"
+            | "log"
+            | "log2"
+            | "log10"
+            | "cbrt"
             | "floor"
             | "ceil"
             | "round"
@@ -58,11 +75,12 @@ impl Interpreter<'_> {
             | "result_ok"
             | "to_json"
             | "panic" => 1,
-            "min" | "max" | "pow" | "int_pow" | "str_repeat" | "str_count" | "vec_concat"
-            | "vec_get" | "vec_index_of" | "vec_count" | "vec_of" | "range" | "option_expect"
-            | "option_map" | "result_expect" | "result_map" | "result_map_err" | "assert"
-            | "map_of" => 2,
-            "clamp" | "str_pad_left" | "str_pad_right" | "map_get_or" => 3,
+            "pi" => 0,
+            "min" | "max" | "pow" | "atan2" | "hypot" | "int_pow" | "str_repeat" | "str_count"
+            | "vec_concat" | "vec_get" | "vec_index_of" | "vec_count" | "vec_of" | "range"
+            | "option_expect" | "option_map" | "result_expect" | "result_map"
+            | "result_map_err" | "assert" | "map_of" => 2,
+            "show_media" | "clamp" | "str_pad_left" | "str_pad_right" | "map_get_or" => 3,
             _ => return Ok(None),
         };
         expect_arity(name, args, arity)?;
@@ -109,6 +127,48 @@ impl Interpreter<'_> {
                 } else {
                     value
                 }
+            }
+            "pi" => Value::Float(std::f64::consts::PI),
+            "sin" => Value::Float(next().as_f64()?.sin()),
+            "cos" => Value::Float(next().as_f64()?.cos()),
+            "tan" => Value::Float(next().as_f64()?.tan()),
+            "atan" => Value::Float(next().as_f64()?.atan()),
+            "sinh" => Value::Float(next().as_f64()?.sinh()),
+            "cosh" => Value::Float(next().as_f64()?.cosh()),
+            "tanh" => Value::Float(next().as_f64()?.tanh()),
+            "to_radians" => Value::Float(next().as_f64()?.to_radians()),
+            "to_degrees" => Value::Float(next().as_f64()?.to_degrees()),
+            "exp" => Value::Float(next().as_f64()?.exp()),
+            "cbrt" => Value::Float(next().as_f64()?.cbrt()),
+            "atan2" => {
+                let (y, x) = (next().as_f64()?, next().as_f64()?);
+                Value::Float(y.atan2(x))
+            }
+            "hypot" => {
+                let (a, b) = (next().as_f64()?, next().as_f64()?);
+                Value::Float(a.hypot(b))
+            }
+            "asin" | "acos" => {
+                let value = next().as_f64()?;
+                if !(-1.0..=1.0).contains(&value) {
+                    return Err(trap("math_domain", format!("{name} of {value}")));
+                }
+                Value::Float(if name == "asin" {
+                    value.asin()
+                } else {
+                    value.acos()
+                })
+            }
+            "log" | "log2" | "log10" => {
+                let value = next().as_f64()?;
+                if value <= 0.0 {
+                    return Err(trap("math_domain", format!("{name} of {value}")));
+                }
+                Value::Float(match name {
+                    "log" => value.ln(),
+                    "log2" => value.log2(),
+                    _ => value.log10(),
+                })
             }
             "sqrt" => {
                 let value = next().as_f64()?;
@@ -229,18 +289,21 @@ impl Interpreter<'_> {
                 }
             }
             "str_from_bytes" => {
-                let bytes = list_of(next(), name)?
-                    .iter()
-                    .map(|value| {
-                        u8::try_from(value.as_i64()?).map_err(|_| {
-                            trap("type_error", "from_bytes needs bytes, each 0 to 255")
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let bytes = bytes_of(next(), name)?;
                 match String::from_utf8(bytes) {
                     Ok(text) => option_some(Value::String(text)),
                     Err(_) => option_none(),
                 }
+            }
+
+            "show_media" => {
+                let title = next().as_str_value()?;
+                let mime = next().as_str_value()?;
+                let bytes = bytes_of(next(), name)?;
+                let media = crate::media::Media::new(&title, &mime, bytes)
+                    .map_err(|(code, message)| trap(code, message))?;
+                self.displays.borrow_mut().push(media_display(&media));
+                Value::Void
             }
 
             // ---- lists
@@ -706,6 +769,16 @@ fn list_of(value: Value, name: &str) -> Result<Vec<Value>, String> {
         Value::Array(items) => Ok(items),
         _ => Err(trap("type_error", format!("{name} needs a list"))),
     }
+}
+
+pub(in crate::interp) fn bytes_of(value: Value, name: &str) -> Result<Vec<u8>, String> {
+    list_of(value, name)?
+        .iter()
+        .map(|value| {
+            u8::try_from(value.as_i64()?)
+                .map_err(|_| trap("type_error", format!("{name} needs bytes, each 0 to 255")))
+        })
+        .collect()
 }
 
 fn map_of(value: Value, name: &str) -> Result<Vec<(Value, Value)>, String> {

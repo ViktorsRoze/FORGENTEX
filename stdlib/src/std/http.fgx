@@ -1,0 +1,29 @@
+module std.http
+
+struct HttpResponse:
+    status: i64
+    headers: Map[str, str]
+    body: str
+
+
+export fn http_request(method: str, url: str, headers: Map[str, str], body: str) -> Result[HttpResponse, str] effects [network.http, alloc]:
+    let parts: Vec[str] = http_exchange(method, url, headers, body)?
+    let status: i64 = parts[0].to_int().ok_or("the response has no status")?
+    let found: Map[str, str] = map_new()
+    for i: usize in 1 .. parts.len / 2:
+        found.set(parts[i * 2], parts[i * 2 + 1])
+    return Ok(HttpResponse(status: status, headers: found, body: parts[1]))
+
+
+export fn http_get(url: str) -> Result[HttpResponse, str] effects [network.http, alloc]:
+    return http_request("GET", url, map_new(), "")
+
+
+export fn http_post_json(url: str, json: str) -> Result[HttpResponse, str] effects [network.http, alloc]:
+    return http_request("POST", url, {"content-type": "application/json"}, json)
+
+
+export fn http_ok(response: HttpResponse) -> Result[str, str]:
+    if response.status >= 200 && response.status < 300:
+        return Ok(response.body)
+    return Err(f"HTTP {response.status}: {response.body}")

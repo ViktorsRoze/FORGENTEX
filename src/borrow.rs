@@ -383,7 +383,7 @@ impl RegionBuilder {
                     &param.name,
                     "parameter",
                     mutable,
-                    &param.ty.to_human(),
+                    &param.human_type(),
                     format!("{}.param.{}", function.id, param.name),
                 );
             }

@@ -92,7 +92,7 @@ leaves.
 | Allocation | Visible as the `alloc` effect | Explicit allocator values | Implicit global allocator | Between, as intended | Keep; named allocators later |
 | Cleanup of owned values | Inserted by the compiler at scope exit | Explicit `defer x.deinit()` | Implicit `Drop` | **Decided: stays automatic**, a deliberate exception to rule 1 | Keep; tools can show where cleanup runs |
 | Borrows | `&` / `&mut` written at call sites; checked by a CFG borrow checker | Raw pointers, runtime checks | Borrow checker, lifetimes | Fits | Keep |
-| Borrowing a struct | `&Report` is not supported yet (`unknown_struct`) | Pointers | `&T` | Needed | Add `&T` for structs as a second-class reference |
+| Borrowing a struct | `&Report` and `&mut Report` parameters | Pointers | `&T` | Fits, since 2026-12-26 | Keep; see [lending](ownership_model.md#lending) |
 | References inside structs | **Accepted today**: a `&[u8]` field checks, and so does returning a struct built from a borrowed parameter | Pointers | Lifetime parameters | **Decided: second-class references** — a reference lives in parameters, locals, and returns derived from parameters, never in a struct, so no lifetime syntax is needed | Reject reference-typed fields with a diagnostic |
 | Closures | Capture free variables by value, inferred | No closures | Inferred capture modes | **Decided: explicit capture lists** | A closure names what it captures; the `captures` elision keeps today's form |
 | Integer overflow | Traps at the declared width | Traps in safe builds; `+%` and `+|` | Panics in debug, wraps in release | Fits | Add explicit wrapping and saturating operators |

@@ -164,3 +164,15 @@ fn native_backends_refuse_a_format_string_rather_than_lower_it_weakly() {
     assert!(error.contains("op:format_string"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn text_inside_a_hole_may_hold_an_escape_or_a_hash() {
+    let source = "fn main() -> str effects [alloc]:\n    let xs: Vec[str] = [\"a\", \"b\"]\n    return f\"{xs.join(\" # \")}{xs.join(\"\\n\")}!\"  # said\n";
+    let lexed = crate::lexer::lex("t.fgx", source);
+    assert!(lexed.diagnostics.is_empty(), "{:?}", lexed.diagnostics);
+    assert_eq!(lexed.comments.len(), 1, "{:?}", lexed.comments);
+    let json =
+        crate::interp::run_entry_json(&crate::parser::parse_human(source).unwrap(), "main", "{}")
+            .unwrap();
+    assert!(json.contains("\"return\": \"a # ba\\nb!\""), "{json}");
+}

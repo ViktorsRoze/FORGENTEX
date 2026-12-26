@@ -57,6 +57,54 @@ fn numbers() {
 }
 
 #[test]
+fn trigonometry_and_logarithms() {
+    assert_eq!(
+        text("    return f\"{sin(pi() / 6.0):.6} {cos(pi() / 3.0):.6} {tan(pi() / 4.0):.6} {sin(0.0)} {cos(0.0)}\"\n"),
+        "0.500000 0.500000 1.000000 0.0 1.0"
+    );
+    assert_eq!(
+        text("    return f\"{to_degrees(asin(1.0)):.4} {to_degrees(acos(0.5)):.4} {to_degrees(atan(1.0)):.4} {to_radians(180.0):.6}\"\n"),
+        "90.0000 60.0000 45.0000 3.141593"
+    );
+    // The quadrant is the point's, and `y` comes first.
+    assert_eq!(
+        text("    return f\"{to_degrees(atan2(1.0, -1.0)):.2} {to_degrees(atan2(-1.0, -1.0)):.2}\"\n"),
+        "135.00 -135.00"
+    );
+    assert_eq!(
+        text("    return f\"{sinh(0.0)} {cosh(0.0)} {tanh(0.0)} {exp(0.0)} {exp(1.0):.5} {log(exp(2.0)):.5}\"\n"),
+        "0.0 1.0 0.0 1.0 2.71828 2.00000"
+    );
+    assert_eq!(
+        text("    return f\"{log2(8.0)} {log10(1000.0):.5} {cbrt(-27.0):.5} {hypot(3.0, 4.0)}\"\n"),
+        "3.0 3.00000 -3.00000 5.0"
+    );
+    for (call, says) in [
+        ("asin(1.5)", "asin of 1.5"),
+        ("acos(-2.0)", "acos of -2"),
+        ("log(0.0)", "log of 0"),
+        ("log10(-1.0)", "log10 of -1"),
+        ("log2(0.0)", "log2 of 0"),
+    ] {
+        let found = trap(&format!("    return f\"{{{call}}}\"\n"));
+        assert!(
+            found.contains("math_domain") && found.contains(says),
+            "{found}"
+        );
+    }
+    let hint = lines("fn main() -> f64:\n    return tg(1.0)\n");
+    assert!(
+        hint.iter().any(|line| line.contains("did you mean `tan`?")),
+        "{hint:?}"
+    );
+    // A program's own function of the name is the program's.
+    assert!(lines(
+        "fn exp(a: i64) -> i64:\n    return a\n\nfn main() -> i64:\n    return exp(2)\n"
+    )
+    .is_empty());
+}
+
+#[test]
 fn text_built_ins() {
     assert_eq!(
         text("    let s: str = \"Hello\"\n    return f\"{s.chars().len} {s.bytes().len} {s.reverse()} {\"ab\".repeat(3)}|{\"\".repeat(5)}|{\"7\".pad_left(3, \"0\")}|{\"7\".pad_right(3, \".\")}|{\"long\".pad_left(2, \" \")}\"\n"),
@@ -283,4 +331,50 @@ fn every_everyday_built_in_typed_by_hand_is_one_the_checker_knows() {
             "{name} is both typed by hand and declared in the table"
         );
     }
+}
+
+#[test]
+fn what_a_map_or_list_gives_back_can_be_matched_where_it_is_asked_for() {
+    assert_eq!(
+        text("    let m: Map[str, Vec[i64]] = {\"a\": [1, 2]}\n    let out: str = \"\"\n    if let Some(xs) = m.get(\"a\"):\n        out = f\"{xs.len}\"\n    match m.remove(\"a\"):\n        case Some(xs):\n            out = f\"{out} {xs[1]}\"\n        case None:\n            out = \"none\"\n    match m.get(\"a\"):\n        case Some(xs):\n            out = \"still\"\n        case None:\n            out = f\"{out} {m.has(\"a\")}\"\n    return out\n"),
+        "2 2 false"
+    );
+    // The key is checked too, as any argument is.
+    let wrong =
+        lines("fn main() -> bool:\n    let m: Map[str, i64] = {\"a\": 1}\n    return m.has(1)\n");
+    assert!(
+        wrong
+            .iter()
+            .any(|line| line.starts_with("argument_type_mismatch")),
+        "{wrong:?}"
+    );
+}
+
+#[test]
+fn a_call_to_nothing_is_refused_whatever_it_is_called() {
+    // Names like these once passed the checker and trapped in the run.
+    for name in [
+        "net_recv",
+        "network_read",
+        "tcp_read",
+        "io_read",
+        "file_read",
+        "crypto_sign",
+        "crypto_anything",
+        "alloc_buffer",
+        "alloc_x",
+        "realloc",
+        "free",
+        "network_z",
+    ] {
+        let found = lines(&format!("fn main() -> void:\n    {name}(1)\n"));
+        assert!(
+            found
+                .iter()
+                .any(|line| line.starts_with("unknown_function")),
+            "{name}: {found:?}"
+        );
+    }
+    let found = lines("fn main() -> void:\n    simd_nope(1)\n");
+    assert!(!found.is_empty());
 }

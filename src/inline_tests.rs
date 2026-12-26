@@ -8,7 +8,6 @@ use crate::parser::parse_file;
 use crate::project::{check_project, load_project};
 use crate::simd::check_simd_fallbacks;
 use crate::targets::check_program_target;
-use crate::typecheck::check;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InlineTestOptions {
@@ -176,7 +175,9 @@ fn file_inputs(
     let program = parse_file(path, &source)
         .map_err(|err| format!("failed to parse {}: {err}", path.display()))?;
     let tests = program.tests().cloned().collect::<Vec<_>>();
-    let mut diagnostics = check(&program);
+    let linked = crate::imports::link(path, program);
+    let mut diagnostics = linked.check();
+    let program = linked.program;
     if let Some(triple) = target {
         diagnostics.extend(check_program_target(&program, triple));
         diagnostics.extend(check_simd_fallbacks(&program, triple));
@@ -200,6 +201,7 @@ fn project_inputs(
     let program = Program {
         items,
         elide: Default::default(),
+        header: Default::default(),
     };
     let mut diagnostics = check_project(path)?;
     if let Some(triple) = target {

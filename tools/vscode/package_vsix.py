@@ -17,6 +17,8 @@ import pathlib
 import zipfile
 from xml.sax.saxutils import escape
 
+import fetch_pdfjs
+
 ROOT = pathlib.Path(__file__).resolve().parent
 SOURCE = ROOT / "forgentex"
 REPO = ROOT.parent.parent
@@ -71,6 +73,7 @@ def manifest(package):
 CONTENT_TYPES = {
     ".json": "application/json",
     ".js": "application/javascript",
+    ".mjs": "application/javascript",
     ".md": "text/markdown",
     ".png": "image/png",
     ".txt": "text/plain",
@@ -91,6 +94,7 @@ def content_types(suffixes):
 
 
 def main():
+    fetch_pdfjs.fetch()
     package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
     out_dir = REPO / "target" / "vscode"
     out_dir.mkdir(parents=True, exist_ok=True)

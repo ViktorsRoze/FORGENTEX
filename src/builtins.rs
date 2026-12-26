@@ -101,6 +101,18 @@ const GROUPS: &[(&str, &[Row])] = &[
                 "Nanoseconds since the run started, on a clock that only moves forward, for measuring how long something takes. Counts like `time_now_ms` in a plain run.",
             ),
             reads(
+                "fn time_format(ms: i64, layout: str) -> str",
+                "An instant, in milliseconds since 1970 UTC, as text: `%Y-%m-%d %H:%M:%S` and `%L` milliseconds, `%a %A` weekday, `%b %B` month, `%j` day of the year, `%s` seconds since 1970, `%%`.",
+            ),
+            reads(
+                "fn time_parse(text: str, layout: str) -> Option[i64]",
+                "The instant a text names, read by the same layout, in UTC; `None` if it does not fit or is no real date.",
+            ),
+            reads(
+                "fn time_sleep_ms(ms: i64) -> void effects [clock.read]",
+                "Waits. A plain run does not: its clock moves on by `ms`.",
+            ),
+            reads(
                 "fn env_get(name: str) -> Option[str] effects [env.read]",
                 "The environment variable `name`, or `None` if it is unset. Only a `--live` run reads one, and only one it was granted, `--grant-env NAME`; any other traps.",
             ),
@@ -115,6 +127,64 @@ const GROUPS: &[(&str, &[Row])] = &[
             reads(
                 "fn random_seed(seed: i64) -> void effects [random]",
                 "Restarts the generator at `seed`.",
+            ),
+        ],
+    ),
+    (
+        "Files",
+        &[
+            reads(
+                "fn read_file(path: str) -> Result[str, str] effects [fs.read]",
+                "A file's text, or why it cannot be read, as `notes.txt: not found`. A run reaches files only when it is given them, `--allow fs.read` or `--allow fs.read:data`; without that the call stops it.",
+            ),
+            reads(
+                "fn read_bytes(path: str) -> Result[Vec[u8], str] effects [fs.read, alloc]",
+                "A file's bytes, or why it cannot be read.",
+            ),
+            reads(
+                "fn write_file(path: str, text: str) -> Result[void, str] effects [fs.write]",
+                "Writes a file, in place of what it held. Needs `--allow fs.write`.",
+            ),
+            reads(
+                "fn write_bytes(path: str, bytes: &[u8]) -> Result[void, str] effects [fs.write]",
+                "Writes a file's bytes, in place of what it held.",
+            ),
+            reads(
+                "fn append_file(path: str, text: str) -> Result[void, str] effects [fs.write]",
+                "Adds text at the end of a file, made if it is not there.",
+            ),
+            reads(
+                "fn list_dir(path: str) -> Result[Vec[str], str] effects [fs.read, alloc]",
+                "The names in a folder, sorted.",
+            ),
+            reads(
+                "fn file_exists(path: str) -> bool effects [fs.read]",
+                "Whether there is a file at `path`.",
+            ),
+            reads(
+                "fn dir_exists(path: str) -> bool effects [fs.read]",
+                "Whether there is a folder at `path`.",
+            ),
+            reads(
+                "fn make_dir(path: str) -> Result[void, str] effects [fs.write]",
+                "Makes a folder, and those above it. One that is there already is no error.",
+            ),
+            reads(
+                "fn remove_file(path: str) -> Result[void, str] effects [fs.write]",
+                "Removes a file; never a folder.",
+            ),
+        ],
+    ),
+    (
+        "HTTP and programs",
+        &[
+            reads(
+                "fn http_exchange(method: str, url: str, headers: Map[str, str], body: str) -> Result[Vec[str], str] effects [network.http, alloc]",
+                "What `import std.http` is made of; use its `http_get`, `http_post_json`, and `http_request`. One request and its response, `[status, body, name, value, ...]`, following redirects. Needs `--allow net:HOST` for every host it reaches.",
+            ),
+            reads(
+                "fn program_exchange(program: str, arguments: Vec[str], input: str) -> Result[Vec[str], str] effects [process.run, alloc]",
+                "What `import std.process` is made of; use its `run_program`. Runs a program to its end: `[exit status, output, error output]`. No shell reads the arguments. Needs `--allow run:PROGRAM`; the program is given no environment variable that this run was not.",
             ),
         ],
     ),
@@ -144,6 +214,82 @@ const GROUPS: &[(&str, &[Row])] = &[
             reads(
                 "fn pow(base: f64, exponent: f64) -> f64",
                 "`base` raised to `exponent`. Traps if the result is not a number.",
+            ),
+            reads(
+                "fn pi() -> f64",
+                "The ratio of a circle's circumference to its diameter, 3.141592653589793.",
+            ),
+            reads(
+                "fn sin(radians: f64) -> f64",
+                "The sine of an angle in radians.",
+            ),
+            reads(
+                "fn cos(radians: f64) -> f64",
+                "The cosine of an angle in radians.",
+            ),
+            reads(
+                "fn tan(radians: f64) -> f64",
+                "The tangent of an angle in radians.",
+            ),
+            reads(
+                "fn asin(value: f64) -> f64",
+                "The angle whose sine is `value`, from -pi/2 to pi/2. Traps outside -1 to 1.",
+            ),
+            reads(
+                "fn acos(value: f64) -> f64",
+                "The angle whose cosine is `value`, from 0 to pi. Traps outside -1 to 1.",
+            ),
+            reads(
+                "fn atan(value: f64) -> f64",
+                "The angle whose tangent is `value`, from -pi/2 to pi/2.",
+            ),
+            reads(
+                "fn atan2(y: f64, x: f64) -> f64",
+                "The angle of the point (`x`, `y`) from the x axis, from -pi to pi, in the right quadrant. `y` comes first.",
+            ),
+            reads(
+                "fn sinh(value: f64) -> f64",
+                "The hyperbolic sine.",
+            ),
+            reads(
+                "fn cosh(value: f64) -> f64",
+                "The hyperbolic cosine.",
+            ),
+            reads(
+                "fn tanh(value: f64) -> f64",
+                "The hyperbolic tangent.",
+            ),
+            reads(
+                "fn to_radians(degrees: f64) -> f64",
+                "Degrees as radians.",
+            ),
+            reads(
+                "fn to_degrees(radians: f64) -> f64",
+                "Radians as degrees.",
+            ),
+            reads(
+                "fn exp(value: f64) -> f64",
+                "e raised to `value`; `exp(1.0)` is e.",
+            ),
+            reads(
+                "fn log(value: f64) -> f64",
+                "The natural logarithm, in base e. Traps on zero or a negative number.",
+            ),
+            reads(
+                "fn log2(value: f64) -> f64",
+                "The logarithm in base 2. Traps on zero or a negative number.",
+            ),
+            reads(
+                "fn log10(value: f64) -> f64",
+                "The logarithm in base 10. Traps on zero or a negative number.",
+            ),
+            reads(
+                "fn cbrt(value: f64) -> f64",
+                "The cube root, of a negative number too.",
+            ),
+            reads(
+                "fn hypot(a: f64, b: f64) -> f64",
+                "The length of the hypotenuse, `sqrt(a*a + b*b)` without overflow on the way.",
             ),
             reads(
                 "fn floor(value: f64) -> f64",
@@ -237,6 +383,26 @@ const GROUPS: &[(&str, &[Row])] = &[
             reads(
                 "fn str_from_bytes(bytes: &[u8]) -> Option[str]",
                 "Text from UTF-8 bytes, or `None` if they are not UTF-8.",
+            ),
+            reads(
+                "fn str_matches(text: str, pattern: str) -> bool",
+                "Whether a regular expression matches anywhere in the text; `^` and `$` hold it to the ends. Write a backslash twice: `\\\\d+`. Takes time in proportion to the text, whatever the pattern.",
+            ),
+            reads(
+                "fn str_match_first(text: str, pattern: str) -> Option[str]",
+                "The first match.",
+            ),
+            reads(
+                "fn str_match_all(text: str, pattern: str) -> Vec[str] effects [alloc]",
+                "Every match, in order.",
+            ),
+            reads(
+                "fn str_match_groups(text: str, pattern: str) -> Option[Vec[str]] effects [alloc]",
+                "The first match and then each `( )` group in it, empty for one that took no part.",
+            ),
+            reads(
+                "fn str_match_replace(text: str, pattern: str, with: str) -> str",
+                "The text with every match replaced; in `with`, `$1` is a group, `$0` the match, `$$` a dollar sign.",
             ),
         ],
     ),
@@ -353,6 +519,18 @@ const GROUPS: &[(&str, &[Row])] = &[
                 "The values, in the order their keys were first set.",
             ),
             reads(
+                "fn map_get[K, V](map: Map[K, V], key: K) -> Option[V]",
+                "The value for `key`, or `None` if it has none.",
+            ),
+            reads(
+                "fn map_has[K, V](map: Map[K, V], key: K) -> bool",
+                "Whether the map has an entry for `key`.",
+            ),
+            changes(
+                "fn map_remove[K, V](map: Map[K, V], key: K) -> Option[V]",
+                "Takes the entry for `key` out, and gives its value back, or `None` if there was none.",
+            ),
+            reads(
                 "fn map_is_empty[K, V](map: Map[K, V]) -> bool",
                 "Whether the map has no entries.",
             ),
@@ -368,9 +546,26 @@ const GROUPS: &[(&str, &[Row])] = &[
     ),
     (
         "JSON",
-        &[reads(
+        &[
+            reads(
             "fn to_json[T](value: T) -> str",
             "The value as compact JSON: a struct an object with its fields in declared order, a list an array, a map with text keys an object, `None` null and `Some(x)` x, `Ok(x)` `{\"ok\":x}` and `Err(e)` `{\"err\":e}`, an enum variant its name or `{\"Name\":x}`. Traps on a value JSON cannot hold: a function, a float that is not finite, a map with other keys.",
+            ),
+            reads(
+                "fn from_json[T](text: str) -> Result[T, str]",
+                "JSON as a `T`, written with the type, `from_json[User](text)`: what `to_json` writes, read back. An unknown field is passed over, a missing one is `None` if the field is an `Option`. An `Err` says where: `items[2].price: expected a number, found \"x\"`.",
+            ),
+            reads(
+                "fn json_get(text: str, path: str) -> Option[str]",
+                "What stands at a path in JSON text, `user.roles[0].name`, for picking out one thing: text as itself, anything else as JSON.",
+            ),
+        ],
+    ),
+    (
+        "Notebook media",
+        &[reads(
+            "fn show_media(title: str, mime: str, bytes: &[u8]) -> void",
+            "Shows a file's bytes in a notebook as what `mime` names: a picture (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`, `image/svg+xml`), sound (`audio/wav`, `audio/mpeg`, `audio/ogg`), video (`video/mp4`, `video/webm`), a 3D model to turn (`model/stl`, `model/obj`, `model/gltf-binary`), a document (`application/pdf`, `text/csv`, `text/tab-separated-values`, `application/json`, `text/plain`, `text/x-latex`, and Word, Excel, and PowerPoint by their full types), a graph of nodes and edges (`application/vnd.forgentex.graph+json`), or a page (`text/html`). Traps on another type, on bytes that are not of the type, and past 8 MB. `str_bytes(text)` gives the bytes of SVG, OBJ, or HTML written as text.",
         )],
     ),
     (
@@ -461,6 +656,17 @@ pub fn lookup(name: &str) -> Option<&'static Builtin> {
         .copied()
 }
 
+/// A built-in called with a type written in brackets, `from_json[User]`, as
+/// the call's name holds it: the built-in, and the type.
+pub fn typed_call(name: &str) -> Option<(&'static str, crate::ast::Type)> {
+    let (base, rest) = name.split_once('[')?;
+    let base = TYPED_CALLS.iter().find(|known| **known == base)?;
+    Some((base, crate::ast::Type::parse(rest.strip_suffix(']')?)))
+}
+
+/// The built-ins that are told a type rather than finding it.
+pub const TYPED_CALLS: &[&str] = &["from_json"];
+
 /// The everyday built-ins the checker still types by hand, for suggesting a
 /// name; a test holds each to be one the checker knows.
 pub const HAND_TYPED: &[&str] = &[
@@ -488,9 +694,6 @@ pub const HAND_TYPED: &[&str] = &[
     "vec_contains",
     "map_new",
     "map_set",
-    "map_get",
-    "map_has",
-    "map_remove",
     "str_len",
     "str_concat",
     "str_slice",

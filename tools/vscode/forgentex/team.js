@@ -72,10 +72,21 @@ function notebookText(notebook, file) {
   return `The notebook${file ? ` ${file}` : ""}:\n<notebook>\n${notebook}\n</notebook>`;
 }
 
-const PROSE = "Answer in Markdown, as short as the question allows. Put code in fenced blocks. Do not introduce yourself.";
+const PROSE = [
+  "Answer in Markdown, as short as the question allows. Put code in fenced blocks. Do not introduce yourself.",
+  "Where a picture, a chart, a graph, a 3D shape, or an interactive page answers better than words, or is asked for, write it as a fenced block and the notebook draws it: ```svg for a picture or diagram, ```chart for JSON {\"kind\": \"bar\" or \"line\", \"title\", \"labels\": [text], \"series\": [{\"name\", \"values\": [number]}]}, ```graph for how things are connected, as JSON {\"nodes\": [{\"id\", \"label\", \"group\"}], \"edges\": [{\"from\", \"to\", \"label\"}]}, ```obj or ```stl for a 3D model, ```html for a page that needs no network. A title can follow the word: ```svg How it fits together."
+].join("\n");
+
+const MAY_ASK = [
+  "If only the person can settle something that would change your answer, ask instead of guessing: reply with nothing but",
+  "```question",
+  '{"questions": [{"text": "<one short question>", "options": ["<answer>", "<another>"]}]}',
+  "```",
+  "At most 3 questions, each with up to 5 likely answers. Do not ask what the notebook already says."
+].join("\n");
 
 function answerPrompt({ request, notebook, file }) {
-  return [GROUND, "", notebookText(notebook, file), "", `The question: ${request}`, "", PROSE].join("\n");
+  return [GROUND, "", notebookText(notebook, file), "", `The question: ${request}`, "", PROSE, MAY_ASK].join("\n");
 }
 
 /** One line per worker: what it is, and how its code has fared with the checker. */
@@ -104,8 +115,41 @@ function planPrompt({ request, notebook, file, workers, records = {}, problem })
     `- "cell" asks for one Forgentex code cell, checked by the compiler and added to the notebook. "answer" asks for prose: analysis, a review, an explanation.`,
     "- Each worker sees the notebook and its own part, not the request or the other parts, so write each part to stand alone.",
     `- If splitting would not help, reply {"tasks": []} and you will answer it yourself.`,
+    `- If only the person can settle something that would change the plan, reply {"questions": [{"text": "<one short question>", "options": ["<answer>", "<another>"]}]} instead, with at most 3 questions.`,
     ...(problem ? ["", `Your last reply could not be used: ${problem} Reply again, with JSON only.`] : [])
   ].join("\n");
+}
+
+/**
+ * The questions an agent has for the person, `[{ text, options }]`, if its
+ * reply is questions and not an answer; otherwise `null`.
+ */
+function parseQuestions(answer) {
+  const text = String(answer).trim();
+  const fenced = /^```question\s*\n([\s\S]*?)```$/m.exec(text);
+  const source = fenced ? fenced[1] : /^(?:```(?:json)?\s*)?\{\s*"questions"/.test(text) ? text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1) : null;
+  if (source === null) {
+    return null;
+  }
+  let asked;
+  try {
+    asked = JSON.parse(source).questions;
+  } catch (error) {
+    return null;
+  }
+  const items = (Array.isArray(asked) ? asked : [])
+    .filter((item) => item && typeof item.text === "string" && item.text.trim() !== "")
+    .slice(0, 3)
+    .map((item) => ({
+      text: item.text.trim(),
+      options: (Array.isArray(item.options) ? item.options : []).filter((one) => typeof one === "string" && one.trim() !== "").slice(0, 5)
+    }));
+  return items.length > 0 ? items : null;
+}
+
+/** What the person was asked and said, for the agent that asked. */
+function heardText(heard) {
+  return heard.map(({ text, answer }) => `- ${text} ${answer || "(No answer: decide, and say what you assumed.)"}`).join("\n");
 }
 
 /** The parts in a master's plan, or why it cannot be used. */
@@ -206,7 +250,8 @@ function answerCell({ run, title, note }) {
   const model = run.model || run.agent.model;
   const head = `> ${title || `${run.agent.icon} **${run.agent.name}**`}${model ? ` · ${model}` : ""} · ${seconds}s${used}`;
   const body = String(run.answer).replace(/\r\n?/g, "\n").trim();
-  return [head, "", body, ...(note ? ["", note] : [])].join("\n");
+  const heard = (run.heard || []).map(({ text, answer }) => `*You were asked: ${text} You said: ${answer || "nothing"}*`);
+  return [head, "", body, ...(heard.length > 0 ? ["", heard.join("  \n")] : []), ...(note ? ["", note] : [])].join("\n");
 }
 
 /** A master's instruction in a line: the whole of it is on the run's page. */
@@ -215,9 +260,61 @@ function brief(text) {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
-/** `base`, or `base_2` and on, whichever no cell in `notebook` is named. */
+function holdsJson(source, key) {
+  try {
+    return Array.isArray(JSON.parse(source)[key]);
+  } catch (error) {
+    return false;
+  }
+}
+
+const ARTIFACTS = {
+  svg: { mime: "image/svg+xml", noun: "picture", valid: (source) => source.includes("<svg") },
+  html: { mime: "text/html", noun: "page", valid: () => true },
+  obj: { mime: "model/obj", noun: "model", valid: (source) => /^\s*v /m.test(source) && /^\s*f /m.test(source) },
+  graph: { mime: "application/vnd.forgentex.graph+json", noun: "graph", valid: (source) => holdsJson(source, "edges") },
+  chart: { mime: "application/vnd.forgentex.chart+json", noun: "chart", valid: (source) => holdsJson(source, "series") },
+  stl: { mime: "model/stl", noun: "model", valid: (source) => /^\s*solid/.test(source) }
+};
+
+/**
+ * The pictures, models, and pages in an answer, as its fenced blocks give
+ * them: `{ shape, mime, noun, title, source, block }`, `block` being the text
+ * they stand as in the answer.
+ */
+function findArtifacts(answer) {
+  const found = [];
+  for (const match of answer.matchAll(/^```(svg|html|obj|stl|graph|chart)\b[ \t]*([^\n]*)\n([\s\S]*?)^```[ \t]*$/gm)) {
+    const [block, shape, title, body] = match;
+    const source = body.replace(/\s+$/, "");
+    const { mime, noun, valid } = ARTIFACTS[shape];
+    if (source !== "" && valid(source)) {
+      found.push({ shape, mime, noun, title: title.trim(), source, block });
+    }
+  }
+  return found;
+}
+
+/**
+ * An artifact as the file keeps it: a data section holding it, readable and
+ * in a diff, and a cell that shows it.
+ */
+function artifactCell(name, { shape, mime, source }, title) {
+  const body = source.split("\n").map((line) => (line.trim() === "" ? "" : `        ${line}`)).join("\n");
+  return [
+    `data ${name} ${shape}:`,
+    "    content:",
+    body,
+    "",
+    "",
+    `cell ${name} effects [alloc]:`,
+    `    show_media(${JSON.stringify(title)}, "${mime}", section_bytes("@data.${name}"))`
+  ].join("\n");
+}
+
+/** `base`, or `base_2` and on, whichever no cell or section in `notebook` is named. */
 function freeName(base, notebook) {
-  const taken = new Set(Array.from(notebook.matchAll(/^cell (\S+?):?(?=\s|$)/gm), (match) => match[1]));
+  const taken = new Set(Array.from(notebook.matchAll(/^(?:cell|data|blob) (\S+?):?(?=\s|$)/gm), (match) => match[1]));
   let name = base;
   for (let n = 2; taken.has(name); n += 1) {
     name = `${base}_${n}`;
@@ -238,6 +335,8 @@ function freeName(base, notebook) {
  *   ask(run, prompt)    ask the run's agent; resolves with the run settled
  *   writeCell(run)      have the run's agent write a checked cell and insert it
  *   insertAnswer(run, prose)      add an answer to the notebook
+ *   askPerson(run, questions)     the person's answers, one text each, or
+ *                       `null` if they left it to the agent
  *   shuffle(list)       a random order, for the council's letters
  */
 async function runTask(task, deps) {
@@ -252,9 +351,26 @@ async function runTask(task, deps) {
     task.ended = Date.now();
     return task;
   };
+  // An agent may answer with questions; it then hears what the person said,
+  // and is asked again. Twice at most, so it gets to an answer.
+  const ask = async (run, prompt) => {
+    run.heard = [];
+    for (let round = 0; ; round += 1) {
+      await deps.ask(run, run.heard.length > 0 ? `${prompt}\n\nYou asked the person, who answered:\n${heardText(run.heard)}\nNow reply without asking those again.` : prompt);
+      const questions = run.status === "answered" && round < 2 && deps.askPerson ? parseQuestions(run.answer) : null;
+      if (!questions) {
+        return run;
+      }
+      const said = await deps.askPerson(run, questions);
+      if (stopped() || run.status === "stopped") {
+        return run;
+      }
+      run.heard.push(...questions.map(({ text }, index) => ({ text, answer: said ? said[index] : "" })));
+    }
+  };
   const answer = async (agent, title) => {
     const run = deps.start(agent, "answer", task.request);
-    await deps.ask(run, answerPrompt(context));
+    await ask(run, answerPrompt(context));
     if (run.status === "answered") {
       await deps.insertAnswer(run, answerCell({ run, title }));
     }
@@ -302,7 +418,7 @@ async function runTask(task, deps) {
   const planning = deps.start(master, "plan", "Split the work");
   let plan = { ok: false, problem: null };
   for (let attempt = 1; attempt <= 2 && !plan.ok; attempt += 1) {
-    await deps.ask(planning, planPrompt({ ...context, workers, records: deps.records, problem: plan.problem }));
+    await ask(planning, planPrompt({ ...context, workers, records: deps.records, problem: plan.problem }));
     if (planning.status !== "answered") {
       return finish("failed", planning.error);
     }
@@ -312,6 +428,10 @@ async function runTask(task, deps) {
     planning.status = "failed";
     planning.error = `the plan could not be used: ${plan.problem}`;
     return finish("failed", planning.error);
+  }
+  const heard = planning.heard;
+  if (heard.length > 0) {
+    context.request = `${task.request}\nThe person was asked, and answered:\n${heardText(heard)}`;
   }
   if (plan.parts.length === 0) {
     const run = await answer(master, masterTitle);
@@ -324,7 +444,7 @@ async function runTask(task, deps) {
         await deps.writeCell(run);
         return run;
       }
-      await deps.ask(run, answerPrompt({ ...context, request: part.task }));
+      await ask(run, answerPrompt({ ...context, request: part.task }));
       if (run.status === "answered") {
         await deps.insertAnswer(run, answerCell({ run, note: `*Asked by the master: ${brief(part.task)}*` }));
       }
@@ -337,11 +457,12 @@ async function runTask(task, deps) {
   if (runs.every((run) => run.status === "failed")) {
     return finish("failed", `no worker finished its part. ${runs[0].agent.name}: ${runs[0].error}`);
   }
-  const last = deps.start(master, "answer", "Write the answer from the results");
+  const last = deps.start(master, "final", "Write the answer from the results");
   await deps.ask(last, finishPrompt({ ...context, runs }));
   if (last.status !== "answered") {
     return finish("failed", last.error);
   }
+  last.heard = heard;
   await deps.insertAnswer(last, answerCell({ run: last, title: masterTitle }));
   return finish("done");
 }
@@ -352,10 +473,13 @@ module.exports = {
   answerPrompt,
   planPrompt,
   parsePlan,
+  parseQuestions,
   finishPrompt,
   judgePrompt,
   answerCell,
   freeName,
+  findArtifacts,
+  artifactCell,
   tokens,
   runTask
 };

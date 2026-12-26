@@ -21,3 +21,9 @@ examples/apps/wav_waveform/input/*.wav
 # The isolated tokenizer used to measure token cost (tools/tokenizer/README.md)
 /tools/tokenizer/.venv
 /tools/tokenizer/.cache
+
+# The PDF viewer the extension carries, fetched by tools/vscode/fetch_pdfjs.py
+/tools/vscode/forgentex/vendor
+
+# Python bytecode the packaging scripts leave behind
+__pycache__/

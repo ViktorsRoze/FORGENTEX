@@ -664,7 +664,7 @@ Argument notation used below:
 
 | Command | Purpose |
 |---|---|
-| `fgx run <file> [--live …] [--seed N] [-- <argument>…]` | Run the program's `main`, connected to standard input, output, and error; what `main` returns is the exit status. See [running a program](docs/programs.md). |
+| `fgx run <file> [--allow fs.read,net:host,…] [--live …] [--seed N] [-- <argument>…]` | Run the program's `main`, connected to standard input, output, and error; what `main` returns is the exit status. See [running a program](docs/programs.md) and [reaching files, web services, and other programs](docs/outside_world.md). |
 | `fgx run <file> --entry <function> [--json-input <file>] [--backend interp]` | Call one function with JSON arguments and print its result, final bindings, and anything it printed as JSON. |
 | `fgx builtins [<filter>] [--json]` | List the built-in functions with their headers (types, bounds, effects) and what each does, from the table the checker reads. |
 | `fgx app-run <project> [--arg <v>]... [--json]` | Run a manifest-backed `hosted_io` function or source-declared governed `pipeline` after compatibility and supply-chain checks. Hosted apps provide scoped bounded file operations; pipeline apps add aggregate compute/memory limits, native artifact verification, and host-controlled no-clobber publication. Reports use the runtime-specific versioned schema; pre-dispatch JSON failures use `forgentex.application_error.v1`. See [the application runtime contract](docs/application_runtime.md). |
@@ -856,6 +856,7 @@ for production commitments. The standing limits are listed in the
 - [Public 0.1 execution matrix](docs/public_0_1_execution_matrix.md)
 - [Public 0.1 compatibility contract](docs/public_0_1_compatibility.md)
 - [V3 progress ledger](docs/v3_progress.md)
+- [Ready for real projects: plan and progress](docs/real_projects_plan.md)
 - [Gap-closure plan](docs/gap_closure_plan.md)
 - [Human grammar](docs/grammar_human_fgx.md) and [agent grammar](docs/grammar_agent_fgai.md)
 - [Agent workbench protocol](docs/agent_workbench_protocol.md)

@@ -52,12 +52,13 @@ fn bad() -> u8:
 
 #[test]
 fn builtin_effects_require_explicit_capabilities() {
-    let missing = diagnostics("fn bad() -> u8:\n    return io_read()\n");
+    let missing = diagnostics("fn bad() -> u8:\n    return u8(read_input().len)\n");
     let json = diagnostics_to_json(&missing);
     assert!(json.contains("\"error\": \"undeclared_effect\""));
     assert!(json.contains("\"expected\": \"io.read\""));
 
-    let declared = diagnostics("fn ok() -> u8 effects [io.read]:\n    return io_read()\n");
+    let declared =
+        diagnostics("fn ok() -> u8 effects [io.read]:\n    return u8(read_input().len)\n");
     assert_eq!(declared, Vec::new());
 }
 
@@ -89,7 +90,7 @@ fn safe_functions_cannot_claim_raw_memory_or_assembly_effects() {
 fn effects_command_json_shape_is_stable() {
     let source = "\
 fn read_byte() -> u8 effects [io.read]:
-    return io_read()
+    return u8(read_input().len)
 ";
     let program = parse_file(Path::new("effects.fgx"), source).unwrap();
     let json = effects_to_json(&analyze(&program));
@@ -117,7 +118,7 @@ fn semantic_patch_review_reports_effect_changes() {
 fn semantic_patch_can_add_effect_declaration_directly() {
     let program = parse_file(
         Path::new("effect_patch.fgx"),
-        "fn read() -> u8:\n    return io_read()\n",
+        "fn read() -> u8:\n    return u8(read_input().len)\n",
     )
     .unwrap();
     let result = apply_patch(program, "PATCH @function.read\nADD_EFFECT io.read\n").unwrap();

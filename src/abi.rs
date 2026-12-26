@@ -595,7 +595,7 @@ fn function_abi(function: &FunctionDecl, model: &AbiModel) -> FunctionAbi {
         params: function
             .params
             .iter()
-            .map(|param| format!("{}:{}", param.name, param.ty.to_agent()))
+            .map(|param| format!("{}:{}", param.name, param.agent_type()))
             .collect(),
         ret: function.ret.to_agent(),
     }

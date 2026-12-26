@@ -15,6 +15,8 @@ import subprocess
 import sys
 import zipfile
 
+import fetch_pdfjs
+
 ROOT = pathlib.Path(__file__).resolve().parent
 SOURCE = ROOT / "forgentex"
 REPO = ROOT.parent.parent
@@ -25,6 +27,7 @@ def main():
     npx = shutil.which("npx")
     if npx is None:
         sys.exit("npx not found: install Node.js to package for the Marketplace")
+    fetch_pdfjs.fetch()
     package = json.loads((SOURCE / "package.json").read_text(encoding="utf-8"))
     out_dir = REPO / "target" / "vscode" / "marketplace"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -36,6 +39,9 @@ def main():
         sys.exit(code)
     with zipfile.ZipFile(target) as archive:
         tests = [name for name in archive.namelist() if name.startswith("extension/test/")]
+        whole = "extension/vendor/pdfjs/pdf.min.mjs" in archive.namelist()
+    if not whole:
+        sys.exit("the package lacks its PDF viewer, vendor/pdfjs")
     if tests:
         sys.exit(f"the package holds test files: {', '.join(tests)}")
     print(f"ready to upload: {target.relative_to(REPO).as_posix()}")

@@ -85,6 +85,17 @@ pub fn lex(file: &str, source: &str) -> LexedFile {
                 comments.push(parse_comment(file, line_no, col, raw_line.len() + 1, &text));
                 break;
             }
+            if ch == 'f' && starts_format_string(&chars, index) {
+                if let Ok(end) = format_string_end(&chars, index) {
+                    tokens.push(Token {
+                        kind: TokenKind::String,
+                        lexeme: chars[index..end].iter().collect(),
+                        span: SourceSpan::new(file, line_no, col, line_no, end + 1),
+                    });
+                    index = end;
+                    continue;
+                }
+            }
             if ch.is_ascii_alphabetic() || ch == '_' {
                 let start = index;
                 index += 1;
@@ -226,6 +237,89 @@ pub fn lex(file: &str, source: &str) -> LexedFile {
         comments,
         diagnostics,
     }
+}
+
+/// Where the format string starting at `start`, at its `f`, ends: past the
+/// quote that closes it, and not a quote inside a `{...}` hole, which belongs
+/// to a string in the hole's expression. Or what was left open.
+pub(crate) fn format_string_end(chars: &[char], start: usize) -> Result<usize, &'static str> {
+    let mut index = start + 2;
+    let mut in_hole = false;
+    let mut in_hole_string = false;
+    let mut escaped = false;
+    while index < chars.len() {
+        let current = chars[index];
+        index += 1;
+        if escaped {
+            escaped = false;
+            // `\u{1F600}`: the braces belong to the escape.
+            if current == 'u' && !in_hole && chars.get(index) == Some(&'{') {
+                while index < chars.len() && chars[index] != '}' {
+                    index += 1;
+                }
+                index = (index + 1).min(chars.len());
+            }
+        } else if current == '\\' {
+            escaped = true;
+        } else if in_hole_string {
+            in_hole_string = current != '"';
+        } else if in_hole {
+            match current {
+                '"' => in_hole_string = true,
+                '}' => in_hole = false,
+                _ => {}
+            }
+        } else {
+            match current {
+                '"' => return Ok(index),
+                '{' if chars.get(index) == Some(&'{') => index += 1,
+                '}' if chars.get(index) == Some(&'}') => index += 1,
+                '{' => in_hole = true,
+                _ => {}
+            }
+        }
+    }
+    // A hole left open swallows the closing quote, so say which.
+    Err(if in_hole {
+        "unclosed '{' in format string"
+    } else {
+        "unterminated format string"
+    })
+}
+
+/// Where a line's comment starts, in bytes: at a `#` that is in no string.
+pub(crate) fn comment_start(line: &str) -> Option<usize> {
+    if !line.contains('#') {
+        return None;
+    }
+    let chars = line.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '#' => return Some(chars[..index].iter().map(|ch| ch.len_utf8()).sum()),
+            'f' if starts_format_string(&chars, index) => {
+                index = format_string_end(&chars, index).unwrap_or(chars.len());
+            }
+            '"' => {
+                index += 1;
+                while index < chars.len() && chars[index] != '"' {
+                    index += if chars[index] == '\\' { 2 } else { 1 };
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Whether an `f` at `index` opens a format string, and is not a name's end.
+fn starts_format_string(chars: &[char], index: usize) -> bool {
+    chars.get(index + 1) == Some(&'"')
+        && !index
+            .checked_sub(1)
+            .is_some_and(|before| chars[before].is_alphanumeric() || chars[before] == '_')
+        && chars[index + 1..].iter().collect::<String>() != "\"\"\""
 }
 
 /// Whether a line of code, trimmed, opens a text block: it ends with a `"""`

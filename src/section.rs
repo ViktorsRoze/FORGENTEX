@@ -351,7 +351,7 @@ fn validate_note(
     }
 }
 
-fn item_id(item: &Item) -> &str {
+pub(crate) fn item_id(item: &Item) -> &str {
     match item {
         Item::Const(decl) => &decl.id,
         Item::Struct(decl) => &decl.id,
@@ -394,6 +394,11 @@ const TEXT_SHAPES: &[(&str, &str)] = &[
     ("txt", "txt"),
     ("toml", "toml"),
     ("ini", "ini"),
+    ("svg", "svg"),
+    ("html", "html"),
+    ("htm", "html"),
+    ("tex", "tex"),
+    ("obj", "obj"),
 ];
 
 /// The media type recorded for a file extension. An unknown extension gets the
@@ -404,6 +409,18 @@ const MEDIA_TYPES: &[(&str, &str)] = &[
     ("jpeg", "image/jpeg"),
     ("gif", "image/gif"),
     ("webp", "image/webp"),
+    ("bmp", "image/bmp"),
+    ("ogg", "audio/ogg"),
+    ("stl", "model/stl"),
+    ("glb", "model/gltf-binary"),
+    (
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
     ("wav", "audio/wav"),
     ("mp3", "audio/mpeg"),
     ("flac", "audio/flac"),

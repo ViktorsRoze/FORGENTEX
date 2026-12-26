@@ -286,6 +286,26 @@
         "title": "Check Sign-ins",
         "category": "Forgentex",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "forgentex.notebook.addFile",
+        "title": "Add File to Notebook…",
+        "shortTitle": "Add File",
+        "category": "Forgentex",
+        "icon": "$(new-file)"
+      },
+      {
+        "command": "forgentex.notebook.showGraph",
+        "title": "Knowledge Graph of Notebook",
+        "shortTitle": "Graph",
+        "category": "Forgentex",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "forgentex.agents.answer",
+        "title": "Answer an Agent's Question",
+        "category": "Forgentex",
+        "icon": "$(comment)"
       }
     ],
     "menus": {
@@ -379,6 +399,11 @@
       ],
       "view/item/context": [
         {
+          "command": "forgentex.agents.answer",
+          "when": "view == forgentex.agents && viewItem == run.asking",
+          "group": "inline@5"
+        },
+        {
           "command": "forgentex.fsPreviewBlob",
           "when": "view == forgentex.projectFilesystem && viewItem == forgentex.blob",
           "group": "inline@10"
@@ -390,7 +415,7 @@
         },
         {
           "command": "forgentex.agents.stop",
-          "when": "view == forgentex.agents && viewItem =~ /^(run|task)\\.running$/",
+          "when": "view == forgentex.agents && viewItem =~ /^(run|task)\\.(running|asking)$/",
           "group": "inline@10"
         },
         {
@@ -475,6 +500,14 @@
         {
           "command": "forgentex.agents.signIn",
           "when": "false"
+        },
+        {
+          "command": "forgentex.notebook.addFile",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.notebook.showGraph",
+          "when": "notebookType == forgentex-notebook"
         }
       ],
       "notebook/toolbar": [
@@ -486,6 +519,16 @@
         {
           "command": "forgentex.agents.ask",
           "group": "navigation/forgentex@1",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.notebook.addFile",
+          "group": "navigation/forgentex@1",
+          "when": "notebookType == forgentex-notebook"
+        },
+        {
+          "command": "forgentex.notebook.showGraph",
+          "group": "navigation/forgentex@4",
           "when": "notebookType == forgentex-notebook"
         },
         {
@@ -543,6 +586,11 @@
           "type": "boolean",
           "default": false,
           "description": "Run notebook cells live (fgx notebook run --live): a cell's call to a foreign capsule runs its Python, C, Rust, or other code in that language's real runtime. Off, such a call stops the cell, and runs stay deterministic."
+        },
+        "forgentex.notebookAllow": {
+          "type": "string",
+          "default": "",
+          "description": "What notebook cells may reach, as for `fgx run --allow`: for example `fs.read:data,net:api.example.com,run:git`. Empty, a cell that reads a file or asks a web service stops and names what to add."
         },
         "forgentex.checkOnType": {
           "type": "boolean",
@@ -726,6 +774,20 @@
       {
         "view": "forgentex.agents",
         "contents": "No coding agent was found. Forgentex writes notebook cells with Claude Code, Codex, or Google Antigravity, when their VS Code extensions are installed.\n[Generate a Cell](command:forgentex.agents.generate)"
+      }
+    ],
+    "notebookRenderer": [
+      {
+        "id": "forgentex-renderer",
+        "displayName": "Forgentex media and AI board",
+        "entrypoint": "./renderer.js",
+        "mimeTypes": [
+          "application/vnd.forgentex.media+json",
+          "application/vnd.forgentex.board+json",
+          "application/vnd.forgentex.file",
+          "application/vnd.forgentex.chart+json"
+        ],
+        "requiresMessaging": "optional"
       }
     ]
   },

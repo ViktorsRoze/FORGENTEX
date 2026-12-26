@@ -384,7 +384,12 @@ async function checkDocument(document, collection, options) {
 
   try {
     const cwd = workspaceRootFor(document.isUntitled ? undefined : document.uri.fsPath);
-    const output = await runFgx(["check", target, "--json"], cwd, { quiet });
+    const output = await runFgx(
+      // A scratch copy finds its imports where the document is.
+      ["check", target, "--json", ...(document.isUntitled ? [] : ["--at", document.uri.fsPath])],
+      cwd,
+      { quiet }
+    );
     const parsed = parseJsonOrFallback(output);
     const diagnostics = (parsed.diagnostics || []).map((item) => {
       // `forgentex.diagnostics.v1` names the code `error` and carries no

@@ -473,11 +473,12 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let file = required_arg(args, 0, "check <file> --json")?;
-    let program = read_program(file)?;
-    let mut diagnostics = check(&program);
+    let linked = read_linked(file, args)?;
+    let program = &linked.program;
+    let mut diagnostics = linked.check();
     if let Some(triple) = option_value(args, "--target") {
-        diagnostics.extend(check_program_target(&program, triple));
-        diagnostics.extend(check_simd_fallbacks(&program, triple));
+        diagnostics.extend(check_program_target(program, triple));
+        diagnostics.extend(check_simd_fallbacks(program, triple));
     }
     if args.iter().any(|arg| arg == "--json") {
         println!("{}", diagnostics_to_json(&diagnostics));
@@ -1149,6 +1150,7 @@ fn item_hash(item: &crate::ast::Item) -> String {
     let program = crate::ast::Program {
         items: vec![item.clone()],
         elide: Default::default(),
+        header: Default::default(),
     };
     crate::patch::node_hash(&program, crate::ast::item_node_id(item)).unwrap_or_default()
 }
@@ -2886,14 +2888,16 @@ fn cmd_patch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// What a `--live` run may reach, from its flags, or `None` without `--live`:
-/// capsules call their real runtimes, and files, endpoints, and environment
-/// variables are reachable as granted. Shared by `fgx run` and
-/// `fgx notebook run`, so both grant the same way.
-fn live_grants(args: &[String]) -> Option<crate::interp::LiveGrants> {
-    if !args.iter().any(|arg| arg == "--live") {
-        return None;
-    }
+/// What a run may reach outside itself.
+///
+/// `--allow` names each thing, and may be given more than once:
+/// `--allow fs.read,fs.write:out,net:api.example.com,env:TOKEN,run:git`.
+/// `capsules` lets foreign code run. `--live` with `--grant-fs`,
+/// `--grant-net`, and `--grant-env` is the older way to say the same, and
+/// always lets capsules run. With neither, a run touches nothing and repeats
+/// exactly.
+fn live_grants(args: &[String]) -> Result<Option<crate::interp::LiveGrants>, String> {
+    let live = args.iter().any(|arg| arg == "--live");
     let split = |value: &str| {
         value
             .split(',')
@@ -2901,33 +2905,56 @@ fn live_grants(args: &[String]) -> Option<crate::interp::LiveGrants> {
             .filter(|item| !item.is_empty())
             .collect::<Vec<_>>()
     };
-    // rt.3: warm workers (one persistent process per capsule) are the
-    // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
-    // auto-respawn on worker death. `--cold` restores per-call spawn;
-    // `--warm` is accepted for compatibility (it is the default).
-    let warm = !args.iter().any(|arg| arg == "--cold");
-    // `--trusted` is the operator's explicit acceptance that managed
-    // capsules may run even when they declare limits the runtime cannot
-    // enforce; those are waived and named in the call's receipt. Every
-    // enforceable limit still applies. A capsule can never grant this.
-    Some(crate::interp::LiveGrants {
+    let allowed = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--allow")
+        .flat_map(|pair| split(&pair[1]))
+        .collect::<Vec<_>>();
+    if !live && !args.iter().any(|arg| arg == "--allow") {
+        return Ok(None);
+    }
+    let listed = |option: &str| option_value(args, option).map(split).unwrap_or_default();
+    let mut grants = crate::interp::LiveGrants {
         capsule_effects: option_value(args, "--allow-effects").map(split),
-        fs: option_value(args, "--grant-fs")
-            .map(split)
-            .unwrap_or_default(),
-        net: option_value(args, "--grant-net")
-            .map(split)
-            .unwrap_or_default(),
-        env: option_value(args, "--grant-env")
-            .map(split)
-            .unwrap_or_default(),
+        fs: listed("--grant-fs"),
+        net: listed("--grant-net"),
+        env: listed("--grant-env"),
+        run: Vec::new(),
+        capsules: live,
         policy: crate::interp::CapsulePolicy {
-            warm,
+            // rt.3: warm workers (one persistent process per capsule) are the
+            // DEFAULT for live runs — measured 8.6-9.8x on 10-call loops, with
+            // auto-respawn on worker death. `--cold` restores per-call spawn;
+            // `--warm` is accepted for compatibility (it is the default).
+            warm: !args.iter().any(|arg| arg == "--cold"),
+            // `--trusted` is the operator's explicit acceptance that managed
+            // capsules may run even when they declare limits the runtime
+            // cannot enforce; those are waived and named in the call's
+            // receipt. Every enforceable limit still applies. A capsule can
+            // never grant this.
             managed: crate::managed_exec::ManagedPolicy {
                 trusted: args.iter().any(|arg| arg == "--trusted"),
             },
         },
-    })
+    };
+    for item in allowed {
+        match item.split_once(':') {
+            _ if item == "capsules" => grants.capsules = true,
+            _ if item == "fs.read" || item == "fs.write" => grants.fs.push(item),
+            Some(("fs.read" | "fs.write", folder)) if !folder.is_empty() => grants.fs.push(item),
+            Some(("net", host)) if !host.is_empty() => {
+                grants.net.push(host.to_ascii_lowercase());
+            }
+            Some(("env", name)) if !name.is_empty() => grants.env.push(name.to_string()),
+            Some(("run", program)) if !program.is_empty() => grants.run.push(program.to_string()),
+            _ => {
+                return Err(format!(
+                    "--allow does not know '{item}'; it takes fs.read, fs.write, fs.read:FOLDER, fs.write:FOLDER, net:HOST, env:NAME, run:PROGRAM, and capsules"
+                ))
+            }
+        }
+    }
+    Ok(Some(grants))
 }
 
 /// `fgx notebook run <file> [--json] [--through <cell-id>]`: run a file's
@@ -2944,7 +2971,7 @@ fn cmd_notebook(args: &[String]) -> Result<(), String> {
         _ => return Err(format!("usage: fgx {usage}")),
     }
     let file = required_arg(args, 1, usage)?;
-    let program = read_checked_notebook(file)?;
+    let program = read_checked_notebook(file, args)?;
     let through = option_value(args, "--through");
     if let Some(target) = through {
         let known = program
@@ -2955,7 +2982,7 @@ fn cmd_notebook(args: &[String]) -> Result<(), String> {
             return Err(format!("{file} has no cell {target}"));
         }
     }
-    let run = crate::interp::notebook::run_notebook_live(&program, through, live_grants(args));
+    let run = crate::interp::notebook::run_notebook_live(&program, through, live_grants(args)?);
     if args.iter().any(|arg| arg == "--json") {
         print!("{}", run.to_json());
     } else {
@@ -2976,21 +3003,21 @@ fn cmd_notebook(args: &[String]) -> Result<(), String> {
 
 /// A notebook file that parses, has cells, and checks clean: the only kind
 /// that runs.
-fn read_checked_notebook(file: &str) -> Result<crate::ast::Program, String> {
-    let program = read_program(file)?;
-    if !crate::notebook::is_notebook(&program) {
+fn read_checked_notebook(file: &str, args: &[String]) -> Result<crate::ast::Program, String> {
+    let linked = read_linked(file, args)?;
+    if !crate::notebook::is_notebook(&linked.program) {
         return Err(format!(
             "{file} has no cells; a notebook is a file with `cell` items"
         ));
     }
-    let diagnostics = check(&program);
+    let diagnostics = linked.check();
     if !diagnostics.is_empty() {
         return Err(format!(
             "notebook has diagnostics and was not run:\n{}",
             diagnostics_to_lines(&diagnostics)
         ));
     }
-    Ok(program)
+    Ok(linked.program)
 }
 
 /// `fgx notebook render <file> [--out <file>] [--fragment]`: run a notebook
@@ -3002,8 +3029,8 @@ fn read_checked_notebook(file: &str) -> Result<crate::ast::Program, String> {
 /// exits as `run` does.
 fn cmd_notebook_render(args: &[String], usage: &str) -> Result<(), String> {
     let file = required_arg(args, 1, usage)?;
-    let program = read_checked_notebook(file)?;
-    let run = crate::interp::notebook::run_notebook_live(&program, None, live_grants(args));
+    let program = read_checked_notebook(file, args)?;
+    let run = crate::interp::notebook::run_notebook_live(&program, None, live_grants(args)?);
     let form = if args.iter().any(|arg| arg == "--fragment") {
         crate::interp::notebook_html::PageForm::Fragment
     } else {
@@ -3080,14 +3107,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         Some(split) => (&args[..split], &args[split + 1..]),
         None => (args, &args[args.len()..]),
     };
-    let mut program = read_program(file)?;
-    let diagnostics = check(&program);
+    let linked = read_linked(file, args)?;
+    let diagnostics = linked.check();
     if !diagnostics.is_empty() {
         return Err(format!(
             "program has diagnostics and was not run:\n{}",
             diagnostics_to_lines(&diagnostics)
         ));
     }
+    let mut program = linked.program;
     // v3.2: `--opt` runs the dependency-free optimizer on the checked program
     // (in memory only) before executing.
     if args.iter().any(|arg| arg == "--opt") {
@@ -3109,7 +3137,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // plain run stays deterministic and touches nothing. `--allow-effects
     // a,b` restricts capsule effects; `--grant-fs fs.read,fs.write` grants
     // filesystem capabilities; `--grant-net host,...` allowlists endpoints.
-    let live = if args.iter().any(|arg| arg == "--live") {
+    let live = if args.iter().any(|arg| arg == "--live" || arg == "--allow") {
         let backend_kind =
             backend_by_name(backend).ok_or_else(|| format!("unknown backend '{backend}'"))?;
         if backend_kind.info().name != "interp" {
@@ -3118,7 +3146,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 backend_kind.info().name
             ));
         }
-        live_grants(args)
+        live_grants(args)?
     } else {
         None
     };
@@ -3147,6 +3175,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     grants.fs,
                     grants.net,
                     grants.env,
+                    grants.run,
                     grants.policy
                 )?
             );
@@ -3612,6 +3641,14 @@ fn read_program(file: &str) -> Result<crate::ast::Program, String> {
     parse_file(path, &source).map_err(|err| format!("failed to parse {file}: {err}"))
 }
 
+/// A file with the modules it imports. `--at <path>` looks for them as if the
+/// file were there: an editor checks an unsaved buffer from a scratch copy.
+fn read_linked(file: &str, args: &[String]) -> Result<crate::imports::Linked, String> {
+    let program = read_program(file)?;
+    let place = option_value(args, "--at").unwrap_or(file);
+    Ok(crate::imports::link(Path::new(place), program))
+}
+
 fn required_arg<'a>(args: &'a [String], index: usize, usage: &str) -> Result<&'a str, String> {
     args.get(index)
         .map(|arg| arg.as_str())
@@ -3744,7 +3781,7 @@ Commands:\n\
   fgx fs extract <file> --out <dir> [--json]\n\
   fgx effects <file> --json\n\
   fgx patch <source> <patch> --review|--check-only|--emit-review-json [--codebook <file>] [--project <path>]\n\
-  fgx run <file> [--live ...] [--seed N] [-- <argument>...]\n\
+  fgx run <file> [--allow fs.read,fs.write:dir,net:host,env:NAME,run:program] [--live ...] [--seed N] [-- <argument>...]\n\
   fgx run <file> --entry <function> [--json-input <file>] [--backend interp] [--seed N]\n\
   fgx notebook run <file> [--json] [--through <cell-id>]\n\
   fgx notebook render <file> [--out <file>] [--fragment]\n\

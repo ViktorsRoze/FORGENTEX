@@ -46,6 +46,9 @@ Two larger examples are
   is, because `fgx fmt` does not keep comments yet.
 - **Two views of one program:** *Show Human/Agent Views* opens `.fgx` and
   `.fgai` side by side.
+- **Files in notebooks:** add pictures, sound (waveform and spectrogram), video,
+  PDF, Word, Excel, PowerPoint, CSV, JSON, LaTeX, 3D models, or pages, and see
+  them in place.
 - **Notebooks:** any `.fgx` file opens as a notebook, with tables and charts
   under the cells, and saves back as plain `.fgx`. Each cell is tagged with
   its language, and the toolbar switches every cell between the two syntaxes.
@@ -86,6 +89,14 @@ starts with a name and press its send button:
 - **Second opinion** on a code cell has another agent review it, never the one
   that wrote it.
 - **Generate** asks one or several agents for a cell, to compare.
+- **Watch them work.** A cell under the question shows what each AI is doing and
+  its words as they arrive; stopping the cell stops them.
+- **They can ask you.** An agent that needs a decision asks under your question,
+  with buttons for likely answers.
+- **Pictures, charts, graphs, 3D models, and pages** in an answer are drawn in
+  the notebook.
+- **Knowledge graph:** see what the notebook is made of, what uses what, and
+  which AI wrote or answered what.
 - **The Agents view** shows who is signed in, each account's model, what each
   is working on, and the tokens used this session.
 
@@ -103,6 +114,7 @@ Nothing is sent until you ask.
 |---|---|---|
 | `forgentex.fgxPath` | `fgx` | Path to `fgx`. |
 | `forgentex.notebookLive` | `false` | Run foreign code called from notebook cells. This runs real programs on your machine, so turn it on only for notebooks you trust. |
+| `forgentex.notebookAllow` | *(empty)* | What notebook cells may reach: `fs.read:data,net:api.example.com,run:git`. |
 | `forgentex.checkOnType` | `true` | Check while typing. |
 | `forgentex.checkDelayMs` | `400` | Delay before a check while typing, at least `200`. |
 | `forgentex.languageServiceMode` | `cli` | `disabled` turns off checks and formatting. |

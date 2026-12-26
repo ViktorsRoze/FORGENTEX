@@ -179,7 +179,7 @@ const MODULES: &[StdModule] = &[
     },
     StdModule {
         name: "core.net",
-        purpose: "capability-scoped network API names for HTTP, TCP, UDP, and WebSocket demos",
+        purpose: "simulated network calls for demos and tests, which reach nothing; use std.http for real requests",
         functions: &[
             "core_net_http_get",
             "core_net_http_post",
@@ -235,6 +235,16 @@ const MODULES: &[StdModule] = &[
             "core_agent_signed_patch_hash",
             "core_agent_log_secret",
         ],
+    },
+    StdModule {
+        name: "std.http",
+        purpose: "HTTP and HTTPS requests to the hosts a run allows",
+        functions: &["http_request", "http_get", "http_post_json", "http_ok"],
+    },
+    StdModule {
+        name: "std.process",
+        purpose: "running the other programs a run allows",
+        functions: &["run_program_with", "run_program"],
     },
 ];
 
@@ -299,6 +309,11 @@ const EMBEDDED_SOURCES: &[(&str, &str)] = &[
         "core/target.fgx",
         include_str!("../stdlib/src/core/target.fgx"),
     ),
+    ("std/http.fgx", include_str!("../stdlib/src/std/http.fgx")),
+    (
+        "std/process.fgx",
+        include_str!("../stdlib/src/std/process.fgx"),
+    ),
 ];
 
 /// Every embedded module as `(path relative to the source root, source)`.
@@ -343,6 +358,15 @@ pub fn standard_library_root() -> PathBuf {
 /// It is a label, not a directory.
 pub fn standard_library_source_root() -> PathBuf {
     PathBuf::from(EMBEDDED_PACKAGE).join("src")
+}
+
+/// The `std` module that declares a function, for a program that calls it
+/// without the import.
+pub fn std_module_with(function: &str) -> Option<&'static str> {
+    MODULES
+        .iter()
+        .find(|module| module.name.starts_with("std.") && module.functions.contains(&function))
+        .map(|module| module.name)
 }
 
 pub fn is_standard_module(name: &str) -> bool {

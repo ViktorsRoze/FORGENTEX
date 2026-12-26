@@ -23,9 +23,17 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { sectionFile, sectionFromFile } = require("./files");
+const { freeName } = require("./team");
+const { notebookGraph } = require("./graph");
 
 const TABLE_MIME = "application/vnd.forgentex.table+json";
 const CHART_MIME = "application/vnd.forgentex.chart+json";
+// Drawn by renderer.js, the extension's notebook renderer.
+const MEDIA_MIME = "application/vnd.forgentex.media+json";
+const FILE_MIME = "application/vnd.forgentex.file";
+const GRAPH_MIME = "application/vnd.forgentex.graph+json";
+const BOARD_MIME = "application/vnd.forgentex.board+json";
 
 // ---------------------------------------------------------------- the file
 
@@ -151,35 +159,30 @@ function displayItems(display) {
         { mime: TABLE_MIME, data: JSON.stringify(display.data) }
       ];
     case CHART_MIME: {
-      // The chart's SVG with its data as a table beneath: a chart never relies
-      // on colour alone, and some of its hues are light against the surface.
       const also = display.also || [];
       const svg = also.find((item) => item.mime === "image/svg+xml");
       const text = also.find((item) => item.mime === "text/plain");
-      const items = [];
+      // The viewer's chart, to point at and zoom, comes first; the drawn one
+      // stays for whatever cannot show that.
+      const items = [{ mime: CHART_MIME, data: JSON.stringify(display.data) }];
       if (svg) {
-        items.push({
-          mime: "text/html",
-          data: `<figure class="fgx-figure" style="margin:0">${svg.data}${chartTableHtml(display.data)}</figure>`
-        });
         items.push({ mime: "image/svg+xml", data: String(svg.data) });
       }
-      items.push({ mime: CHART_MIME, data: JSON.stringify(display.data) });
       if (text) {
         items.push({ mime: "text/plain", data: String(text.data) });
       }
       return items;
     }
+    case MEDIA_MIME: {
+      const text = (display.also || []).find((item) => item.mime === "text/plain");
+      return [
+        { mime: MEDIA_MIME, data: JSON.stringify(display.data) },
+        ...(text ? [{ mime: "text/plain", data: String(text.data) }] : [])
+      ];
+    }
     default:
       return [{ mime: "application/json", data: JSON.stringify(display.data) }];
   }
-}
-
-/** A chart's data as a collapsed table: one row per label, a column per series. */
-function chartTableHtml(chart) {
-  const columns = ["", ...chart.series.map((series) => series.name)];
-  const rows = chart.labels.map((label, index) => [label, ...chart.series.map((series) => series.values[index])]);
-  return `<details><summary>Data</summary>${tableToHtml({ columns, rows })}</details>`;
 }
 
 /** A cell's result from a notebook run, or `null` if the run did not reach it. */
@@ -205,6 +208,9 @@ function stoppedBy(run, cellId) {
 
 /** What to do about a capsule call that a run without live capsules refused. */
 function liveHint(live, error) {
+  if (/add `--allow [^`]+`/.test(error)) {
+    return "\nIn VS Code, put what follows --allow in the setting forgentex.notebookAllow.";
+  }
   return !live && /capsule_call_not_permitted/.test(error)
     ? "\nThat cell calls foreign code. Turn on the setting forgentex.notebookLive to run it in the language's own runtime."
     : "";
@@ -240,6 +246,11 @@ const AGENT = "forgentex-fgai";
 
 function cellText(cell) {
   return (cell.document ? cell.document.getText() : cell.value).replace(/\n+$/, "");
+}
+
+/** The cell that shows agents at work: part of the view, never of the file. */
+function isBoard(cell) {
+  return Boolean((cell.metadata || {}).forgentexBoard);
 }
 
 function cellLanguage(cell) {
@@ -334,6 +345,10 @@ function cellTag(text, markup) {
       tooltip: `Foreign capsule ${name}: its code is ${label}, run in ${label}'s own runtime when notebook cells run live.`
     };
   }
+  const blob = /^(?:blob|BLOB)\s+(\S+)\s+([^\s:]+)/.exec(head);
+  if (blob) {
+    return { icon: "📎", label: `File · ${blob[2].replace(/^application\/vnd\.openxmlformats-officedocument\.(\w+)ml\..*$/, "$1")}`, tooltip: `The file ${blob[1]}, ${blob[2]}. Run the cell to see it.` };
+  }
   const data = /^(?:data|DATA)\s+(\S+)\s+([a-z]+)/.exec(head);
   if (data) {
     return { icon: "📄", label: `Data · ${data[2]}`, tooltip: `Data section ${data[1]}, ${data[2]}.` };
@@ -406,7 +421,7 @@ function registerNotebook(context, vscode, runFgx) {
 
   async function itemsOf(cells) {
     const items = [];
-    for (const cell of cells) {
+    for (const cell of cells.filter((one) => !isBoard(one))) {
       items.push(toItem(cell, await humanValue(runFgx, cell)));
     }
     return items;
@@ -426,11 +441,76 @@ function registerNotebook(context, vscode, runFgx) {
     }
   };
 
+  /**
+   * Start showing work in a board cell: `{ show(board), end(ok), onStop }`,
+   * or `null` if VS Code will not run cells with this extension's kernel.
+   */
+  async function startBoard(cell) {
+    const start = () => {
+      try {
+        return controller.createNotebookCellExecution(cell);
+      } catch (error) {
+        return null;
+      }
+    };
+    let execution = start();
+    if (!execution) {
+      // A notebook no cell has been run in has no kernel chosen yet.
+      await Promise.resolve(
+        vscode.commands.executeCommand("notebook.selectKernel", { id: controller.id, extension: context.extension && context.extension.id })
+      ).catch(() => {});
+      execution = start();
+    }
+    if (!execution) {
+      return null;
+    }
+    execution.start(Date.now());
+    const output = new vscode.NotebookCellOutput([]);
+    let shown = false;
+    let ended = false;
+    // The cell may be deleted while the work goes on; the work does not mind.
+    const quietly = (work) => Promise.resolve().then(work).catch(() => {});
+    return {
+      show(board) {
+        if (ended) {
+          return;
+        }
+        const items = [
+          vscode.NotebookCellOutputItem.text(JSON.stringify(board), BOARD_MIME),
+          vscode.NotebookCellOutputItem.text(boardText(board), "text/plain")
+        ];
+        if (shown) {
+          quietly(() => execution.replaceOutputItems(items, output));
+        } else {
+          shown = true;
+          output.items = items;
+          quietly(() => execution.replaceOutput([output]));
+        }
+      },
+      end(ok) {
+        if (!ended) {
+          ended = true;
+          quietly(() => execution.end(ok, Date.now()));
+        }
+      },
+      onStop: (stop) => execution.token.onCancellationRequested(stop)
+    };
+  }
+
   async function runCell(cell, notebook) {
+    if (isBoard(cell)) {
+      if (cell.metadata.forgentexBoard === "graph") {
+        const drawing = controller.createNotebookCellExecution(cell);
+        drawing.start(Date.now());
+        drawing.replaceOutput([await graphOutput(notebook)]);
+        drawing.end(true, Date.now());
+      }
+      return;
+    }
     const execution = controller.createNotebookCellExecution(cell);
     execution.executionOrder = ++order;
     execution.start(Date.now());
-    const all = notebook.getCells();
+    const all = notebook.getCells().filter((one) => !isBoard(one));
     let assembled;
     try {
       assembled = { leading: 0, items: await itemsOf(all) };
@@ -459,15 +539,28 @@ function registerNotebook(context, vscode, runFgx) {
         .items.filter((item) => item.kind === "code" && item.start_line >= from && item.start_line < to)
         .pop();
       if (!target) {
-        // A definition or prose: nothing to run.
-        execution.end(true, Date.now());
+        // A definition: nothing to run, but a file it holds can be seen.
+        const text = assembled.items[index].value;
+        let ok = true;
+        try {
+          const file = sectionFile(text, path.dirname((notebook.uri && notebook.uri.fsPath) || scratch.file));
+          if (file) {
+            execution.replaceOutput([fileOutput(vscode, file)]);
+          }
+        } catch (error) {
+          ok = false;
+          execution.replaceOutput([errorOutput(vscode, "file not shown", error.message)]);
+        }
+        execution.end(ok, Date.now());
         return;
       }
       // A cell that calls a capsule runs its foreign code only in a live run,
       // which this workspace asks for by name; otherwise the call traps.
       const live = vscode.workspace.getConfiguration("forgentex").get("notebookLive") === true;
+      // Files, web hosts, and programs are given by name, as to a program.
+      const allow = String(vscode.workspace.getConfiguration("forgentex").get("notebookAllow") || "").trim();
       const { code, stdout, stderr } = await runFgx(
-        ["notebook", "run", scratch.file, "--json", "--through", target.id].concat(live ? ["--live"] : []),
+        ["notebook", "run", scratch.file, "--json", "--through", target.id, ...place(notebook), ...(live ? ["--live"] : []), ...(allow ? ["--allow", allow] : [])],
         cwd
       );
       const outputs = [];
@@ -534,7 +627,7 @@ function registerNotebook(context, vscode, runFgx) {
     const edits = [];
     const failures = [];
     for (const cell of notebook.getCells()) {
-      if (cell.kind !== vscode.NotebookCellKind.Code) {
+      if (cell.kind !== vscode.NotebookCellKind.Code || isBoard(cell)) {
         continue;
       }
       const shown = cellLanguage(cell);
@@ -583,6 +676,76 @@ function registerNotebook(context, vscode, runFgx) {
     }
   }
 
+  // ---------------------------------------------------------------- graph
+
+  /** The notebook's knowledge graph, as an output. */
+  async function graphOutput(notebook) {
+    const cells = [];
+    for (const cell of notebook.getCells().filter((one) => !isBoard(one))) {
+      const meta = cell.metadata || {};
+      const prose = cell.kind === vscode.NotebookCellKind.Markup;
+      cells.push({ prose, name: meta.name, text: prose ? cellText(cell) : await humanValue(runFgx, cell), author: meta.generatedBy });
+    }
+    const data = Buffer.from(JSON.stringify(notebookGraph(cells)), "utf8");
+    return fileOutput(vscode, { title: "What this notebook is made of", mime: GRAPH_MIME, data });
+  }
+
+  /** Show it in a cell of its own, which is never saved; run it to redraw. */
+  async function showGraph() {
+    const notebook = activeForgentexNotebook();
+    if (!notebook) {
+      return;
+    }
+    try {
+      const editor = vscode.window.activeNotebookEditor;
+      const selection = editor && editor.selections && editor.selections[0];
+      const data = new vscode.NotebookCellData(
+        vscode.NotebookCellKind.Code, "# Knowledge graph of this notebook (not saved in the file; run to redraw)", HUMAN
+      );
+      data.metadata = { forgentexBoard: "graph" };
+      data.outputs = [await graphOutput(notebook)];
+      const edit = new vscode.WorkspaceEdit();
+      edit.set(notebook.uri, [vscode.NotebookEdit.insertCells(selection ? selection.end : notebook.cellCount, [data])]);
+      await vscode.workspace.applyEdit(edit);
+    } catch (error) {
+      vscode.window.showWarningMessage(`Forgentex: ${error.message}`);
+    }
+  }
+
+  // ---------------------------------------------------------------- files
+
+  /** Bring files into the notebook, each as a section shown at once. */
+  async function addFiles(uris) {
+    const notebook = activeForgentexNotebook();
+    if (!notebook || notebook.uri.scheme !== "file") {
+      vscode.window.showInformationMessage("Open a saved Forgentex notebook first: files are kept in it or beside it.");
+      return;
+    }
+    const chosen = Array.isArray(uris) ? uris : await vscode.window.showOpenDialog({
+      canSelectMany: true, openLabel: "Add to Notebook", title: "Add files to the notebook: pictures, sound, video, PDF, Office, CSV, 3D models…"
+    });
+    const editor = vscode.window.activeNotebookEditor;
+    const selection = editor && editor.selections && editor.selections[0];
+    let at = selection ? selection.end : notebook.cellCount;
+    for (const uri of chosen || []) {
+      try {
+        const base = path.basename(uri.fsPath, path.extname(uri.fsPath)).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+        const name = freeName(/^[a-z]/.test(base) ? base : `file_${base}`, await humanSource(notebook));
+        const folder = path.dirname(notebook.uri.fsPath);
+        const text = await sectionFromFile(runFgx, uri.fsPath, name, folder, vscode.workspace.getConfiguration("forgentex").get("author"));
+        const data = new vscode.NotebookCellData(vscode.NotebookCellKind.Code, text, HUMAN);
+        data.metadata = { name: null, trailing: 2 };
+        data.outputs = [fileOutput(vscode, { ...sectionFile(text, folder), title: path.basename(uri.fsPath) })];
+        const edit = new vscode.WorkspaceEdit();
+        edit.set(notebook.uri, [vscode.NotebookEdit.insertCells(at, [data])]);
+        await vscode.workspace.applyEdit(edit);
+        at += 1;
+      } catch (error) {
+        vscode.window.showWarningMessage(`Forgentex: ${path.basename(uri.fsPath)} was not added: ${error.message}`);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------- tags
   //
   // Every cell's status bar names the language its code is written in, and a
@@ -593,6 +756,12 @@ function registerNotebook(context, vscode, runFgx) {
     onDidChangeCellStatusBarItems: tagsChanged.event,
     provideCellStatusBarItems(cell) {
       const items = [];
+      if (isBoard(cell)) {
+        const graph = cell.metadata.forgentexBoard === "graph";
+        const item = new vscode.NotebookCellStatusBarItem(`${graph ? "🕸️ Knowledge graph" : "🤝 AI team"} · not saved in the file`, vscode.NotebookCellStatusBarAlignment.Left);
+        item.tooltip = graph ? "Run the cell to draw the graph again." : "What each AI is doing on this question. Stop the cell to stop them.";
+        return [item];
+      }
       const tag = cellTag(cellText(cell), cell.kind === vscode.NotebookCellKind.Markup);
       if (tag) {
         const view = cellLanguage(cell) === AGENT ? " · .fgai" : "";
@@ -676,8 +845,10 @@ function registerNotebook(context, vscode, runFgx) {
    */
   async function humanSource(notebook, at, extra) {
     const leading = (notebook.metadata && notebook.metadata.leading) || 0;
-    const items = await itemsOf(notebook.getCells());
+    const cells = notebook.getCells();
+    const items = await itemsOf(cells);
     if (extra !== undefined) {
+      at -= cells.slice(0, at).filter(isBoard).length;
       items.splice(at, 0, { kind: "item", name: null, value: extra, trailing: 2 });
       if (at > 0) {
         items[at - 1] = { ...items[at - 1], trailing: Math.max(2, items[at - 1].trailing) };
@@ -696,6 +867,8 @@ function registerNotebook(context, vscode, runFgx) {
       }
     }),
     switcher,
+    vscode.commands.registerCommand("forgentex.notebook.addFile", addFiles),
+    vscode.commands.registerCommand("forgentex.notebook.showGraph", showGraph),
     vscode.commands.registerCommand("forgentex.openAsNotebook", (uri) => reopenAs(uri, "forgentex-notebook")),
     vscode.commands.registerCommand("forgentex.openAsText", (uri) => reopenAs(uri && uri.fsPath ? uri : null, "default")),
     vscode.window.onDidChangeActiveTextEditor(showSwitcher),
@@ -713,7 +886,29 @@ function registerNotebook(context, vscode, runFgx) {
     vscode.window.onDidChangeActiveNotebookEditor((editor) => showView(editor && editor.notebook))
   );
   showView(activeForgentexNotebook());
-  return { serializer, controller, setView, tags, humanSource, showSwitcher, switcher };
+  return { serializer, controller, startBoard, setView, tags, humanSource, showSwitcher, switcher };
+}
+
+/** A section's file as an output: for the viewer, or as VS Code shows it. */
+function fileOutput(vscode, { title, mime, data }) {
+  if (mime === "text/markdown") {
+    return new vscode.NotebookCellOutput([vscode.NotebookCellOutputItem.text(data.toString("utf8"), mime)]);
+  }
+  const about = Buffer.from(`${JSON.stringify({ title, mime, bytes: data.length })}\n`, "utf8");
+  return new vscode.NotebookCellOutput([new vscode.NotebookCellOutputItem(Buffer.concat([about, data]), FILE_MIME)]);
+}
+
+/** A board as text, for copying and for a host without the renderer. */
+function boardText(board) {
+  return [
+    `${board.title}: ${board.state}`,
+    ...board.rows.map((row) => `${row.who} — ${[row.part, row.state, row.time, row.tokens].filter(Boolean).join(" · ")}`)
+  ].join("\n");
+}
+
+/** Where a notebook is, for a scratch copy of it to find its imports. */
+function place(notebook) {
+  return notebook.uri && notebook.uri.fsPath ? ["--at", notebook.uri.fsPath] : [];
 }
 
 function errorOutput(vscode, name, message) {
@@ -734,5 +929,8 @@ module.exports = {
   diagnosticLines,
   registerNotebook,
   TABLE_MIME,
-  CHART_MIME
+  CHART_MIME,
+  MEDIA_MIME,
+  FILE_MIME,
+  BOARD_MIME
 };

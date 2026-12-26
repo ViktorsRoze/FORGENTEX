@@ -1,0 +1,34 @@
+module weather
+import std.http
+import config
+
+struct Reading:
+    temperature_2m: f64
+    wind_speed_10m: f64
+
+
+struct Answer:
+    current: Reading
+
+
+fn read_answer(json: str) -> Result[Reading, str]:
+    let answer: Answer = from_json[Answer](json)?
+    return Ok(answer.current)
+
+
+fn fetch_reading(service: str, latitude: f64, longitude: f64) -> Result[Reading, str] effects [network.http, alloc]:
+    let page: HttpResponse = http_get(f"{service}?latitude={latitude}&longitude={longitude}&current=temperature_2m,wind_speed_10m")?
+    return read_answer(http_ok(page)?)
+
+
+fn temperature_in(json: str) -> f64:
+    match read_answer(json):
+        case Ok(reading):
+            return reading.temperature_2m
+        case Err(why):
+            return -999.0
+
+
+test "a reading is taken out of the service's answer":
+    expect temperature_in("{\"current\": {\"temperature_2m\": -3.5, \"wind_speed_10m\": 12}, \"other\": 1}") == -3.5
+    expect temperature_in("{\"error\": true}") == -999.0
