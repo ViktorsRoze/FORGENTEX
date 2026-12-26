@@ -2796,7 +2796,7 @@ fn render_context(
         engine: policy.engine,
         engine_version: policy.engine_version,
         sequence_id: policy.sequence_id,
-        scene_type: scene_type.clone(),
+        scene_type: scene_type.to_string(),
         scene_sha256: crate::crypto::sha256_hex(input_json.as_bytes()),
         seed,
         width: width as u32,
@@ -3696,7 +3696,7 @@ fn capsule_value_to_value(value: &CapsuleValue) -> Value {
         CapsuleValue::UInt(value) => Value::UInt(*value),
         CapsuleValue::Float(value) => Value::Float(*value),
         CapsuleValue::Bool(value) => Value::Bool(*value),
-        CapsuleValue::Str(value) => Value::String(value.clone()),
+        CapsuleValue::Str(value) => Value::String(value.clone().into()),
     }
 }
 
@@ -4676,7 +4676,7 @@ mod reviewed_buffer_tests {
     #[test]
     fn full_range_u64_keeps_exact_pipeline_bytes_and_type() {
         let ty = vector_type("u64");
-        let value = Value::Array(vec![Value::UInt(u64::MAX)]);
+        let value = Value::Array(vec![Value::UInt(u64::MAX)].into());
         let receipt = buffer_receipt(&ty, &value, None)
             .expect("reviewed buffer")
             .expect("buffer receipt");
@@ -4706,7 +4706,7 @@ mod reviewed_buffer_tests {
         };
         assert!(!pipeline_input_compatible(&u16_vector, &mutable_u16_slice));
 
-        let out_of_range = Value::Array(vec![Value::Int(65_536)]);
+        let out_of_range = Value::Array(vec![Value::Int(65_536)].into());
         assert!(buffer_receipt(&u16_vector, &out_of_range, None).is_err());
         assert!(!value_matches_type(
             &Program {
@@ -4719,7 +4719,7 @@ mod reviewed_buffer_tests {
         ));
 
         let u64_vector = vector_type("u64");
-        let negative_unsigned = Value::Array(vec![Value::Int(-1)]);
+        let negative_unsigned = Value::Array(vec![Value::Int(-1)].into());
         assert!(buffer_receipt(&u64_vector, &negative_unsigned, None).is_err());
         assert!(!value_matches_type(
             &Program {
@@ -4780,7 +4780,7 @@ mod reviewed_buffer_tests {
         assert!(!pipeline_input_compatible(&f32_vector, &mutable_f32_slice));
 
         for invalid in [Value::Float(f64::NAN), Value::Float(f64::INFINITY)] {
-            let value = Value::Array(vec![invalid]);
+            let value = Value::Array(vec![invalid].into());
             assert!(buffer_receipt(&f32_vector, &value, None).is_err());
             assert!(!value_matches_type(
                 &Program {
@@ -4793,7 +4793,7 @@ mod reviewed_buffer_tests {
             ));
         }
 
-        let not_exact_at_f32_width = Value::Array(vec![Value::Float(0.1_f64)]);
+        let not_exact_at_f32_width = Value::Array(vec![Value::Float(0.1_f64)].into());
         assert!(buffer_receipt(&f32_vector, &not_exact_at_f32_width, None).is_err());
         assert!(!value_matches_type(
             &Program {

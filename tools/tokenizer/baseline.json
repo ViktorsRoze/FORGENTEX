@@ -19,8 +19,8 @@
   {
    "file": "examples/agent/payment_receipt.fgx",
    "human": {
-    "o200k_base": 136,
-    "cl100k_base": 131
+    "o200k_base": 142,
+    "cl100k_base": 137
    },
    "agent": {
     "o200k_base": 133,
@@ -30,8 +30,8 @@
   {
    "file": "examples/agent/signed_patch.fgx",
    "human": {
-    "o200k_base": 139,
-    "cl100k_base": 135
+    "o200k_base": 148,
+    "cl100k_base": 144
    },
    "agent": {
     "o200k_base": 139,
@@ -41,8 +41,8 @@
   {
    "file": "examples/agent/triage.fgx",
    "human": {
-    "o200k_base": 537,
-    "cl100k_base": 535
+    "o200k_base": 542,
+    "cl100k_base": 540
    },
    "agent": {
     "o200k_base": 535,
@@ -1328,8 +1328,8 @@
   {
    "file": "examples/io/file_copy.fgx",
    "human": {
-    "o200k_base": 72,
-    "cl100k_base": 72
+    "o200k_base": 77,
+    "cl100k_base": 77
    },
    "agent": {
     "o200k_base": 71,
@@ -1482,8 +1482,8 @@
   {
    "file": "examples/network/agent_ping.fgx",
    "human": {
-    "o200k_base": 116,
-    "cl100k_base": 115
+    "o200k_base": 125,
+    "cl100k_base": 124
    },
    "agent": {
     "o200k_base": 114,
@@ -1515,8 +1515,8 @@
   {
    "file": "examples/notebooks/polyglot.fgx",
    "human": {
-    "o200k_base": 1603,
-    "cl100k_base": 1596
+    "o200k_base": 1625,
+    "cl100k_base": 1618
    },
    "agent": {
     "o200k_base": 1611,
@@ -1526,8 +1526,8 @@
   {
    "file": "examples/notebooks/triage.fgx",
    "human": {
-    "o200k_base": 603,
-    "cl100k_base": 599
+    "o200k_base": 609,
+    "cl100k_base": 605
    },
    "agent": {
     "o200k_base": 626,
@@ -1733,6 +1733,17 @@
    }
   },
   {
+   "file": "examples/programs/leaderboard.fgx",
+   "human": {
+    "o200k_base": 473,
+    "cl100k_base": 472
+   },
+   "agent": {
+    "o200k_base": 470,
+    "cl100k_base": 469
+   }
+  },
+  {
    "file": "examples/programs/number_lines.fgx",
    "human": {
     "o200k_base": 79,
@@ -1854,6 +1865,17 @@
    }
   },
   {
+   "file": "examples/real/reviews/main.fgx",
+   "human": {
+    "o200k_base": 505,
+    "cl100k_base": 503
+   },
+   "agent": {
+    "o200k_base": 514,
+    "cl100k_base": 514
+   }
+  },
+  {
    "file": "examples/real/weather/config.fgx",
    "human": {
     "o200k_base": 133,
@@ -1867,19 +1889,19 @@
   {
    "file": "examples/real/weather/main.fgx",
    "human": {
-    "o200k_base": 453,
-    "cl100k_base": 449
+    "o200k_base": 465,
+    "cl100k_base": 461
    },
    "agent": {
-    "o200k_base": 457,
-    "cl100k_base": 453
+    "o200k_base": 458,
+    "cl100k_base": 454
    }
   },
   {
    "file": "examples/real/weather/weather.fgx",
    "human": {
-    "o200k_base": 264,
-    "cl100k_base": 260
+    "o200k_base": 269,
+    "cl100k_base": 265
    },
    "agent": {
     "o200k_base": 267,
@@ -2032,12 +2054,12 @@
  ],
  "totals": {
   "human": {
-   "o200k_base": 51591,
-   "cl100k_base": 51448
+   "o200k_base": 52648,
+   "cl100k_base": 52502
   },
   "agent": {
-   "o200k_base": 51190,
-   "cl100k_base": 50883
+   "o200k_base": 52175,
+   "cl100k_base": 51867
   }
  }
 }

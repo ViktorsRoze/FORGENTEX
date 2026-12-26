@@ -1,0 +1,6 @@
+fn main() -> i64 effects [alloc]:
+    let seen: Map[i64, i64] = {}
+    for i: i64 in 0 .. 20000:
+        let key: i64 = i * 7919 % 10007
+        seen.set(key, seen.get_or(key, 0) + 1)
+    return seen.get_or(5, 0)

@@ -72,6 +72,7 @@ pub fn run_notebook_live(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: None,
         io,
         net,
@@ -83,7 +84,7 @@ pub fn run_notebook_live(
         console: super::console::Console::new(ConsoleMode::Displays),
         host,
     };
-    let mut env = HashMap::new();
+    let mut env = Env::new();
     let mut session: Vec<Param> = Vec::new();
     let mut failed = false;
     let mut cells = Vec::new();
@@ -108,8 +109,11 @@ pub fn run_notebook_live(
                 interpreter.console.start_cell();
                 // Integer arithmetic traps at the declared width, as in any
                 // function; the session's bindings are this cell's inputs.
-                let widths = crate::int_width::annotate(body, &session, &Type::Unknown);
-                let outcome = interpreter.with_int_widths(widths, || {
+                let prepared = std::rc::Rc::new(Prepared {
+                    body: Vec::new(),
+                    widths: crate::int_width::annotate(body, &session, &Type::Unknown),
+                });
+                let outcome = interpreter.with_int_widths(prepared, || {
                     interpreter.run_body(body, &mut env, &format!("{}.stmt", cell.id))
                 });
                 run.outputs = std::mem::take(&mut *interpreter.displays.borrow_mut());
@@ -261,6 +265,9 @@ impl Interpreter<'_> {
                     .map(|(key, value)| vec![value_to_json(key), value_to_json(value)])
                     .collect();
                 table_display(&["key".to_string(), "value".to_string()], rows)
+            }
+            Value::Struct(name, _) if name == crate::ast::TUPLE => {
+                text_display(&value_to_text(value))
             }
             Value::Struct(name, fields) => {
                 let columns = self.field_order(name, std::slice::from_ref(value));

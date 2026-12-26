@@ -31,6 +31,7 @@ void
 Name
 Name[T]
 Name[T,E]
+(T,E)
 vec[T,N]
 mask[N]
 [T;N]
@@ -114,6 +115,60 @@ requested field exists.
 
 Named field initialization is intentionally deferred; the checker documents this
 by treating positional constructor order as the v1 initialization rule.
+
+### Generic structs
+
+A struct may take types, and is filled in with them where it is used:
+
+```fgx
+struct Pair[A, B]:
+    first: A
+    second: B
+
+
+fn swap[A, B](pair: Pair[A, B]) -> Pair[B, A]:
+    return Pair(pair.second, pair.first)
+```
+
+The constructor takes the types from its arguments, so it is `Pair(1, "a")` and
+never `Pair[i64, str](1, "a")`; where they do not say, as in `Stack([])`, the
+place it goes to does. Written as a type it always has them:
+`struct_type_arguments` otherwise. A struct takes any type, without a bound; a
+function that needs one asks for it, `fn largest[T: Ord](s: &Stack[T]) -> T`.
+
+### Tuples
+
+A tuple is several values as one, `(1, "a")`, of the type `(i64, str)`. It is
+for a result with two or three parts and for pairs in a list; when the parts
+want names, use a struct. A part is read by its position, `pair.0`, or every
+part is bound at once:
+
+```fgx
+let (low, high): (i64, i64) = spread(scores)
+for (name, score) in points.entries():
+    println(f"{name}: {score}")
+if let Some((score, name)) = best:
+    println(name)
+```
+
+`_` stands for a part that is not used. The names bind every part: another
+number of them is `tuple_binding_arity`. `names.zip(ages)` and `map.entries()`
+give lists of pairs. A tuple holds values, so a slice in one is refused.
+
+A tuple is a struct every program has, with fields named `0`, `1`, and so on,
+and follows a struct's rules. It is copied where it is used when all its parts
+are, and moves when one of them does; a `@copy` generic struct is judged the
+same way, by what it is filled in with.
+
+### Variants with several values
+
+An enum variant may hold several values, `Rect(i64, i64)`. It is made with one
+argument for each, `Shape::Rect(2, 3)`, and taken apart with one name for each,
+`case Shape::Rect(w, h):`. It holds a tuple of them, so `Shape::Rect(size)`
+takes one that is made already.
+
+Native builds do not lay out tuples and generic structs yet, and refuse a
+function that uses one (`generic_type`).
 
 ## Diagnostics
 

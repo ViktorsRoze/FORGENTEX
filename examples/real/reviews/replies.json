@@ -1,0 +1,33 @@
+{
+  "format": "forgentex.ai_replies.v1",
+  "replies": [
+    {
+      "type": "Review",
+      "prompt": "Read this review of a product:\n\nThe Atlas lamp is lovely, five stars, my daughter reads by it every night.",
+      "answer": "{\"product\": \"Atlas lamp\", \"mood\": \"Happy\", \"stars\": 5, \"problems\": [], \"refund\": null}",
+      "by": "claude (haiku)",
+      "tokens": 1222
+    },
+    {
+      "type": "Review",
+      "prompt": "Read this review of a product:\n\nBought the Nimbus kettle for 39.90. Leaks at the base (3 times now) and the lid jammed twice. Two stars. I want my money back.",
+      "answer": "{\"product\": \"Nimbus kettle\", \"mood\": \"Upset\", \"stars\": 2, \"problems\": [[\"Leaks at the base\", 3], [\"Lid jammed\", 2]], \"refund\": 39.9}",
+      "by": "claude (haiku)",
+      "tokens": 1274
+    },
+    {
+      "type": "Review",
+      "prompt": "Read this review of a product:\n\nNimbus kettle: boils fast, but it leaked once. Three stars, I will keep it.",
+      "answer": "{\"product\": \"Nimbus kettle\", \"mood\": \"Mixed\", \"stars\": 3, \"problems\": [[\"leaked\", 1]], \"refund\": null}",
+      "by": "claude (haiku)",
+      "tokens": 1344
+    },
+    {
+      "type": "Review",
+      "prompt": "Read this review of a product:\n\nFour stars for the Atlas lamp. The switch stuck once when it was new.",
+      "answer": "{\"product\": \"Atlas lamp\", \"mood\": \"Mixed\", \"stars\": 4, \"problems\": [[\"Switch stuck once when new\", 1]], \"refund\": null}",
+      "by": "claude (haiku)",
+      "tokens": 1387
+    }
+  ]
+}

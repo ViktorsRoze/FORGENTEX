@@ -186,9 +186,11 @@ fn type_has_float_inner(ty: &Type, program: &Program, visiting: &mut HashSet<Str
         Type::Slice { elem, .. } | Type::Array { elem, .. } | Type::Pointer { elem, .. } => {
             type_has_float_inner(elem, program, visiting)
         }
-        Type::Generic { args, .. } => args
-            .iter()
-            .any(|arg| type_has_float_inner(arg, program, visiting)),
+        Type::Generic { name, args } => {
+            args.iter()
+                .any(|arg| type_has_float_inner(arg, program, visiting))
+                || type_has_float_inner(&Type::Named(name.clone()), program, visiting)
+        }
         Type::Named(name) => {
             if !visiting.insert(name.clone()) {
                 return false;

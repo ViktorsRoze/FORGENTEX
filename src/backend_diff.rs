@@ -360,7 +360,7 @@ fn harness_source(
 fn interpreter_canonical(
     function: &FunctionDecl,
     return_value: &Value,
-    bindings: &std::collections::HashMap<String, Value>,
+    bindings: &crate::interp::Env,
 ) -> Result<String, String> {
     let mut out = String::new();
     match &function.ret {
@@ -406,7 +406,7 @@ pub(crate) fn compare_generated_c(
     source: &str,
     args: &[Value],
     return_value: &Value,
-    bindings: &std::collections::HashMap<String, Value>,
+    bindings: &crate::interp::Env,
 ) -> NativeExecution {
     let expected = match interpreter_canonical(function, return_value, bindings) {
         Ok(expected) => expected,

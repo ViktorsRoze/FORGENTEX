@@ -8,7 +8,7 @@
 use super::*;
 
 /// The JSON value in `text`, or why it is not one, by line and column.
-fn read_json(text: &str) -> Result<JsonValue, String> {
+pub(crate) fn read_json(text: &str) -> Result<JsonValue, String> {
     let mut parser = JsonParser::new(text);
     let read = parser.parse_value().and_then(|value| {
         parser.skip_ws();
@@ -53,11 +53,26 @@ fn kind_of(value: &JsonValue) -> String {
 impl Interpreter<'_> {
     /// `from_json[T](text)`, as the `Result` the program sees.
     pub(in crate::interp) fn read_typed_json(&self, text: &str, ty: &Type) -> Value {
-        let read = read_json(text).and_then(|value| self.decode(&value, ty, ""));
+        let decoder = Decoder {
+            program: self.program,
+        };
+        let read = read_json(text).and_then(|value| decoder.decode(&value, ty, ""));
         world_result(read)
     }
+}
 
-    fn decode(&self, value: &JsonValue, ty: &Type, at: &str) -> Result<Value, String> {
+/// Reads JSON as the types a program declares.
+pub(in crate::interp) struct Decoder<'p> {
+    pub(in crate::interp) program: &'p Program,
+}
+
+impl Decoder<'_> {
+    pub(in crate::interp) fn decode(
+        &self,
+        value: &JsonValue,
+        ty: &Type,
+        at: &str,
+    ) -> Result<Value, String> {
         let wrong = |wanted: &str| {
             let place = if at.is_empty() { "the value" } else { at };
             Err(format!(
@@ -71,7 +86,7 @@ impl Interpreter<'_> {
                 _ => wrong("true or false"),
             },
             Type::Primitive(name) if name == "str" => match value {
-                JsonValue::String(text) => Ok(Value::String(text.clone())),
+                JsonValue::String(text) => Ok(Value::String(text.clone().into())),
                 _ => wrong("text"),
             },
             Type::Primitive(name) if matches!(name.as_str(), "f32" | "f64") => {
@@ -113,12 +128,12 @@ impl Interpreter<'_> {
                         .map(|(key, item)| {
                             let place = format!("{at}[{}]", crate::json::string(key));
                             Ok((
-                                Value::String(key.clone()),
+                                Value::String(key.clone().into()),
                                 self.decode(item, inner, &place)?,
                             ))
                         })
                         .collect::<Result<Vec<_>, String>>()
-                        .map(Value::Map),
+                        .map(|items| Value::Map(Entries::from(items).into())),
                     _ => wrong("an object"),
                 },
                 ("Result", [ok, error]) => match value {
@@ -137,6 +152,23 @@ impl Interpreter<'_> {
                     }
                     _ => wrong("{\"ok\": …} or {\"err\": …}"),
                 },
+                (crate::ast::TUPLE, parts) => match value {
+                    JsonValue::Array(items) if items.len() == parts.len() => items
+                        .iter()
+                        .zip(parts)
+                        .enumerate()
+                        .map(|(index, (item, ty))| self.decode(item, ty, &format!("{at}[{index}]")))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(super::tuple_value),
+                    JsonValue::Array(items) => Err(format!(
+                        "{}: expected {} items, found {}",
+                        if at.is_empty() { "the value" } else { at },
+                        parts.len(),
+                        items.len()
+                    )),
+                    _ => wrong("a list"),
+                },
+                _ if self.program.struct_of(ty).is_some() => self.decode_named(value, ty, at),
                 _ => Err(format!("from_json cannot make a {}", ty.to_human())),
             },
             Type::Array { elem, len } => match value {
@@ -150,7 +182,7 @@ impl Interpreter<'_> {
                 )),
                 _ => wrong("a list"),
             },
-            Type::Named(name) => self.decode_named(value, name, at),
+            Type::Named(_) => self.decode_named(value, ty, at),
             Type::Void => match value {
                 JsonValue::Null => Ok(Value::Void),
                 _ => wrong("null"),
@@ -165,12 +197,15 @@ impl Interpreter<'_> {
             .enumerate()
             .map(|(index, item)| self.decode(item, ty, &format!("{at}[{index}]")))
             .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array)
+            .map(|items| Value::Array(items.into()))
     }
 
-    fn decode_named(&self, value: &JsonValue, name: &str, at: &str) -> Result<Value, String> {
+    fn decode_named(&self, value: &JsonValue, ty: &Type, at: &str) -> Result<Value, String> {
         let place = if at.is_empty() { "the value" } else { at };
-        if let Some(decl) = self.program.structs().find(|decl| decl.name == name) {
+        let (Type::Named(name) | Type::Generic { name, .. }) = ty else {
+            return Err(format!("from_json cannot make a {}", ty.to_human()));
+        };
+        if let Some(decl) = self.program.struct_of(ty) {
             let JsonValue::Object(found) = value else {
                 return Err(format!(
                     "{place}: expected an object ({name}), found {}",
@@ -192,9 +227,9 @@ impl Interpreter<'_> {
                 };
                 fields.insert(field.name.clone(), read);
             }
-            return Ok(Value::Struct(name.to_string(), fields));
+            return Ok(Value::Struct(name.as_str().into(), fields.into()));
         }
-        let Some(decl) = self.program.enums().find(|decl| decl.name == name) else {
+        let Some(decl) = self.program.enums().find(|decl| decl.name == *name) else {
             return Err(format!("from_json cannot make a {name}"));
         };
         let (variant, item) = match value {

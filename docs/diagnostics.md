@@ -68,6 +68,8 @@ every field, for anything that parses the report.
 | `logical_type_mismatch` | `&&` or `||` operand is not `bool`. | `replace_logical_operand` |
 | `arithmetic_type_mismatch` | Arithmetic operands are not numeric or require an explicit cast. | `replace_arithmetic_operand`, `insert_explicit_cast` |
 | `constructor_arity` | Struct constructor argument count is wrong. | `fix_constructor_arguments` |
+| `struct_type_arguments` | A generic struct is written without the types it takes, `Pair` for `Pair[i64, str]`, or with another number of them. | `fix_type_arguments` |
+| `tuple_binding_arity` | A binding names more or fewer parts than the tuple has, `let (a, b): (i64, i64, i64) = p`. | `fix_tuple_binding` |
 | `constructor_type_mismatch` | Struct constructor argument does not match the field type. | `insert_explicit_cast`, `replace_constructor_argument` |
 | `unknown_function` | Called function is not declared. | `add_function_declaration` |
 | `call_arity` | Function call argument count is wrong. | `fix_call_arguments` |
@@ -193,7 +195,7 @@ so this index cannot quietly fall behind the checker.
 | `pattern_type_mismatch` | A pattern cannot match the scrutinee: a variant of another enum, `Some` against a `Result`, a string literal against an integer. |
 | `unknown_enum` | A pattern or construction names an enum that does not exist. |
 | `unknown_enum_variant` | An enum has no such variant. |
-| `variant_arity` | A variant takes exactly one payload argument, and did not get it. |
+| `variant_arity` | A variant is not given as many values as it holds. |
 | `variant_payload_type` | A variant payload has the wrong type. |
 | `binding_on_data_less_variant` | A pattern binds a payload from a variant that has none. |
 | `slice_range_type` | A slice range is applied to something that is not an array or slice. |

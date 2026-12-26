@@ -40,7 +40,7 @@ fn render_value(value: &Value) -> String {
         Value::Int(v) => v.to_string(),
         Value::Float(v) => v.to_string(),
         Value::Bool(v) => v.to_string(),
-        Value::String(v) => v.clone(),
+        Value::String(v) => v.clone().to_string(),
         Value::Void => "void".to_string(),
         other => format!("{other:?}"),
     }
@@ -75,7 +75,10 @@ fn run_impl(
     args: Vec<String>,
     grants: Vec<String>,
 ) -> IoRunReport {
-    let values = args.into_iter().map(Value::String).collect();
+    let values = args
+        .into_iter()
+        .map(|text| Value::String(text.into()))
+        .collect();
     let (value, ops, error) = match ir {
         Some(ir) => run_entry_with_io_with_ir(program, ir, entry, values, grants.clone()),
         None => run_entry_with_io(program, entry, values, grants.clone()),

@@ -11,24 +11,23 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "core_hash_sha256" => {
                 expect_arity(name, args, 1)?;
                 let data = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(crate::crypto::sha256_hex(
-                    data.as_bytes(),
-                ))))
+                Ok(Some(Value::String(
+                    crate::crypto::sha256_hex(data.as_bytes()).into(),
+                )))
             }
             "core_hash_hmac_sha256" => {
                 expect_arity(name, args, 2)?;
                 let key = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let msg = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(crate::crypto::hmac_sha256_hex(
-                    key.as_bytes(),
-                    msg.as_bytes(),
-                ))))
+                Ok(Some(Value::String(
+                    crate::crypto::hmac_sha256_hex(key.as_bytes(), msg.as_bytes()).into(),
+                )))
             }
             "core_hash_ct_eq" => {
                 expect_arity(name, args, 2)?;
@@ -42,36 +41,35 @@ impl Interpreter<'_> {
             "core_crypto_mock_secret_key" | "core_runtime_crypto_mock_secret_key" => {
                 expect_arity(name, args, 1)?;
                 let label = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "secret:ed25519:{}",
-                    stable_hash(&label)
-                ))))
+                Ok(Some(Value::String(
+                    format!("secret:ed25519:{}", stable_hash(&label)).into(),
+                )))
             }
             "core_crypto_public_key_ed25519" | "core_runtime_crypto_public_key_ed25519" => {
                 expect_arity(name, args, 1)?;
                 let secret = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "public:ed25519:{}",
-                    stable_hash(&secret)
-                ))))
+                Ok(Some(Value::String(
+                    format!("public:ed25519:{}", stable_hash(&secret)).into(),
+                )))
             }
             "core_crypto_hash_blake3" | "core_runtime_crypto_hash_blake3" => {
                 expect_arity(name, args, 1)?;
                 let message = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "hash:blake3:{}:{}",
-                    message.len(),
-                    stable_hash(&message)
-                ))))
+                Ok(Some(Value::String(
+                    format!("hash:blake3:{}:{}", message.len(), stable_hash(&message)).into(),
+                )))
             }
             "core_crypto_sign_ed25519" | "core_runtime_crypto_sign_ed25519" => {
                 expect_arity(name, args, 2)?;
                 let secret = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let message = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "sig:ed25519:{}",
-                    stable_hash(&format!("{secret}:{message}"))
-                ))))
+                Ok(Some(Value::String(
+                    format!(
+                        "sig:ed25519:{}",
+                        stable_hash(&format!("{secret}:{message}"))
+                    )
+                    .into(),
+                )))
             }
             "core_crypto_verify_ed25519" | "core_runtime_crypto_verify_ed25519" => {
                 expect_arity(name, args, 3)?;
@@ -83,11 +81,9 @@ impl Interpreter<'_> {
             "core_crypto_nonce" | "core_runtime_crypto_nonce" => {
                 expect_arity(name, args, 1)?;
                 let label = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "nonce:{}:{}",
-                    label,
-                    stable_hash(&label)
-                ))))
+                Ok(Some(Value::String(
+                    format!("nonce:{}:{}", label, stable_hash(&label)).into(),
+                )))
             }
             "core_crypto_export_secret_key" | "core_runtime_crypto_export_secret_key" => {
                 expect_arity(name, args, 1)?;

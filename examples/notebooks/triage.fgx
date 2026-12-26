@@ -83,4 +83,8 @@ cell overview markdown:
 
 
 cell chart effects [alloc]:
-    bar_chart("Severity by service", reports.map(|r: Report| r.service), reports.map(|r: Report| r.severity))
+    bar_chart(
+        "Severity by service",
+        reports.map(|r: Report| r.service),
+        reports.map(|r: Report| r.severity),
+    )

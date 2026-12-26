@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use crate::comments::Syntax;
 use crate::diag::Diagnostic;
-use crate::format::{format_agent, format_human};
 use crate::lexer::lex;
 use crate::parser::{parse_file, parse_file_detailed};
 use crate::patch::diagnose_patch_source;
@@ -280,10 +280,14 @@ impl LspServer {
         let Ok(program) = parse_file(Path::new(&path), &document.text) else {
             return vec![response(id, "[]")];
         };
-        let rendered = if document_kind(document) == DocumentKind::Agent {
-            format_agent(&program)
+        let syntax = if document_kind(document) == DocumentKind::Agent {
+            Syntax::Agent
         } else {
-            format_human(&program)
+            Syntax::Human
+        };
+        // A document whose comments cannot be kept is left as it is.
+        let Ok(rendered) = crate::comments::render(&document.text, syntax, &program, syntax) else {
+            return vec![response(id, "[]")];
         };
         let edit = text_edit_json(full_document_range(&document.text), &rendered);
         vec![response(id, &format!("[{edit}]"))]

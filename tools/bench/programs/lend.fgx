@@ -1,0 +1,20 @@
+struct Stack:
+    items: Vec[i64]
+
+
+fn put(stack: &mut Stack, item: i64) -> void effects [alloc]:
+    stack.items.push(item)
+
+
+fn bump(xs: &mut Vec[i64], at: usize) -> void:
+    xs[at] += 1
+
+
+fn main() -> i64 effects [alloc]:
+    let stack: Stack = Stack([])
+    for i: i64 in 0 .. 20000:
+        put(stack, i)
+    let counts: Vec[i64] = vec_of(0, 20000)
+    for i in 0 .. 20000:
+        bump(counts, i)
+    return i64(stack.items.len) + counts.sum()

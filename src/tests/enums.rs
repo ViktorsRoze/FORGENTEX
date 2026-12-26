@@ -419,9 +419,14 @@ fn payload_enum_c_compiles_under_a_host_compiler() {
 }
 
 #[test]
-fn a_variant_with_two_values_is_refused_where_it_is_declared() {
-    let error = parse_human("enum Shape:\n    Rect(f64, f64)\n").unwrap_err();
-    assert!(error.contains("a variant holds one value"), "{error}");
-    parse_human("enum Shape:\n    Named(Map[str, f64])\n")
-        .expect("one value, with a comma in its type");
+fn a_comma_in_a_variants_type_is_not_a_second_value() {
+    let held = |source: &str| {
+        let program = parse_human(source).unwrap();
+        let decl = program.enums().next().unwrap();
+        decl.variants[0].payload.clone().unwrap()
+    };
+    let one = held("enum Shape:\n    Named(Map[str, f64])\n");
+    assert!(one.tuple_parts().is_none(), "{one:?}");
+    let two = held("enum Shape:\n    Rect(f64, f64)\n");
+    assert_eq!(two.tuple_parts().map(<[_]>::len), Some(2));
 }

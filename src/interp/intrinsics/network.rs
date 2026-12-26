@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "core_socket_tcp_request" => {
@@ -19,7 +19,9 @@ impl Interpreter<'_> {
                 let endpoint = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let payload = self.eval_expr(&args[1], env)?.as_str_value()?;
                 let net = self.require_net()?;
-                Ok(Some(Value::String(net.tcp_request(&endpoint, &payload)?)))
+                Ok(Some(Value::String(
+                    net.tcp_request(&endpoint, &payload)?.into(),
+                )))
             }
             "core_socket_tcp_send" => {
                 expect_arity(name, args, 2)?;

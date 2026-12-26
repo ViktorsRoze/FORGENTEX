@@ -383,7 +383,7 @@ fn generate_header(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
         out.push_str(&emit_native_vec_decl(&suffix, &element));
     }
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         let ir_struct = ir_struct_for_ast(ir, decl)?;
         if ir_struct.public || required.contains(&decl.name) {
             out.push_str(&emit_struct_decl_from_ir(ir_struct)?);
@@ -392,7 +392,7 @@ fn generate_header(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
         }
     }
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         let ir_struct = ir_struct_for_ast(ir, decl)?;
         if ir_struct.public || required.contains(&decl.name) {
             let suffix = ident(&decl.name);
@@ -440,7 +440,7 @@ fn generate_source(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
     out.push_str(&fir_signature_comment(ir));
     out.push_str(&format!("#include \"{header_name}\"\n\n"));
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         let ir_struct = ir_struct_for_ast(ir, decl)?;
         if !ir_struct.public && !required.contains(&decl.name) {
             out.push_str(&emit_struct_decl_from_ir(ir_struct)?);
@@ -449,7 +449,7 @@ fn generate_source(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
         }
     }
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         let ir_struct = ir_struct_for_ast(ir, decl)?;
         if !ir_struct.public && !required.contains(&decl.name) {
             let suffix = ident(&decl.name);

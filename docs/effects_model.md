@@ -43,6 +43,7 @@ io.write
 clock.read
 env.read
 random
+ai
 fs.read
 fs.write
 network.connect

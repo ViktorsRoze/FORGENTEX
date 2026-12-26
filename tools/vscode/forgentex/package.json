@@ -590,7 +590,7 @@
         "forgentex.notebookAllow": {
           "type": "string",
           "default": "",
-          "description": "What notebook cells may reach, as for `fgx run --allow`: for example `fs.read:data,net:api.example.com,run:git`. Empty, a cell that reads a file or asks a web service stops and names what to add."
+          "description": "What notebook cells may reach, as for `fgx run --allow`: for example `fs.read:data,net:api.example.com,run:git,ai:claude/opus`. Empty, a cell that reads a file, asks a web service, or asks an AI stops and names what to add. An AI's replies are kept beside the notebook, in name.fgx.replies.json, and are not asked for again."
         },
         "forgentex.checkOnType": {
           "type": "boolean",

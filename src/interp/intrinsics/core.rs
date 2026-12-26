@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "Some" | "core_option_some_u8" => {
@@ -34,7 +34,7 @@ impl Interpreter<'_> {
             // mutate the vec in place, so they take the vec as a variable.
             "vec_new" => {
                 expect_arity(name, args, 0)?;
-                Ok(Some(Value::Array(Vec::new())))
+                Ok(Some(Value::Array(Vec::new().into())))
             }
             // `push` and `pop` change a list where it is, so they take a place:
             // a variable, a field, or an element (`bag.items.push(x)`).
@@ -76,7 +76,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 2)?;
                 let left = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let right = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!("{left}{right}"))))
+                Ok(Some(Value::String(format!("{left}{right}").into())))
             }
             "str_len" => {
                 expect_arity(name, args, 1)?;
@@ -86,7 +86,7 @@ impl Interpreter<'_> {
             "int_to_str" => {
                 expect_arity(name, args, 1)?;
                 let value = self.eval_expr(&args[0], env)?.as_i64()?;
-                Ok(Some(Value::String(value.to_string())))
+                Ok(Some(Value::String(value.to_string().into())))
             }
             // Everyday text (lang.5). Case mapping is Unicode's, so it may
             // change a string's length in bytes.
@@ -94,9 +94,9 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 1)?;
                 let text = self.eval_expr(&args[0], env)?.as_str_value()?;
                 Ok(Some(Value::String(match name {
-                    "str_trim" => text.trim().to_string(),
-                    "str_to_upper" => text.to_uppercase(),
-                    _ => text.to_lowercase(),
+                    "str_trim" => text.trim().to_string().into(),
+                    "str_to_upper" => text.to_uppercase().into(),
+                    _ => text.to_lowercase().into(),
                 })))
             }
             "str_starts_with" | "str_ends_with" => {
@@ -104,9 +104,9 @@ impl Interpreter<'_> {
                 let text = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let part = self.eval_expr(&args[1], env)?.as_str_value()?;
                 Ok(Some(Value::Bool(if name == "str_starts_with" {
-                    text.starts_with(&part)
+                    text.starts_with(&*part)
                 } else {
-                    text.ends_with(&part)
+                    text.ends_with(&*part)
                 })))
             }
             "str_replace" => {
@@ -122,7 +122,7 @@ impl Interpreter<'_> {
                         "str_replace pattern must be non-empty",
                     ));
                 }
-                Ok(Some(Value::String(text.replace(&from, &to))))
+                Ok(Some(Value::String(text.replace(&*from, &to).into())))
             }
             // Parsing answers with an Option rather than trapping, since text
             // that is not a number is an ordinary outcome, not a fault. A float
@@ -168,7 +168,7 @@ impl Interpreter<'_> {
                     "vec_any" => Value::Bool(false),
                     "vec_all" => Value::Bool(true),
                     "vec_find" => option_none(),
-                    _ => Value::Array(kept),
+                    _ => Value::Array(kept.into()),
                 }))
             }
             "vec_fold" => {
@@ -201,7 +201,7 @@ impl Interpreter<'_> {
                     .iter()
                     .map(Value::as_str_value)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Some(Value::String(parts.join(&separator))))
+                Ok(Some(Value::String(parts.join(&*separator).into())))
             }
             "str_slice" => {
                 expect_arity(name, args, 3)?;
@@ -209,7 +209,7 @@ impl Interpreter<'_> {
                 let start = checked_index(self.eval_expr(&args[1], env)?.as_i64()?)?;
                 let end = checked_index(self.eval_expr(&args[2], env)?.as_i64()?)?;
                 match text.get(start..end) {
-                    Some(slice) => Ok(Some(Value::String(slice.to_string()))),
+                    Some(slice) => Ok(Some(Value::String(slice.to_string().into()))),
                     None => Err(trap(
                         "slice_out_of_bounds",
                         format!(
@@ -223,7 +223,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 2)?;
                 let text = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let needle = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(match text.find(&needle) {
+                Ok(Some(match text.find(&*needle) {
                     Some(index) => Value::Variant {
                         enum_name: "Option".to_string(),
                         variant: "Some".to_string(),
@@ -240,7 +240,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 2)?;
                 let text = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let needle = self.eval_expr(&args[1], env)?.as_str_value()?;
-                Ok(Some(Value::Bool(text.contains(&needle))))
+                Ok(Some(Value::Bool(text.contains(&*needle))))
             }
             "str_split" => {
                 expect_arity(name, args, 2)?;
@@ -253,8 +253,8 @@ impl Interpreter<'_> {
                     ));
                 }
                 Ok(Some(Value::Array(
-                    text.split(&sep)
-                        .map(|part| Value::String(part.to_string()))
+                    text.split(&*sep)
+                        .map(|part| Value::String(part.to_string().into()))
                         .collect(),
                 )))
             }
@@ -262,7 +262,7 @@ impl Interpreter<'_> {
             // map as a variable and update the binding in place.
             "map_new" => {
                 expect_arity(name, args, 0)?;
-                Ok(Some(Value::Map(Vec::new())))
+                Ok(Some(Value::Map(Entries::default().into())))
             }
             "map_set" => {
                 expect_arity(name, args, 3)?;
@@ -271,10 +271,7 @@ impl Interpreter<'_> {
                 let value = self.eval_expr(&args[2], env)?;
                 match place.get_mut(env)? {
                     Value::Map(entries) => {
-                        match entries.iter_mut().find(|(k, _)| *k == key) {
-                            Some((_, existing)) => *existing = value,
-                            None => entries.push((key, value)),
-                        }
+                        entries.set(key, value);
                         Ok(Some(Value::Void))
                     }
                     _ => Err(trap(
@@ -290,8 +287,8 @@ impl Interpreter<'_> {
                 let Value::Map(entries) = map else {
                     return Err(trap("type_error", "map_get expects a map"));
                 };
-                Ok(Some(match entries.iter().find(|(k, _)| *k == key) {
-                    Some((_, value)) => Value::Variant {
+                Ok(Some(match entries.value(&key) {
+                    Some(value) => Value::Variant {
                         enum_name: "Option".to_string(),
                         variant: "Some".to_string(),
                         value: Some(Box::new(value.clone())),
@@ -310,19 +307,17 @@ impl Interpreter<'_> {
                 let Value::Map(entries) = map else {
                     return Err(trap("type_error", "map_has expects a map"));
                 };
-                Ok(Some(Value::Bool(entries.iter().any(|(k, _)| *k == key))))
+                Ok(Some(Value::Bool(entries.has(&key))))
             }
             "map_remove" => {
                 expect_arity(name, args, 2)?;
                 let place = self.place(&args[0], env)?;
                 let key = self.eval_expr(&args[1], env)?;
                 match place.get_mut(env)? {
-                    Value::Map(entries) => {
-                        Ok(Some(match entries.iter().position(|(k, _)| *k == key) {
-                            Some(index) => option_some(entries.remove(index).1),
-                            None => option_none(),
-                        }))
-                    }
+                    Value::Map(entries) => Ok(Some(match entries.remove(&key) {
+                        Some(value) => option_some(value),
+                        None => option_none(),
+                    })),
                     _ => Err(trap(
                         "type_error",
                         format!("map_remove target '{}' is not a map", place.text()),
@@ -451,7 +446,7 @@ impl Interpreter<'_> {
                     .collect::<Result<Vec<_>, _>>()?;
                 let series = match self.eval_expr(&args[2], env)? {
                     Value::Array(values) => vec![crate::chart::Series {
-                        name: title.clone(),
+                        name: title.clone().to_string(),
                         values: chart_numbers(&values)?,
                     }],
                     Value::Map(entries) if name == "line_chart" => entries
@@ -464,7 +459,7 @@ impl Interpreter<'_> {
                                 ));
                             };
                             Ok(crate::chart::Series {
-                                name: key.as_str_value()?,
+                                name: key.as_str_value()?.to_string(),
                                 values: chart_numbers(values)?,
                             })
                         })
@@ -506,8 +501,8 @@ impl Interpreter<'_> {
                     } else {
                         crate::chart::ChartKind::Line
                     },
-                    title,
-                    labels,
+                    title: title.to_string(),
+                    labels: labels.iter().map(Text::to_string).collect(),
                     series,
                 };
                 self.displays.borrow_mut().push(chart_display(&chart));

@@ -5835,20 +5835,29 @@ fn parse_slice_element(name: &str, elem: &Type, bad: &str) -> Result<String, Str
 fn live_scratch(capsule: &Capsule) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LIVE_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!(
-        "forgentex_{}_{}_{}_native_live",
-        std::process::id(),
-        seq,
-        capsule.name
-    ));
-    create_private_native_scratch(&scratch).map_err(|err| {
-        format!(
-            "native_runtime_unavailable: failed to create private scratch {}: {err}",
-            scratch.display()
-        )
-    })?;
-    Ok(scratch)
+    // The system gives a finished process's id to a new one, so a folder by
+    // this name may be one that an earlier process left; it is not ours to use
+    // or remove, and the next number is as good.
+    for _ in 0..64 {
+        let seq = LIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::env::temp_dir().join(format!(
+            "forgentex_{}_{}_{}_native_live",
+            std::process::id(),
+            seq,
+            capsule.name
+        ));
+        match create_private_native_scratch(&scratch) {
+            Ok(()) => return Ok(scratch),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(format!(
+                    "native_runtime_unavailable: failed to create private scratch {}: {err}",
+                    scratch.display()
+                ))
+            }
+        }
+    }
+    Err("native_runtime_unavailable: every private scratch folder this process may use is left over from another".to_string())
 }
 
 #[cfg(unix)]

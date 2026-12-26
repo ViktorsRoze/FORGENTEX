@@ -8,7 +8,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "print" | "println" | "eprint" | "eprintln" => {
@@ -24,13 +24,13 @@ impl Interpreter<'_> {
             "read_line" => {
                 expect_arity(name, args, 0)?;
                 Ok(Some(match self.console.read_line()? {
-                    Some(line) => option_some(Value::String(line)),
+                    Some(line) => option_some(Value::String(line.into())),
                     None => option_none(),
                 }))
             }
             "read_input" => {
                 expect_arity(name, args, 0)?;
-                Ok(Some(Value::String(self.console.read_input()?)))
+                Ok(Some(Value::String(self.console.read_input()?.into())))
             }
             _ => Ok(None),
         }

@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "core_serialize_text_len"
@@ -25,7 +25,7 @@ impl Interpreter<'_> {
             "core_serialize_json_canonical" | "core_runtime_serialize_json_canonical" => {
                 expect_arity(name, args, 1)?;
                 let source = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(canonical_json(&source)?)))
+                Ok(Some(Value::String(canonical_json(&source)?.into())))
             }
             "core_serialize_json_is_canonical" | "core_runtime_serialize_json_is_canonical" => {
                 expect_arity(name, args, 1)?;
@@ -40,7 +40,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 1)?;
                 let value = self.eval_expr(&args[0], env)?.as_str_value()?;
                 require_serialized_size(value.len(), name)?;
-                Ok(Some(bytes_to_value(value.into_bytes())))
+                Ok(Some(bytes_to_value(value.as_bytes().to_vec())))
             }
             "core_serialize_utf8_decode" | "core_runtime_serialize_utf8_decode" => {
                 expect_arity(name, args, 1)?;
@@ -49,7 +49,7 @@ impl Interpreter<'_> {
                 require_serialized_size(bytes.len(), name)?;
                 let value = String::from_utf8(bytes)
                     .map_err(|_| trap("serialize_invalid_utf8", "bytes are not valid UTF-8"))?;
-                Ok(Some(Value::String(value)))
+                Ok(Some(Value::String(value.into())))
             }
             "core_serialize_u16_le" | "core_runtime_serialize_u16_le" => {
                 expect_arity(name, args, 1)?;

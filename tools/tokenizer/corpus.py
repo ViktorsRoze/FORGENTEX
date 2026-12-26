@@ -7,8 +7,8 @@
 
 Each `.fgx` file under `examples/` is formatted by `fgx fmt --to fgx` (the human
 view) and `fgx fmt --to fgai` (the agent view), and both texts are counted with
-`o200k_base` and `cl100k_base`. The counts cover the text alone, with no
-request framing, so they compare the views with each other, not the cost of a
+`o200k_base` and `cl100k_base`. Comments are left out: they cost the same in
+either view. The counts cover the text alone, with no request framing, so they compare the views with each other, not the cost of a
 request.
 
 `--levers` also estimates what a change *could* save before it is built, by
@@ -51,7 +51,7 @@ def count(encoder, text):
 
 def view(fgx, path, surface):
     done = subprocess.run(
-        [fgx, "fmt", str(path), "--to", surface],
+        [fgx, "fmt", str(path), "--to", surface, "--no-comments"],
         capture_output=True,
         cwd=ROOT,
     )

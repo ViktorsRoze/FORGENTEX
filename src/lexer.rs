@@ -325,6 +325,8 @@ fn starts_format_string(chars: &[char], index: usize) -> bool {
 /// Whether a line of code, trimmed, opens a text block: it ends with a `"""`
 /// that is not inside a string literal, `let prompt: str = """`.
 pub(crate) fn opens_text_block(line: &str) -> bool {
+    // `"""` that ends a comment opens nothing.
+    let line = line[..comment_start(line).unwrap_or(line.len())].trim_end();
     let Some(head) = line.strip_suffix("\"\"\"") else {
         return false;
     };
@@ -385,6 +387,8 @@ impl Verbatim {
     }
 
     pub(crate) fn opened_by(line: &str, indent: usize) -> Self {
+        // A comment may follow the word that opens a region.
+        let line = line[..comment_start(line).unwrap_or(line.len())].trim_end();
         if opens_text_block(line) {
             return Verbatim::Text;
         }

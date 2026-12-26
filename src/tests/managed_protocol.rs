@@ -86,7 +86,7 @@ fn a_declared_limit_does_not_cap_a_capsule_payload() {
     let payload = "x".repeat(100_000);
     let program = parse_human(MEASURE_PYTHON_WITH_LIMIT).unwrap();
     let (value, calls, err) =
-        run_entry_with_capsules(&program, "size_of", vec![Value::String(payload)]);
+        run_entry_with_capsules(&program, "size_of", vec![Value::String(payload.into())]);
     assert!(err.is_none(), "large payload failed: {err:?}");
     assert_eq!(value, Some(Value::Int(100_000)));
     assert_eq!(calls.len(), 1);

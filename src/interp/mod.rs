@@ -8,18 +8,26 @@ use crate::parser::parse_expr;
 use crate::stdlib::canonical_simd_intrinsic;
 use crate::targets::is_cpu_feature_probe;
 
+mod ask;
 mod console;
-mod decode;
+pub(crate) mod decode;
+mod entries;
+mod env;
 pub(crate) mod host;
 mod intrinsics;
 pub mod notebook;
 pub mod notebook_html;
 mod place;
+mod shared;
 mod world;
 
 use console::Console;
 pub use console::ConsoleMode;
+pub use entries::Entries;
+pub use env::Env;
+pub(crate) use env::QuickMap;
 pub use host::set_run_seed;
+pub use shared::{Shared, Text};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -29,9 +37,9 @@ pub enum Value {
     UInt(u64),
     Float(f64),
     Bool(bool),
-    String(String),
-    Array(Vec<Value>),
-    Struct(String, HashMap<String, Value>),
+    String(Text),
+    Array(Shared<Vec<Value>>),
+    Struct(Text, Shared<HashMap<String, Value>>),
     Variant {
         enum_name: String,
         variant: String,
@@ -39,7 +47,7 @@ pub enum Value {
     },
     /// A growable map (lang.3): insertion-ordered key/value pairs, so runs are
     /// deterministic. Lookups are linear - fine for the v0 interpreter.
-    Map(Vec<(Value, Value)>),
+    Map(Shared<Entries>),
     /// A function value (lang.4): a reference to a top-level `fn` by name — a
     /// name rather than a pointer, so it is copyable and serializes trivially.
     Function(String),
@@ -48,7 +56,7 @@ pub enum Value {
     Closure {
         params: Vec<String>,
         body: Box<Expr>,
-        captured: HashMap<String, Value>,
+        captured: Env,
     },
     /// A bounded one-shot cooperative wake source. Clones share signal and
     /// waiter state. The token is a copyable shared capability; the tasks it
@@ -193,7 +201,7 @@ const MAX_CLOCK_TICK: usize = 1_000_000_000;
 pub struct RunResult {
     pub entry: String,
     pub return_value: Value,
-    pub bindings: HashMap<String, Value>,
+    pub bindings: Env,
     pub status: String,
 }
 
@@ -282,6 +290,7 @@ fn run_demo_impl(program: &Program, fir: Option<&BackendIr>) -> Result<String, S
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir,
         io: None,
         net: None,
@@ -294,35 +303,47 @@ fn run_demo_impl(program: &Program, fir: Option<&BackendIr>) -> Result<String, S
         host: host::Host::default(),
     };
     if program.find_function("mix_samples").is_some() {
-        let dst = Value::Array(vec![
-            Value::Int(1000),
-            Value::Int(-20000),
-            Value::Int(16000),
-            Value::Int(32000),
-        ]);
-        let a = Value::Array(vec![
-            Value::Int(1000),
-            Value::Int(-20000),
-            Value::Int(16000),
-            Value::Int(32000),
-        ]);
-        let b = Value::Array(vec![
-            Value::Int(5000),
-            Value::Int(10000),
-            Value::Int(-20000),
-            Value::Int(1000),
-        ]);
+        let dst = Value::Array(
+            vec![
+                Value::Int(1000),
+                Value::Int(-20000),
+                Value::Int(16000),
+                Value::Int(32000),
+            ]
+            .into(),
+        );
+        let a = Value::Array(
+            vec![
+                Value::Int(1000),
+                Value::Int(-20000),
+                Value::Int(16000),
+                Value::Int(32000),
+            ]
+            .into(),
+        );
+        let b = Value::Array(
+            vec![
+                Value::Int(5000),
+                Value::Int(10000),
+                Value::Int(-20000),
+                Value::Int(1000),
+            ]
+            .into(),
+        );
         let gain = Value::Float(0.5);
         let (_ret, env) = interpreter.execute_named("mix_samples", vec![dst, a, b, gain])?;
         let final_dst = env
             .get("dst")
             .ok_or_else(|| "mix_samples did not expose dst in demo environment".to_string())?;
-        let expected = Value::Array(vec![
-            Value::Int(5500),
-            Value::Int(0),
-            Value::Int(-12000),
-            Value::Int(17000),
-        ]);
+        let expected = Value::Array(
+            vec![
+                Value::Int(5500),
+                Value::Int(0),
+                Value::Int(-12000),
+                Value::Int(17000),
+            ]
+            .into(),
+        );
         let status = if *final_dst == expected {
             "pass"
         } else {
@@ -395,6 +416,7 @@ pub fn run_main(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: Some(ir),
         io,
         net,
@@ -421,7 +443,11 @@ fn main_arguments(function: &FunctionDecl, arguments: &[String]) -> Result<Vec<V
     );
     if takes_all {
         return Ok(vec![Value::Array(
-            arguments.iter().cloned().map(Value::String).collect(),
+            arguments
+                .iter()
+                .cloned()
+                .map(|text| Value::String(text.into()))
+                .collect(),
         )]);
     }
     if function.params.len() != arguments.len() {
@@ -493,8 +519,8 @@ fn main_exit_status(value: Value) -> Result<i32, String> {
             (_, payload) => {
                 let message = match payload.as_deref() {
                     Some(Value::String(text)) => text.clone(),
-                    Some(other) => value_to_text(other),
-                    None => "main failed".to_string(),
+                    Some(other) => value_to_text(other).into(),
+                    None => "main failed".to_string().into(),
                 };
                 eprintln!("error: {message}");
                 Ok(1)
@@ -515,7 +541,7 @@ pub fn run_entry_json(program: &Program, entry: &str, input: &str) -> Result<Str
 /// What an entry produced, in the values the interpreter actually held: the
 /// arguments it was called with, its return value, and the bindings that
 /// survived the call.
-pub(crate) type EntryValues = (Vec<Value>, Value, HashMap<String, Value>);
+pub(crate) type EntryValues = (Vec<Value>, Value, Env);
 
 /// Run an entry the way [`run_entry_json`] does, but hand back the values
 /// instead of their JSON projection.
@@ -534,6 +560,7 @@ pub(crate) fn run_entry_values(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: Some(&ir),
         io: None,
         net: None,
@@ -563,6 +590,7 @@ pub fn run_entry_json_with_ir(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: Some(ir),
         io: None,
         net: None,
@@ -665,6 +693,7 @@ fn run_entry_with_io_context(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir,
         io: Some(io),
         net: None,
@@ -730,6 +759,7 @@ fn run_entry_with_net_impl(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir,
         io: None,
         net: Some(NetContext::new(allow)),
@@ -757,6 +787,7 @@ pub fn eval_expr_for_test(program: &Program, expr: &Expr) -> Result<Value, Strin
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: None,
         io: None,
         net: None,
@@ -768,7 +799,7 @@ pub fn eval_expr_for_test(program: &Program, expr: &Expr) -> Result<Value, Strin
         console: Console::default(),
         host: host::Host::default(),
     };
-    let mut env = HashMap::new();
+    let mut env = Env::new();
     interpreter.eval_expr(expr, &mut env)
 }
 
@@ -808,6 +839,7 @@ fn run_entry_json_live_impl(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir,
         io: None,
         net: None,
@@ -1137,6 +1169,7 @@ fn run_entry_json_hosted_impl(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir,
         io: Some(IoContext::new(fs_grants)),
         net: Some(NetContext::new(net_allow)),
@@ -1234,6 +1267,7 @@ pub fn run_entry_with_warm_capsules(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: None,
         io: None,
         net: None,
@@ -1269,6 +1303,7 @@ pub fn run_entry_with_capsules(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: Some(&ir),
         io: None,
         net: None,
@@ -1305,6 +1340,7 @@ pub fn run_entry_with_capsule_effects(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: Some(&ir),
         io: None,
         net: None,
@@ -1388,6 +1424,7 @@ fn invoke_capsule_live_args_inner(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: None,
         io: None,
         net: None,
@@ -1415,7 +1452,7 @@ fn invoke_capsule_live_args_inner(
                 // Ordinary callers do not authorize mutable copy-back.
                 vec![Expr::Int(0); inputs.len()]
             };
-            let mut env = HashMap::new();
+            let mut env = Env::new();
             if transactional {
                 for (index, value) in inputs.iter().enumerate() {
                     env.insert(format!("__pipeline_arg_{index}"), value.clone());
@@ -1454,6 +1491,36 @@ fn invoke_capsule_live_args_inner(
     (result, calls)
 }
 
+/// A function's body as it runs, and the widths of its integer arithmetic by
+/// the addresses of its nodes.
+struct Prepared {
+    body: Vec<Stmt>,
+    widths: crate::int_width::Widths,
+}
+
+/// What the program declares by one name.
+#[derive(Clone, Copy)]
+struct Own<'a> {
+    function: Option<&'a FunctionDecl>,
+    structure: Option<&'a crate::ast::StructDecl>,
+    capsule: Option<&'a Capsule>,
+}
+
+/// The built-ins a method name reaches, by `method_kind`.
+type Methods = [Option<std::rc::Rc<str>>; 8];
+
+/// What a run finds out about its program once.
+#[derive(Default)]
+struct Known<'a> {
+    /// The bodies of its functions, by the declaration's address.
+    bodies: std::cell::RefCell<QuickMap<usize, std::rc::Rc<Prepared>>>,
+    names: std::cell::RefCell<QuickMap<String, Own<'a>>>,
+    /// The built-ins each method name reaches, by the receiver's kind.
+    methods: std::cell::RefCell<QuickMap<String, std::rc::Rc<Methods>>>,
+    /// Which domain of built-ins answers a name, or `None` when none does.
+    owners: std::cell::RefCell<QuickMap<String, Option<usize>>>,
+}
+
 struct Interpreter<'a> {
     program: &'a Program,
     /// One map per active call frame, giving the width each arithmetic node in
@@ -1470,7 +1537,9 @@ struct Interpreter<'a> {
     /// strictly nested — a callee's frame is pushed only after the caller has
     /// finished evaluating its arguments — so the top of the stack is always the
     /// frame the expression being evaluated belongs to.
-    int_widths: std::cell::RefCell<Vec<HashMap<usize, String>>>,
+    int_widths: std::cell::RefCell<Vec<std::rc::Rc<Prepared>>>,
+    /// What was found out about the program once and holds for the whole run.
+    known: Known<'a>,
     fir: Option<&'a BackendIr>,
     io: Option<IoContext>,
     net: Option<NetContext>,
@@ -1650,10 +1719,12 @@ impl DebugTracer {
         }
     }
 
-    fn snapshot_with(env: &HashMap<String, Value>, elements: usize) -> Vec<(String, String)> {
+    fn snapshot_with(env: &Env, elements: usize) -> Vec<(String, String)> {
         let mut locals: Vec<(String, String)> = env
             .iter()
-            .map(|(name, value)| (name.clone(), summarize_value(value, elements)))
+            // A tuple binding's parts are shown, not its own variable.
+            .filter(|(name, _)| !name.starts_with('$'))
+            .map(|(name, value)| (name.to_string(), summarize_value(value, elements)))
             .collect();
         locals.sort();
         locals
@@ -1694,6 +1765,10 @@ pub fn summarize_value(value: &Value, elements: usize) -> String {
         Value::String(text) if text.chars().count() > DEBUG_STRING_CHARS => {
             let head: String = text.chars().take(DEBUG_STRING_CHARS).collect();
             format!("\"{head}…\" (len {})", text.chars().count())
+        }
+        Value::Struct(name, fields) if name == crate::ast::TUPLE => {
+            let parts = tuple_parts(fields).map(|part| summarize_value(part, elements));
+            format!("({})", parts.collect::<Vec<_>>().join(", "))
         }
         Value::Struct(name, fields) => {
             let mut entries = fields
@@ -1829,7 +1904,7 @@ fn display_value(value: &Value) -> Result<String, String> {
         Value::UInt(value) => Ok(value.to_string()),
         Value::Float(value) => Ok(crate::format::float_text(*value)),
         Value::Bool(value) => Ok(value.to_string()),
-        Value::String(value) => Ok(value.clone()),
+        Value::String(value) => Ok(value.clone().to_string()),
         _ => Err(trap(
             "type_error",
             "a format string shows integers, floats, bools, and strings",
@@ -1857,6 +1932,10 @@ fn stmt_kind(stmt: &Stmt) -> &'static str {
 
 /// A one-line readable rendering of a statement for trace steps.
 fn stmt_summary(stmt: &Stmt) -> String {
+    crate::ast::spell_bindings_in(&stmt_text(stmt)).into_owned()
+}
+
+fn stmt_text(stmt: &Stmt) -> String {
     use crate::format::format_expr;
     match stmt {
         Stmt::Let { name, expr, .. } => format!("let {name} = {}", format_expr(expr)),
@@ -2382,6 +2461,7 @@ fn debug_entry_impl(
     let interpreter = Interpreter {
         program,
         int_widths: std::cell::RefCell::new(Vec::new()),
+        known: Default::default(),
         fir: None,
         io: match (options.io_policy.clone(), options.hosted) {
             // A manifest policy carries artifact declarations and scopes that a
@@ -3165,14 +3245,20 @@ impl IoContext {
                 ("other", 0)
             };
             let fields = HashMap::from([
-                ("path".to_string(), Value::String(logical_path.clone())),
-                ("kind".to_string(), Value::String(kind.to_string())),
+                (
+                    "path".to_string(),
+                    Value::String(logical_path.clone().into()),
+                ),
+                ("kind".to_string(), Value::String(kind.to_string().into())),
                 (
                     "size".to_string(),
                     Value::Int(i64::try_from(size).unwrap_or(i64::MAX)),
                 ),
             ]);
-            entries.push((logical_path, Value::Struct("DirEntry".to_string(), fields)));
+            entries.push((
+                logical_path,
+                Value::Struct("DirEntry".into(), fields.into()),
+            ));
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         let entry_count = entries.len();
@@ -4005,11 +4091,7 @@ impl<'a> Interpreter<'a> {
         })
     }
 
-    fn execute_named(
-        &self,
-        name: &str,
-        args: Vec<Value>,
-    ) -> Result<(Value, HashMap<String, Value>), String> {
+    fn execute_named(&self, name: &str, args: Vec<Value>) -> Result<(Value, Env), String> {
         let function = self
             .program
             .find_function(name)
@@ -4028,7 +4110,7 @@ impl<'a> Interpreter<'a> {
         capsule: &Capsule,
         source_args: &[Expr],
         args: Vec<Value>,
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Value, String> {
         let host = self.capsules.as_ref().ok_or_else(|| {
             trap(
@@ -4195,7 +4277,7 @@ impl<'a> Interpreter<'a> {
         capsule: &Capsule,
         source_args: &[Expr],
         args: Vec<Value>,
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
         audit: &CapsuleAuditInputs,
     ) -> Result<Value, String> {
         validate_native_mutable_targets(capsule, source_args)?;
@@ -4279,7 +4361,7 @@ impl<'a> Interpreter<'a> {
     /// Absent for float and non-numeric operations, and for expressions built
     /// only from literals: those have no width until a context supplies one,
     /// and are checked at the boundary they flow into instead.
-    fn integer_width(&self, expr: &Expr) -> Option<String> {
+    fn integer_width(&self, expr: &Expr) -> Option<&'static str> {
         if !matches!(expr, Expr::Binary { op, .. } if matches!(
             op.as_str(),
             "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
@@ -4289,8 +4371,84 @@ impl<'a> Interpreter<'a> {
         self.int_widths
             .borrow()
             .last()?
+            .widths
             .get(&(expr as *const Expr as usize))
-            .cloned()
+            .copied()
+    }
+
+    /// The body a function runs, made once: read from its FIR when the program
+    /// runs from that, with the integer widths of its nodes.
+    fn prepared(&self, function: &FunctionDecl) -> Result<std::rc::Rc<Prepared>, String> {
+        let key = function as *const FunctionDecl as usize;
+        if let Some(prepared) = self.known.bodies.borrow().get(&key) {
+            return Ok(prepared.clone());
+        }
+        let body = if self.fir.is_some() {
+            let ir_function = self.ir_function(function).ok_or_else(|| {
+                trap(
+                    "fir_missing_function",
+                    format!("FIR function missing for '{}'", function.name),
+                )
+            })?;
+            ir_function_body(ir_function)?
+        } else {
+            function.body.clone()
+        };
+        // The map holds addresses of nodes, which stay put as the body moves:
+        // its statements are on the heap.
+        let widths = crate::int_width::annotate(&body, &function.params, &function.ret);
+        let prepared = std::rc::Rc::new(Prepared { body, widths });
+        // A function made for one call, as a notebook makes of a cell, may
+        // leave its address to another; the program's own stay where they are.
+        if (self.program.functions()).any(|own| std::ptr::eq(own, function)) {
+            let mut bodies = self.known.bodies.borrow_mut();
+            bodies.insert(key, prepared.clone());
+        }
+        Ok(prepared)
+    }
+
+    /// What the program declares by a name a call uses.
+    fn own(&self, name: &str) -> Own<'a> {
+        if let Some(own) = self.known.names.borrow().get(name) {
+            return *own;
+        }
+        let program: &'a Program = self.program;
+        let own = Own {
+            function: program.find_function(name),
+            structure: program.structs().find(|decl| decl.name == name),
+            capsule: program.capsules().find(|capsule| capsule.name == name),
+        };
+        let mut names = self.known.names.borrow_mut();
+        names.insert(name.to_string(), own);
+        own
+    }
+
+    fn methods(&self, name: &str) -> std::rc::Rc<Methods> {
+        if let Some(methods) = self.known.methods.borrow().get(name) {
+            return methods.clone();
+        }
+        let methods = std::rc::Rc::new(crate::typecheck::builtin_methods(name));
+        let mut known = self.known.methods.borrow_mut();
+        known.insert(name.to_string(), methods.clone());
+        methods
+    }
+
+    /// The built-in a method call reaches on a value, if it reaches one.
+    fn builtin_method(&self, value: &Value, name: &str) -> Option<std::rc::Rc<str>> {
+        self.methods(name)[method_kind(value)?].clone()
+    }
+
+    fn names_builtin_method(&self, name: &str) -> bool {
+        self.methods(name).iter().any(Option::is_some)
+    }
+
+    /// A statement's place in the program, for a debugger; nothing when none
+    /// is watching.
+    fn path(&self, place: std::fmt::Arguments<'_>) -> String {
+        match self.tracer {
+            Some(_) => place.to_string(),
+            None => String::new(),
+        }
     }
 
     /// Run `body` with the widths of `frame` in scope.
@@ -4298,7 +4456,7 @@ impl<'a> Interpreter<'a> {
     /// The guard shape matters: the frame has to be popped even when the call
     /// traps, or an error unwinding out of a callee would leave its widths
     /// applying to the caller's nodes.
-    fn with_int_widths<T>(&self, frame: HashMap<usize, String>, body: impl FnOnce() -> T) -> T {
+    fn with_int_widths<T>(&self, frame: std::rc::Rc<Prepared>, body: impl FnOnce() -> T) -> T {
         self.int_widths.borrow_mut().push(frame);
         let result = body();
         self.int_widths.borrow_mut().pop();
@@ -4309,15 +4467,9 @@ impl<'a> Interpreter<'a> {
         &self,
         function: &FunctionDecl,
         args: Vec<Value>,
-    ) -> Result<(Value, HashMap<String, Value>), String> {
+    ) -> Result<(Value, Env), String> {
         if self.fir.is_some() {
-            let ir_function = self.ir_function(function).ok_or_else(|| {
-                trap(
-                    "fir_missing_function",
-                    format!("FIR function missing for '{}'", function.name),
-                )
-            })?;
-            return self.execute_ir_function(function, ir_function, args);
+            return self.execute_ir_function(function, args);
         }
         if function.unsafe_fn || function.has_asm() {
             return Err(format!(
@@ -4333,7 +4485,7 @@ impl<'a> Interpreter<'a> {
                 args.len()
             ));
         }
-        let mut env = HashMap::new();
+        let mut env = Env::new();
         for (param, value) in function.params.iter().zip(args) {
             env.insert(param.name.clone(), value);
         }
@@ -4363,9 +4515,10 @@ impl<'a> Interpreter<'a> {
                 t.depth += 1;
             }
         }
-        let widths = crate::int_width::annotate(&function.body, &function.params, &function.ret);
-        let outcome = self.with_int_widths(widths, || {
-            self.run_body(&function.body, &mut env, &format!("{}.stmt", function.id))
+        let prepared = self.prepared(function)?;
+        let outcome = self.with_int_widths(prepared.clone(), || {
+            let path = self.path(format_args!("{}.stmt", function.id));
+            self.run_body(&prepared.body, &mut env, &path)
         });
         match outcome {
             Ok(control) => {
@@ -4411,10 +4564,9 @@ impl<'a> Interpreter<'a> {
     fn execute_ir_function(
         &self,
         function: &FunctionDecl,
-        ir_function: &IrFunction,
         args: Vec<Value>,
-    ) -> Result<(Value, HashMap<String, Value>), String> {
-        ensure_ir_function_ready(ir_function)?;
+    ) -> Result<(Value, Env), String> {
+        let prepared = self.prepared(function)?;
         if function.params.len() != args.len() {
             return Err(format!(
                 "function '{}' expects {} args, got {}",
@@ -4423,31 +4575,13 @@ impl<'a> Interpreter<'a> {
                 args.len()
             ));
         }
-        let mut env = HashMap::new();
+        let mut env = Env::new();
         for (param, value) in function.params.iter().zip(args) {
             env.insert(param.name.clone(), value);
         }
-        let block = ir_function
-            .blocks
-            .iter()
-            .find(|block| block.label == "entry")
-            .ok_or_else(|| trap("fir_missing_block", "FIR function missing entry block"))?;
-        let mut cursor = 0;
-        let (body, stop) = parse_ir_body(&block.instructions, &mut cursor, &[])?;
-        match stop {
-            FirParseStop::End => {}
-            FirParseStop::Terminator(op) => {
-                return Err(trap(
-                    "fir_malformed_body",
-                    format!("unexpected top-level FIR terminator '{op}'"),
-                ));
-            }
-        }
-        // The FIR path rebuilds `body` on every call, so its widths are computed
-        // for these nodes and discarded with them.
-        let widths = crate::int_width::annotate(&body, &function.params, &function.ret);
-        let control = self.with_int_widths(widths, || {
-            self.run_body(&body, &mut env, &format!("{}.stmt", function.id))
+        let control = self.with_int_widths(prepared.clone(), || {
+            let path = self.path(format_args!("{}.stmt", function.id));
+            self.run_body(&prepared.body, &mut env, &path)
         })?;
         if let Control::Return(value) = control {
             return Ok((value, env));
@@ -4465,14 +4599,10 @@ impl<'a> Interpreter<'a> {
 
     /// Run a block, stopping at the first statement that does not complete
     /// normally and propagating that control (return/break/continue) upward.
-    fn run_body(
-        &self,
-        body: &[Stmt],
-        env: &mut HashMap<String, Value>,
-        path: &str,
-    ) -> Result<Control, String> {
+    fn run_body(&self, body: &[Stmt], env: &mut Env, path: &str) -> Result<Control, String> {
         for (idx, stmt) in body.iter().enumerate() {
-            match self.exec_stmt(stmt, env, &format!("{path}.{idx}"))? {
+            let place = self.path(format_args!("{path}.{idx}"));
+            match self.exec_stmt(stmt, env, &place)? {
                 Control::Continue => {}
                 other => return Ok(other),
             }
@@ -4483,12 +4613,7 @@ impl<'a> Interpreter<'a> {
     /// Execute one statement, tracing it when the debugger capability is
     /// present. `node` is the statement's canonical id — the same id semantic
     /// patches target — threaded down from the function root.
-    fn exec_stmt(
-        &self,
-        stmt: &Stmt,
-        env: &mut HashMap<String, Value>,
-        node: &str,
-    ) -> Result<Control, String> {
+    fn exec_stmt(&self, stmt: &Stmt, env: &mut Env, node: &str) -> Result<Control, String> {
         let Some(tracer) = &self.tracer else {
             return self.exec_stmt_inner(stmt, env, node);
         };
@@ -4631,7 +4756,7 @@ impl<'a> Interpreter<'a> {
         &self,
         tracer: &std::cell::RefCell<DebugTracer>,
         stmt: &Stmt,
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
         node: &str,
     ) -> Result<Option<Result<Control, String>>, String> {
         let (step_stop, unconditional, conditional, depth, elements) = {
@@ -4765,7 +4890,7 @@ impl<'a> Interpreter<'a> {
         &self,
         tracer: &std::cell::RefCell<DebugTracer>,
         expr: &Expr,
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Value, String> {
         tracer.borrow_mut().evaluating = true;
         let result = self.eval_expr(expr, env);
@@ -4781,7 +4906,7 @@ impl<'a> Interpreter<'a> {
         &self,
         tracer: &std::cell::RefCell<DebugTracer>,
         watches: &[(String, Expr)],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
         elements: usize,
     ) -> Vec<(String, String)> {
         watches
@@ -4853,7 +4978,7 @@ impl<'a> Interpreter<'a> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Value, String> {
         let mut bound = Vec::with_capacity(args.len());
         let mut failed = None;
@@ -4891,11 +5016,7 @@ impl<'a> Interpreter<'a> {
     /// Evaluate a closure's body. A `?` cannot return from a closure — the
     /// checker rejects one — so if an unchecked program has one, it traps here
     /// rather than returning from whichever function called the closure.
-    fn eval_closure_body(
-        &self,
-        body: &Expr,
-        env: &mut HashMap<String, Value>,
-    ) -> Result<Value, String> {
+    fn eval_closure_body(&self, body: &Expr, env: &mut Env) -> Result<Value, String> {
         self.eval_expr(body, env).map_err(|error| {
             if error == TRY_RETURN {
                 self.early_return.borrow_mut().take();
@@ -4908,12 +5029,7 @@ impl<'a> Interpreter<'a> {
 
     /// Run one statement. A `?` anywhere in it that met a `None` or an `Err`
     /// arrives here, and the statement returns that value from the function.
-    fn exec_stmt_inner(
-        &self,
-        stmt: &Stmt,
-        env: &mut HashMap<String, Value>,
-        node: &str,
-    ) -> Result<Control, String> {
+    fn exec_stmt_inner(&self, stmt: &Stmt, env: &mut Env, node: &str) -> Result<Control, String> {
         match self.exec_stmt_kind(stmt, env, node) {
             Err(error) if error == TRY_RETURN => {
                 let value = self
@@ -4927,12 +5043,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn exec_stmt_kind(
-        &self,
-        stmt: &Stmt,
-        env: &mut HashMap<String, Value>,
-        node: &str,
-    ) -> Result<Control, String> {
+    fn exec_stmt_kind(&self, stmt: &Stmt, env: &mut Env, node: &str) -> Result<Control, String> {
         let _ = node;
         match stmt {
             Stmt::Let { name, expr, .. } => {
@@ -4960,8 +5071,11 @@ impl<'a> Interpreter<'a> {
                         for (name, bound) in bindings {
                             env.insert(name, bound);
                         }
-                        let control =
-                            self.run_body(&arm.body, env, &format!("{node}.arm.{arm_idx}"));
+                        let control = self.run_body(
+                            &arm.body,
+                            env,
+                            &self.path(format_args!("{node}.arm.{arm_idx}")),
+                        );
                         for (name, previous) in saved {
                             match previous {
                                 Some(value) => {
@@ -5000,7 +5114,7 @@ impl<'a> Interpreter<'a> {
                     (else_body, "else")
                 };
                 // Propagate return/break/continue out of the branch.
-                self.run_body(branch, env, &format!("{node}.{label}"))
+                self.run_body(branch, env, &self.path(format_args!("{node}.{label}")))
             }
             Stmt::For {
                 var,
@@ -5019,7 +5133,7 @@ impl<'a> Interpreter<'a> {
                 }
                 for index in start..end {
                     env.insert(var.clone(), Value::Int(index));
-                    match self.run_body(body, env, &format!("{node}.body"))? {
+                    match self.run_body(body, env, &self.path(format_args!("{node}.body")))? {
                         Control::Return(value) => return Ok(Control::Return(value)),
                         Control::Break => break,
                         Control::Continue | Control::LoopContinue => {}
@@ -5043,7 +5157,7 @@ impl<'a> Interpreter<'a> {
                         .enumerate()
                         .map(|(index, item)| (Value::Int(index as i64), item))
                         .collect::<Vec<_>>(),
-                    (Value::Map(entries), Some(_)) => entries,
+                    (Value::Map(entries), Some(_)) => entries.into_inner().into_iter().collect(),
                     (Value::Map(_), None) => {
                         return Err(trap(
                             "type_error",
@@ -5062,7 +5176,7 @@ impl<'a> Interpreter<'a> {
                         env.insert(key.clone(), position);
                     }
                     env.insert(var.clone(), item);
-                    match self.run_body(body, env, &format!("{node}.body"))? {
+                    match self.run_body(body, env, &self.path(format_args!("{node}.body")))? {
                         Control::Return(value) => return Ok(Control::Return(value)),
                         Control::Break => break,
                         Control::Continue | Control::LoopContinue => {}
@@ -5077,7 +5191,7 @@ impl<'a> Interpreter<'a> {
                 const MAX_ITERATIONS: u64 = 10_000_000;
                 let mut iterations = 0u64;
                 while self.eval_expr(cond, env)?.as_bool()? {
-                    match self.run_body(body, env, &format!("{node}.body"))? {
+                    match self.run_body(body, env, &self.path(format_args!("{node}.body")))? {
                         Control::Return(value) => return Ok(Control::Return(value)),
                         Control::Break => break,
                         Control::Continue | Control::LoopContinue => {}
@@ -5127,18 +5241,41 @@ impl<'a> Interpreter<'a> {
 
     /// Store a value in a place: a variable, a field, or an element, in any
     /// combination (see `place.rs`).
-    fn assign(
-        &self,
-        target: &Expr,
-        value: Value,
-        env: &mut HashMap<String, Value>,
-    ) -> Result<(), String> {
+    fn assign(&self, target: &Expr, value: Value, env: &mut Env) -> Result<(), String> {
         self.place(target, env)?.set(env, value)
     }
 
     /// Apply a binary operator to two values. Integer arithmetic is checked at
     /// the width `node` was typed at, so a sum that fits an `i64` but not the
     /// `i32` it was written at is an error rather than a value no `i32` holds.
+    /// The common case of two integers whose result is in range. `None`
+    /// leaves the rest, and every error, to `apply_binary`.
+    fn small_integers(&self, node: &Expr, op: &str, a: i64, b: i64) -> Option<Value> {
+        let result = match op.as_bytes() {
+            b"<" => return Some(Value::Bool(a < b)),
+            b">" => return Some(Value::Bool(a > b)),
+            b"<=" => return Some(Value::Bool(a <= b)),
+            b">=" => return Some(Value::Bool(a >= b)),
+            b"==" => return Some(Value::Bool(a == b)),
+            b"!=" => return Some(Value::Bool(a != b)),
+            b"+" => a.checked_add(b)?,
+            b"-" => a.checked_sub(b)?,
+            b"*" => a.checked_mul(b)?,
+            b"/" if b > 0 => a / b,
+            b"%" if b > 0 => a % b,
+            _ => return None,
+        };
+        let fits = match self.integer_width(node) {
+            None | Some("i64" | "isize") => true,
+            Some("u64" | "usize") => result >= 0,
+            Some(width) => {
+                let (low, high) = integer_range(width)?;
+                (low..=high).contains(&i128::from(result))
+            }
+        };
+        fits.then_some(Value::Int(result))
+    }
+
     fn apply_binary(
         &self,
         node: &Expr,
@@ -5150,7 +5287,7 @@ impl<'a> Interpreter<'a> {
         // The shift amount is checked against the shifted type's width before
         // the shift happens: `eval_binary` only knows about 64, so `1 << 40`
         // on an `i32` would otherwise succeed.
-        if let Some(width) = &width {
+        if let Some(width) = width {
             match op {
                 "<<" | ">>" => check_shift_amount(&right, width)?,
                 "/" | "%" => check_division(op, &left, &right, width)?,
@@ -5159,17 +5296,17 @@ impl<'a> Interpreter<'a> {
         }
         let value = eval_binary(op, left, right)?;
         match width {
-            Some(width) => narrow_to_width(op, value, &width),
+            Some(width) => narrow_to_width(op, value, width),
             None => Ok(value),
         }
     }
 
-    fn eval_expr(&self, expr: &Expr, env: &mut HashMap<String, Value>) -> Result<Value, String> {
+    fn eval_expr(&self, expr: &Expr, env: &mut Env) -> Result<Value, String> {
         match expr {
             Expr::Int(value) => Ok(Value::Int(*value)),
             Expr::Float(value) => Ok(Value::Float(*value)),
             Expr::Bool(value) => Ok(Value::Bool(*value)),
-            Expr::String(value) => Ok(Value::String(value.clone())),
+            Expr::String(value) => Ok(Value::String(value.clone().into())),
             Expr::TraitConst {
                 trait_name,
                 name,
@@ -5246,7 +5383,7 @@ impl<'a> Interpreter<'a> {
                 for param in params {
                     free.remove(&param.name);
                 }
-                let mut captured = HashMap::new();
+                let mut captured = Env::new();
                 for name in free {
                     if let Some(value) = env.get(&name) {
                         captured.insert(name, value.clone());
@@ -5309,6 +5446,11 @@ impl<'a> Interpreter<'a> {
                 }
                 let left = self.eval_expr(left, env)?;
                 let right = self.eval_expr(right, env)?;
+                if let (Value::Int(a), Value::Int(b)) = (&left, &right) {
+                    if let Some(value) = self.small_integers(expr, op, *a, *b) {
+                        return Ok(value);
+                    }
+                }
                 self.apply_binary(expr, op, left, right)
             }
             Expr::Conditional {
@@ -5327,7 +5469,8 @@ impl<'a> Interpreter<'a> {
                 items
                     .iter()
                     .map(|item| self.eval_expr(item, env))
-                    .collect::<Result<Vec<_>, _>>()?,
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into(),
             )),
             Expr::FormatString {
                 texts,
@@ -5345,7 +5488,7 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                Ok(Value::String(out))
+                Ok(Value::String(out.into()))
             }
             Expr::Call {
                 name, args, method, ..
@@ -5355,54 +5498,23 @@ impl<'a> Interpreter<'a> {
                 cast_value(ty, value)
             }
             Expr::Field { base, field } => {
-                let value = self.eval_expr(base, env)?;
-                match value {
-                    Value::Array(values) if field == "len" => Ok(Value::Int(values.len() as i64)),
-                    Value::String(text) if field == "len" => Ok(Value::Int(text.len() as i64)),
-                    Value::Map(entries) if field == "len" => Ok(Value::Int(entries.len() as i64)),
-                    Value::Struct(_, fields) => fields.get(field).cloned().ok_or_else(|| {
-                        trap("unknown_field", format!("unknown struct field '{field}'"))
-                    }),
-                    _ => Err(trap(
-                        "unknown_field",
-                        format!("value has no field '{field}'"),
-                    )),
+                if let Some(found) =
+                    self.read_place(base, env, |value| place::field_of(value, field))
+                {
+                    return found;
                 }
+                place::field_of(&self.eval_expr(base, env)?, field)
             }
+            // One element is read where it is: taking the list out of the
+            // environment first would make a single index O(len), and a scan of
+            // the list O(n^2).
             Expr::Index { base, index } => {
-                // Fast path: read one element of a named array in place.
-                // Evaluating the base through `eval_expr` clones the whole
-                // array out of the environment, which makes a single index
-                // O(len) and turns any linear scan into O(n^2). A bare
-                // variable lookup has no side effects, so evaluating the
-                // index first leaves observable order unchanged, and the
-                // array is re-resolved afterwards in case evaluating the
-                // index rebound the name.
-                if let Expr::Var(name) = base.as_ref() {
-                    if matches!(env.get(name), Some(Value::Array(_))) {
-                        let index = checked_index(self.eval_expr(index, env)?.as_i64()?)?;
-                        let Some(Value::Array(values)) = env.get(name) else {
-                            return Err(trap("type_error", "indexed expression is not an array"));
-                        };
-                        return values.get(index).cloned().ok_or_else(|| {
-                            trap(
-                                "index_out_of_bounds",
-                                format!("index {index} out of bounds for length {}", values.len()),
-                            )
-                        });
-                    }
+                if let Some(found) = self.read_place(expr, env, |value| Ok(value.clone())) {
+                    return found;
                 }
                 let value = self.eval_expr(base, env)?;
                 let index = checked_index(self.eval_expr(index, env)?.as_i64()?)?;
-                match value {
-                    Value::Array(values) => values.get(index).cloned().ok_or_else(|| {
-                        trap(
-                            "index_out_of_bounds",
-                            format!("index {index} out of bounds for length {}", values.len()),
-                        )
-                    }),
-                    _ => Err(trap("type_error", "indexed expression is not an array")),
-                }
+                place::element_at(&value, index).cloned()
             }
             Expr::SliceRange { base, start, end } => {
                 // Fast path: project a window of a named array without first
@@ -5420,7 +5532,7 @@ impl<'a> Interpreter<'a> {
                             return Err(trap("type_error", "sliced expression is not an array"));
                         };
                         if start <= end && end <= values.len() {
-                            return Ok(Value::Array(values[start..end].to_vec()));
+                            return Ok(Value::Array(values[start..end].to_vec().into()));
                         }
                         return Err(trap(
                             "slice_range_out_of_bounds",
@@ -5436,7 +5548,7 @@ impl<'a> Interpreter<'a> {
                 let end = checked_index(self.eval_expr(end, env)?.as_i64()?)?;
                 match value {
                     Value::Array(values) if start <= end && end <= values.len() => {
-                        Ok(Value::Array(values[start..end].to_vec()))
+                        Ok(Value::Array(values[start..end].to_vec().into()))
                     }
                     Value::Array(values) => Err(trap(
                         "slice_range_out_of_bounds",
@@ -5458,7 +5570,7 @@ impl<'a> Interpreter<'a> {
         name: &str,
         args: &[Expr],
         method: bool,
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Value, String> {
         if is_cpu_feature_probe(name) || name == "aligned" {
             return Ok(Value::Bool(false));
@@ -5468,7 +5580,7 @@ impl<'a> Interpreter<'a> {
         // function, a struct, or a capsule of the program's own by that name
         // is found before either, as it is for any call.
         // In method form a local takes the call only if it holds a function.
-        let local_takes = |env: &HashMap<String, Value>| match env.get(name) {
+        let local_takes = |env: &Env| match env.get(name) {
             Some(Value::Function(_) | Value::Closure { .. }) => true,
             Some(_) => !method,
             None => false,
@@ -5483,14 +5595,13 @@ impl<'a> Interpreter<'a> {
                     // A const is read, never changed, so it is a temporary.
                     if !env.contains_key(receiver)
                         && self.program.find_const(receiver).is_some()
-                        && crate::typecheck::names_builtin_method(name)
+                        && self.names_builtin_method(name)
                     {
                         return self.eval_method_on_temporary(name, args, env);
                     }
                     let builtin = env
                         .get(receiver)
-                        .and_then(value_method_type)
-                        .and_then(|ty| crate::typecheck::builtin_method_name(&ty, name));
+                        .and_then(|value| self.builtin_method(value, name));
                     if let Some(builtin) = builtin {
                         return self.eval_call(&builtin, args, false, env);
                     }
@@ -5500,13 +5611,17 @@ impl<'a> Interpreter<'a> {
                 // a copy. Its indices are evaluated here, once, and stand as
                 // numbers in the receiver from then on.
                 Some(receiver)
-                    if crate::typecheck::names_builtin_method(name)
+                    if self.names_builtin_method(name)
                         && place_root(receiver).is_some_and(|root| env.contains_key(&root)) =>
                 {
                     let mut settled = args.to_vec();
                     settled[0] = self.settle_place(receiver, env)?;
-                    let builtin = value_method_type(self.place(&settled[0], env)?.get_mut(env)?)
-                        .and_then(|ty| crate::typecheck::builtin_method_name(&ty, name));
+                    let builtin = self
+                        .read_place(&settled[0], env, |value| {
+                            Ok(self.builtin_method(value, name))
+                        })
+                        .transpose()?
+                        .flatten();
                     if let Some(builtin) = builtin {
                         return self.eval_call(&builtin, &settled, false, env);
                     }
@@ -5515,7 +5630,7 @@ impl<'a> Interpreter<'a> {
                 }
                 // A method on a temporary, `make().trim()`: the receiver must
                 // be evaluated to learn its type, so every argument is, once.
-                Some(_) if crate::typecheck::names_builtin_method(name) => {
+                Some(_) if self.names_builtin_method(name) => {
                     return self.eval_method_on_temporary(name, args, env);
                 }
                 _ => {}
@@ -5543,9 +5658,14 @@ impl<'a> Interpreter<'a> {
         }
         // A payload-carrying enum variant, e.g. `Shape::Circle(5)`.
         if let Some((enum_name, variant)) = name.split_once("::") {
-            let payload = match args.first() {
-                Some(arg) => Some(Box::new(self.eval_expr(arg, env)?)),
-                None => None,
+            let mut values = args
+                .iter()
+                .map(|arg| self.eval_expr(arg, env))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Several values are held as a tuple of them.
+            let payload = match values.len() {
+                0 | 1 => values.pop().map(Box::new),
+                _ => Some(Box::new(tuple_value(values))),
             };
             return Ok(Value::Variant {
                 enum_name: enum_name.to_string(),
@@ -5555,11 +5675,10 @@ impl<'a> Interpreter<'a> {
         }
         // What is lent to be changed is a place: found once, read for the
         // call, and written when it returns.
-        let callee = (!local_takes(env))
-            .then(|| self.program.find_function(name))
-            .flatten();
+        let own = self.own(name);
+        let callee = own.function.filter(|_| !local_takes(env));
         let mut lent = Vec::new();
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(args.len());
         for (index, arg) in args.iter().enumerate() {
             let param = callee.and_then(|function| function.params.get(index));
             match param.filter(|param| param.lent == Lent::Change) {
@@ -5569,6 +5688,20 @@ impl<'a> Interpreter<'a> {
                     lent.push((param, place));
                 }
                 None => values.push(self.eval_expr(arg, env)?),
+            }
+        }
+        // For the call, only the callee holds what it may change, so changing
+        // it copies nothing; it is put back below. A debugger, which shows
+        // the callers' variables too, sees them as they were instead.
+        if let (Some(function), None) = (callee, &self.tracer) {
+            for (_, place) in &lent {
+                *place.get_mut(env)? = Value::Void;
+            }
+            for (param, arg) in function.params.iter().zip(args) {
+                let Expr::Var(name) = arg else { continue };
+                if let Some(held) = env.get_mut(name).filter(|_| param.ty.is_mutable_slice()) {
+                    *held = Value::Void;
+                }
             }
         }
         // Indirect call through a local (lang.4): `f(x)` where `f` is a
@@ -5615,22 +5748,20 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        if let Some(capsule) = self.program.capsules().find(|c| c.name == *name) {
+        if let Some(capsule) = own.capsule {
             return self.call_capsule(capsule, args, values, env);
         }
-        if self.program.structs().any(|decl| decl.name == *name) {
-            let decl = self
-                .program
-                .structs()
-                .find(|decl| decl.name == *name)
-                .unwrap();
+        if name == crate::ast::TUPLE {
+            return Ok(tuple_value(values));
+        }
+        if let Some(decl) = own.structure {
             let mut fields = HashMap::new();
             for (field, value) in decl.fields.iter().zip(values) {
                 fields.insert(field.name.clone(), value);
             }
-            return Ok(Value::Struct(name.to_string(), fields));
+            return Ok(Value::Struct(name.into(), fields.into()));
         }
-        let Some(function) = self.program.find_function(name) else {
+        let Some(function) = own.function else {
             // A method call that reaches nothing else names a trait's
             // method: `shape.area()` is `Shape::area(shape)`.
             if method {
@@ -5657,9 +5788,8 @@ impl<'a> Interpreter<'a> {
     /// Whether the program declares something a call by this name reaches: a
     /// function, a struct, or a capsule.
     fn declares(&self, name: &str) -> bool {
-        self.program.find_function(name).is_some()
-            || self.program.capsules().any(|capsule| capsule.name == name)
-            || self.program.structs().any(|decl| decl.name == name)
+        let own = self.own(name);
+        own.function.is_some() || own.capsule.is_some() || own.structure.is_some()
     }
 
     /// Call a built-in that was passed around as a function value. Its
@@ -5672,7 +5802,7 @@ impl<'a> Interpreter<'a> {
                 format!("function value names unknown function '{name}'"),
             ));
         }
-        let mut env = HashMap::new();
+        let mut env = Env::new();
         let mut args = Vec::with_capacity(values.len());
         for (index, value) in values.into_iter().enumerate() {
             let temporary = format!("\u{0}arg{index}");
@@ -5689,7 +5819,7 @@ impl<'a> Interpreter<'a> {
         method_name: &str,
         source_args: &[Expr],
         values: Vec<Value>,
-        caller_env: &mut HashMap<String, Value>,
+        caller_env: &mut Env,
     ) -> Result<Value, String> {
         let Some(trait_decl) = self.program.traits().find(|decl| decl.name == trait_name) else {
             return Err(trap(
@@ -5758,16 +5888,12 @@ impl<'a> Interpreter<'a> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         // Built-ins live by domain in `intrinsics/`; each answers `Ok(None)` for a
         // name it does not own, and every name has exactly one owner.
-        type Domain<'s, 'p> = fn(
-            &Interpreter<'p>,
-            &str,
-            &[Expr],
-            &mut HashMap<String, Value>,
-        ) -> Result<Option<Value>, String>;
+        type Domain<'s, 'p> =
+            fn(&Interpreter<'p>, &str, &[Expr], &mut Env) -> Result<Option<Value>, String>;
         let domains: [Domain<'_, '_>; 12] = [
             Interpreter::eval_console_intrinsic,
             Interpreter::eval_library_intrinsic,
@@ -5782,13 +5908,32 @@ impl<'a> Interpreter<'a> {
             Interpreter::eval_agent_intrinsic,
             Interpreter::eval_sections_intrinsic,
         ];
-        for evaluate in domains {
-            if let Some(value) = evaluate(self, name, args, env)? {
-                return Ok(Some(value));
+        // The domain that answered a name is asked first the next time.
+        let owner = self.known.owners.borrow().get(name).copied();
+        match owner {
+            Some(None) => return Ok(None),
+            Some(Some(at)) => {
+                if let Some(value) = domains[at](self, name, args, env)? {
+                    return Ok(Some(value));
+                }
+            }
+            None => {}
+        }
+        for (at, evaluate) in domains.into_iter().enumerate() {
+            let answer = evaluate(self, name, args, env);
+            if !matches!(answer, Ok(None)) {
+                let mut owners = self.known.owners.borrow_mut();
+                owners.insert(name.to_string(), Some(at));
+                return answer;
             }
         }
         if canonical_simd_intrinsic(name).is_some() {
             return Ok(Some(self.eval_simd_intrinsic(name, args, env)?));
+        }
+        // The program's own functions are nobody's built-ins.
+        if self.own(name).function.is_some() {
+            let mut owners = self.known.owners.borrow_mut();
+            owners.insert(name.to_string(), None);
         }
         Ok(None)
     }
@@ -5859,7 +6004,7 @@ impl<'a> Interpreter<'a> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Value, String> {
         let canonical = canonical_simd_intrinsic(name).unwrap_or_else(|| name.to_string());
         let name = canonical.as_str();
@@ -5876,7 +6021,7 @@ impl<'a> Interpreter<'a> {
                     format!("{name} reads lanes {index}..{}", index + lanes),
                 ));
             }
-            return Ok(Value::Array(values[index..index + lanes].to_vec()));
+            return Ok(Value::Array(values[index..index + lanes].to_vec().into()));
         }
         if let Some(lanes) = simd_lanes_from_suffix(name.strip_prefix("simd_store_").unwrap_or(""))
         {
@@ -5918,13 +6063,13 @@ impl<'a> Interpreter<'a> {
                 .iter()
                 .map(|arg| self.eval_expr(arg, env))
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok(Value::Array(values));
+            return Ok(Value::Array(values.into()));
         }
         if let Some(lanes) = simd_lanes_from_suffix(name.strip_prefix("simd_splat_").unwrap_or(""))
         {
             expect_arity(name, args, 1)?;
             let value = self.eval_expr(&args[0], env)?;
-            return Ok(Value::Array(vec![value; lanes]));
+            return Ok(Value::Array(vec![value; lanes].into()));
         }
         if name.starts_with("simd_widen_") || name.starts_with("simd_narrow_") {
             expect_arity(name, args, 1)?;
@@ -5970,7 +6115,7 @@ impl<'a> Interpreter<'a> {
                         trap("index_out_of_bounds", format!("shuffle lane {index}"))
                     })?);
                 }
-                Ok(Value::Array(out))
+                Ok(Value::Array(out.into()))
             }
             _ => Err(trap(
                 "unknown_function",
@@ -5984,6 +6129,24 @@ impl<'a> Interpreter<'a> {
 enum FirParseStop {
     End,
     Terminator(String),
+}
+
+/// The statements of a function's FIR.
+fn ir_function_body(ir_function: &IrFunction) -> Result<Vec<Stmt>, String> {
+    ensure_ir_function_ready(ir_function)?;
+    let block = ir_function
+        .blocks
+        .iter()
+        .find(|block| block.label == "entry")
+        .ok_or_else(|| trap("fir_missing_block", "FIR function missing entry block"))?;
+    let mut cursor = 0;
+    match parse_ir_body(&block.instructions, &mut cursor, &[])? {
+        (body, FirParseStop::End) => Ok(body),
+        (_, FirParseStop::Terminator(op)) => Err(trap(
+            "fir_malformed_body",
+            format!("unexpected top-level FIR terminator '{op}'"),
+        )),
+    }
 }
 
 fn parse_ir_body(
@@ -6384,7 +6547,7 @@ fn parse_worker_envelope(raw: &str) -> Result<Value, String> {
 fn retag_struct_output(capsule: &Capsule, value: Value) -> Value {
     if let (Value::Struct(_, fields), [output]) = (&value, capsule.outputs.as_slice()) {
         if let Type::Named(name) = &output.ty {
-            return Value::Struct(name.clone(), fields.clone());
+            return Value::Struct(name.clone().into(), fields.clone());
         }
     }
     value
@@ -6428,7 +6591,7 @@ fn retag_native_value_for_type(program: &Program, ty: &Type, value: Value) -> Va
                     }
                 }
             }
-            Value::Struct(name.clone(), values)
+            Value::Struct(name.clone().into(), values)
         }
         (_, value) => value,
     }
@@ -6601,7 +6764,7 @@ fn eval_binary(op: &str, left: Value, right: Value) -> Result<Value, String> {
     // point. Equality falls through to the structural comparison below.
     if let (Value::String(a), Value::String(b)) = (&left, &right) {
         match op {
-            "+" => return Ok(Value::String(format!("{a}{b}"))),
+            "+" => return Ok(Value::String(format!("{a}{b}").into())),
             "<" => return Ok(Value::Bool(a < b)),
             ">" => return Ok(Value::Bool(a > b)),
             "<=" => return Ok(Value::Bool(a <= b)),
@@ -6837,7 +7000,7 @@ impl Value {
         }
     }
 
-    fn as_str_value(&self) -> Result<String, String> {
+    fn as_str_value(&self) -> Result<Text, String> {
         match self {
             Value::String(value) => Ok(value.clone()),
             _ => Err(trap(
@@ -6905,7 +7068,7 @@ fn ok_string(value: String) -> Value {
     Value::Variant {
         enum_name: "Result".to_string(),
         variant: "Ok".to_string(),
-        value: Some(Box::new(Value::String(value))),
+        value: Some(Box::new(Value::String(value.into()))),
     }
 }
 
@@ -6946,6 +7109,10 @@ pub fn value_to_text(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Struct(name, fields) if name == crate::ast::TUPLE => {
+            let parts = tuple_parts(fields).map(value_to_text);
+            format!("({})", parts.collect::<Vec<_>>().join(", "))
+        }
         Value::Struct(name, fields) => {
             let mut entries = fields
                 .iter()
@@ -7029,8 +7196,8 @@ pub fn value_to_text(value: &Value) -> String {
 fn propagate_mutable_args(
     function: &FunctionDecl,
     args: &[Expr],
-    callee_env: &HashMap<String, Value>,
-    caller_env: &mut HashMap<String, Value>,
+    callee_env: &Env,
+    caller_env: &mut Env,
 ) {
     for (param, arg) in function.params.iter().zip(args.iter()) {
         if !param.ty.is_mutable_slice() {
@@ -7157,6 +7324,24 @@ fn impl_type_pattern_matches(pattern: &Type, found: &Type, type_params: &[String
     }
 }
 
+/// A tuple's value: a struct whose fields are `0`, `1`, and so on.
+pub(in crate::interp) fn tuple_value(values: Vec<Value>) -> Value {
+    let fields = values.into_iter().enumerate();
+    Value::Struct(
+        crate::ast::TUPLE.to_string().into(),
+        fields
+            .map(|(index, value)| (index.to_string(), value))
+            .collect(),
+    )
+}
+
+/// A tuple's parts, in order.
+pub(in crate::interp) fn tuple_parts(
+    fields: &HashMap<String, Value>,
+) -> impl Iterator<Item = &Value> {
+    (0..fields.len()).filter_map(|index| fields.get(&index.to_string()))
+}
+
 fn value_matches_type_pattern(value: &Value, ty: &Type, type_params: &[String]) -> bool {
     if matches!(ty, Type::Named(name) if type_params.contains(name)) {
         return true;
@@ -7226,6 +7411,14 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
             }
             ("Option" | "Result", Value::Variant { enum_name, .. }) => enum_name == name,
             ("Fn" | "FnOnce", Value::Function(_) | Value::Closure { .. }) => true,
+            (crate::ast::TUPLE, Value::Struct(own, fields)) => {
+                own == name
+                    && fields.len() == args.len()
+                    && tuple_parts(fields)
+                        .zip(args)
+                        .all(|(part, ty)| value_matches_type(part, ty))
+            }
+            (_, Value::Struct(own, _)) => own == name,
             ("Task", Value::Task { .. }) | ("Channel", Value::Channel { .. }) => true,
             _ => false,
         },
@@ -7302,7 +7495,7 @@ pub(crate) fn apply_native_mutations(
     capsule: &Capsule,
     source_args: &[Expr],
     mutations: &[crate::ffi::NativeMutation],
-    env: &mut HashMap<String, Value>,
+    env: &mut Env,
 ) -> Result<(), String> {
     let expected = capsule
         .inputs
@@ -7408,7 +7601,7 @@ pub(crate) fn apply_native_mutations(
                     ),
                 ));
             }
-            Value::String(value.clone())
+            Value::String(value.clone().into())
         } else if let Some(struct_name) = native_mut_struct_slice_name(&binding.ty) {
             if mutation.string.is_some() || !mutation.values.is_empty() {
                 return Err(trap(
@@ -7446,7 +7639,7 @@ pub(crate) fn apply_native_mutations(
                     Ok(value)
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Value::Array(values)
+            Value::Array(values.into())
         } else {
             if mutation.string.is_some() || mutation.records.is_some() {
                 return Err(trap(
@@ -7462,7 +7655,7 @@ pub(crate) fn apply_native_mutations(
                 .iter()
                 .map(capsule_scalar_to_value)
                 .collect::<Result<Vec<_>, _>>()?;
-            Value::Array(values)
+            Value::Array(values.into())
         };
         if !value_matches_type(&replacement, &binding.ty) {
             return Err(trap(
@@ -7554,7 +7747,7 @@ fn native_struct_value_from_leaves(
         )?;
         fields.insert(field.name.clone(), value);
     }
-    Ok(Value::Struct(name.to_string(), fields))
+    Ok(Value::Struct(name.into(), fields.into()))
 }
 
 fn native_struct_field_from_leaves(
@@ -7568,7 +7761,7 @@ fn native_struct_field_from_leaves(
         Type::Array { elem, len } => (0..*len)
             .map(|_| native_struct_field_from_leaves(program, elem, leaves, index))
             .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
+            .map(|items| Value::Array(items.into())),
         _ => {
             let value = leaves.get(*index).ok_or_else(|| {
                 trap(
@@ -7660,7 +7853,7 @@ fn simd_binary(name: &str, left: Value, right: Value) -> Result<Value, String> {
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Value::Array(values))
+    Ok(Value::Array(values.into()))
 }
 
 fn simd_eq(left: Value, right: Value) -> Result<Value, String> {
@@ -7692,7 +7885,7 @@ fn simd_select(mask: Value, left: Value, right: Value) -> Result<Value, String> 
     for ((mask, left), right) in mask.into_iter().zip(left).zip(right) {
         out.push(if mask.as_bool()? { left } else { right });
     }
-    Ok(Value::Array(out))
+    Ok(Value::Array(out.into()))
 }
 
 fn simd_reduce(name: &str, vector: Value) -> Result<Value, String> {
@@ -7724,7 +7917,7 @@ fn simd_reduce(name: &str, vector: Value) -> Result<Value, String> {
 fn world_result(result: Result<Value, String>) -> Value {
     let (variant, value) = match result {
         Ok(value) => ("Ok", value),
-        Err(message) => ("Err", Value::String(message)),
+        Err(message) => ("Err", Value::String(message.into())),
     };
     Value::Variant {
         enum_name: "Result".to_string(),
@@ -7737,30 +7930,21 @@ fn trap(code: &str, message: impl Into<String>) -> String {
     format!("trap: {code}: {}", message.into())
 }
 
-/// The type a built-in method is chosen by, from a runtime value: the same
-/// choice the checker makes from the static type.
-fn value_method_type(value: &Value) -> Option<Type> {
-    match value {
-        Value::String(_) => Some(Type::Primitive("str".to_string())),
-        Value::Array(_) => Some(Type::Generic {
-            name: "Vec".to_string(),
-            args: vec![Type::Unknown],
-        }),
-        Value::Map(_) => Some(Type::Generic {
-            name: "Map".to_string(),
-            args: vec![Type::Unknown, Type::Unknown],
-        }),
-        Value::Int(_) | Value::UInt(_) => Some(Type::Primitive("i64".to_string())),
-        Value::Float(_) => Some(Type::Primitive("f64".to_string())),
-        Value::Bool(_) => Some(Type::Bool),
-        Value::Variant { enum_name, .. } if enum_name == "Option" || enum_name == "Result" => {
-            Some(Type::Generic {
-                name: enum_name.clone(),
-                args: Vec::new(),
-            })
-        }
-        _ => None,
-    }
+/// Which of a method's built-ins a value takes, by its place in
+/// `typecheck::builtin_methods`: the same choice the checker makes from the
+/// static type.
+fn method_kind(value: &Value) -> Option<usize> {
+    Some(match value {
+        Value::String(_) => 0,
+        Value::Array(_) => 1,
+        Value::Map(_) => 2,
+        Value::Int(_) | Value::UInt(_) => 3,
+        Value::Float(_) => 4,
+        Value::Bool(_) => 5,
+        Value::Variant { enum_name, .. } if enum_name == "Option" => 6,
+        Value::Variant { enum_name, .. } if enum_name == "Result" => 7,
+        _ => return None,
+    })
 }
 
 fn option_some(value: Value) -> Value {
@@ -7861,11 +8045,7 @@ impl RunInput {
         }
     }
 
-    fn expectation_status(
-        &self,
-        return_value: &Value,
-        bindings: &HashMap<String, Value>,
-    ) -> Result<String, String> {
+    fn expectation_status(&self, return_value: &Value, bindings: &Env) -> Result<String, String> {
         let Some(expect) = &self.expect else {
             return Ok("ok".to_string());
         };
@@ -7929,12 +8109,12 @@ fn value_from_json(value: &JsonValue) -> Result<Value, String> {
         JsonValue::Int(value) => Ok(Value::Int(*value)),
         JsonValue::UInt(value) => Ok(Value::UInt(*value)),
         JsonValue::Float(value) => Ok(Value::Float(*value)),
-        JsonValue::String(value) => Ok(Value::String(value.clone())),
+        JsonValue::String(value) => Ok(Value::String(value.clone().into())),
         JsonValue::Array(values) => values
             .iter()
             .map(value_from_json)
             .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
+            .map(|items| Value::Array(items.into())),
         JsonValue::Object(values) => {
             if let Some(value) = variant_from_json(values, "Option", "Some")? {
                 return Ok(value);
@@ -7966,7 +8146,7 @@ fn value_from_json(value: &JsonValue) -> Result<Value, String> {
                 }
                 fields.insert(name.clone(), value_from_json(value)?);
             }
-            Ok(Value::Struct(struct_name, fields))
+            Ok(Value::Struct(struct_name.into(), fields.into()))
         }
     }
 }
@@ -8098,7 +8278,7 @@ fn append_concurrency_receipt(base: String, events: &[ConcurrencyEvent]) -> Stri
 /// JSON since those have no plain scalar form.
 fn value_to_arg(value: &Value) -> String {
     match value {
-        Value::String(value) => value.clone(),
+        Value::String(value) => value.clone().to_string(),
         Value::Bool(value) => value.to_string(),
         Value::Int(value) => value.to_string(),
         Value::Float(value) => value.to_string(),
@@ -8116,9 +8296,9 @@ fn value_to_native_arg(
     ty: &Type,
 ) -> Result<crate::ffi::NativeValue, String> {
     match (value, ty) {
-        (Value::String(value), ty) if is_native_mut_string_type(ty) => {
-            Ok(crate::ffi::NativeValue::MutString(value.clone()))
-        }
+        (Value::String(value), ty) if is_native_mut_string_type(ty) => Ok(
+            crate::ffi::NativeValue::MutString(value.clone().to_string()),
+        ),
         (
             Value::Array(values),
             Type::Slice {
@@ -8321,7 +8501,7 @@ fn value_to_capsule_scalar(value: &Value) -> Result<crate::ast::CapsuleValue, St
         Value::UInt(value) => Ok(crate::ast::CapsuleValue::UInt(*value)),
         Value::Float(value) => Ok(crate::ast::CapsuleValue::Float(*value)),
         Value::Bool(value) => Ok(crate::ast::CapsuleValue::Bool(*value)),
-        Value::String(value) => Ok(crate::ast::CapsuleValue::Str(value.clone())),
+        Value::String(value) => Ok(crate::ast::CapsuleValue::Str(value.clone().to_string())),
         other => Err(format!(
             "native_capsule_boundary_unsupported: cannot marshal {} across a scalar C boundary",
             value_to_text(other)
@@ -8351,6 +8531,10 @@ pub fn value_to_json(value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+        Value::Struct(name, fields) if name == crate::ast::TUPLE => {
+            let parts = tuple_parts(fields).map(value_to_json);
+            format!("[{}]", parts.collect::<Vec<_>>().join(", "))
+        }
         Value::Struct(name, fields) => {
             let mut entries = fields.iter().collect::<Vec<_>>();
             entries.sort_by(|left, right| left.0.cmp(right.0));
@@ -8380,7 +8564,7 @@ pub fn value_to_json(value: &Value) -> String {
                 .map(|(key, value)| {
                     let key = match key {
                         Value::String(text) => text.clone(),
-                        other => value_to_text(other),
+                        other => value_to_text(other).into(),
                     };
                     format!("{}: {}", quoted_json(&key), value_to_json(value))
                 })

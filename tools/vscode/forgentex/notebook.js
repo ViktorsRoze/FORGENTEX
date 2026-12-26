@@ -217,6 +217,18 @@ function liveHint(live, error) {
 }
 
 /**
+ * Where an AI's replies to a notebook's cells are kept, as options for the
+ * run. Running a cell runs the cells before it again, and what they asked
+ * should not be asked, and paid for, each time. A notebook that is not a file
+ * yet has no place beside it.
+ */
+function keptReplies(notebook, allow) {
+  const file = `${notebook.uri.fsPath}.replies.json`;
+  const asks = allow.split(",").some((item) => /^ai(:|$)/.test(item.trim()));
+  return notebook.uri.scheme === "file" && (asks || fs.existsSync(file)) ? ["--ai-replies", file] : [];
+}
+
+/**
  * The diagnostics a run that was refused reported, as lines a person reads:
  * the cell's own first, then any elsewhere, since any of them keeps the
  * notebook from running. A refusal prints one diagnostic per line as
@@ -560,7 +572,7 @@ function registerNotebook(context, vscode, runFgx) {
       // Files, web hosts, and programs are given by name, as to a program.
       const allow = String(vscode.workspace.getConfiguration("forgentex").get("notebookAllow") || "").trim();
       const { code, stdout, stderr } = await runFgx(
-        ["notebook", "run", scratch.file, "--json", "--through", target.id, ...place(notebook), ...(live ? ["--live"] : []), ...(allow ? ["--allow", allow] : [])],
+        ["notebook", "run", scratch.file, "--json", "--through", target.id, ...place(notebook), ...(live ? ["--live"] : []), ...(allow ? ["--allow", allow] : []), ...keptReplies(notebook, allow)],
         cwd
       );
       const outputs = [];
@@ -916,6 +928,7 @@ function errorOutput(vscode, name, message) {
 }
 
 module.exports = {
+  keptReplies,
   cellTag,
   stoppedBy,
   convertItem,

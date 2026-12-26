@@ -11,14 +11,16 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "core_path_parse" | "core_runtime_path_parse" => {
                 expect_arity(name, args, 1)?;
                 let value = self.eval_expr(&args[0], env)?.as_str_value()?;
                 Ok(Some(Value::String(
-                    normalize_portable_path(&value).map_err(|error| trap("path_invalid", error))?,
+                    normalize_portable_path(&value)
+                        .map_err(|error| trap("path_invalid", error))?
+                        .into(),
                 )))
             }
             "core_path_join" | "core_runtime_path_join" => {
@@ -31,7 +33,8 @@ impl Interpreter<'_> {
                     normalize_portable_path(&child).map_err(|error| trap("path_invalid", error))?;
                 Ok(Some(Value::String(
                     normalize_portable_path(&format!("{base}/{child}"))
-                        .map_err(|error| trap("path_invalid", error))?,
+                        .map_err(|error| trap("path_invalid", error))?
+                        .into(),
                 )))
             }
             "core_path_parent" | "core_runtime_path_parent" => {
@@ -41,7 +44,7 @@ impl Interpreter<'_> {
                     normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
                 let value = path
                     .rsplit_once('/')
-                    .map(|(parent, _)| Box::new(Value::String(parent.to_string())));
+                    .map(|(parent, _)| Box::new(Value::String(parent.to_string().into())));
                 Ok(Some(Value::Variant {
                     enum_name: "Option".to_string(),
                     variant: if value.is_some() { "Some" } else { "None" }.to_string(),
@@ -54,7 +57,7 @@ impl Interpreter<'_> {
                 let path =
                     normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?;
                 Ok(Some(Value::String(
-                    path.rsplit('/').next().unwrap_or(&path).to_string(),
+                    path.rsplit('/').next().unwrap_or(&path).to_string().into(),
                 )))
             }
             "core_path_extension" | "core_runtime_path_extension" => {
@@ -68,13 +71,15 @@ impl Interpreter<'_> {
                     .filter(|(stem, extension)| !stem.is_empty() && !extension.is_empty())
                     .map(|(_, extension)| extension)
                     .unwrap_or("");
-                Ok(Some(Value::String(extension.to_string())))
+                Ok(Some(Value::String(extension.to_string().into())))
             }
             "core_path_to_str" | "core_runtime_path_to_str" => {
                 expect_arity(name, args, 1)?;
                 let path = self.eval_expr(&args[0], env)?.as_str_value()?;
                 Ok(Some(Value::String(
-                    normalize_portable_path(&path).map_err(|error| trap("path_invalid", error))?,
+                    normalize_portable_path(&path)
+                        .map_err(|error| trap("path_invalid", error))?
+                        .into(),
                 )))
             }
             "core_path_starts_with" | "core_runtime_path_starts_with" => {
@@ -91,7 +96,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 1)?;
                 let path = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let io = self.require_io()?;
-                Ok(Some(Value::String(io.read_file(&path)?)))
+                Ok(Some(Value::String(io.read_file(&path)?.into())))
             }
             "core_io_read_bytes" | "core_runtime_io_read_bytes" => {
                 expect_arity(name, args, 1)?;
@@ -108,7 +113,7 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 1)?;
                 let path = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let io = self.require_io()?;
-                Ok(Some(Value::Array(io.list_dir(&path)?)))
+                Ok(Some(Value::Array(io.list_dir(&path)?.into())))
             }
             "core_io_write_file" | "core_runtime_io_write_file" => {
                 expect_arity(name, args, 2)?;

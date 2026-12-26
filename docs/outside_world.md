@@ -23,6 +23,7 @@ a clock that counts from 0. `--allow` names what a run is given:
 | `run:git` | starting that program |
 | `env:TOKEN` | reading that environment variable |
 | `capsules` | running foreign capsules' code |
+| `ai:claude`, `ai:codex/MODEL` | asking that AI, as [asking an AI](asking_ai.md) describes |
 
 Separate several with commas, or repeat the option. `--allow` also gives the
 run the real clock. It works for `fgx run` and `fgx notebook run`.

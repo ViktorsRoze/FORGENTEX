@@ -16,7 +16,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         // The built-ins that change their first argument take it as a place.
         if let Some(value) = self.eval_changing_intrinsic(name, args, env)? {
@@ -69,6 +69,7 @@ impl Interpreter<'_> {
             | "vec_max"
             | "map_keys"
             | "map_values"
+            | "map_entries"
             | "map_is_empty"
             | "option_unwrap"
             | "result_unwrap"
@@ -77,8 +78,8 @@ impl Interpreter<'_> {
             | "panic" => 1,
             "pi" => 0,
             "min" | "max" | "pow" | "atan2" | "hypot" | "int_pow" | "str_repeat" | "str_count"
-            | "vec_concat" | "vec_get" | "vec_index_of" | "vec_count" | "vec_of" | "range"
-            | "option_expect" | "option_map" | "result_expect" | "result_map"
+            | "vec_concat" | "vec_zip" | "vec_get" | "vec_index_of" | "vec_count" | "vec_of"
+            | "range" | "option_expect" | "option_map" | "result_expect" | "result_map"
             | "result_map_err" | "assert" | "map_of" => 2,
             "show_media" | "clamp" | "str_pad_left" | "str_pad_right" | "map_get_or" => 3,
             _ => return Ok(None),
@@ -207,15 +208,15 @@ impl Interpreter<'_> {
                     )
                 })?)
             }
-            "float_to_str" => Value::String(crate::format::float_text(next().as_f64()?)),
-            "bool_to_str" => Value::String(next().as_bool()?.to_string()),
+            "float_to_str" => Value::String(crate::format::float_text(next().as_f64()?).into()),
+            "bool_to_str" => Value::String(next().as_bool()?.to_string().into()),
 
             // ---- text
             "str_chars" => Value::Array(
                 next()
                     .as_str_value()?
                     .chars()
-                    .map(|ch| Value::String(ch.to_string()))
+                    .map(|ch| Value::String(ch.to_string().into()))
                     .collect(),
             ),
             "str_bytes" => Value::Array(
@@ -229,7 +230,7 @@ impl Interpreter<'_> {
                 next()
                     .as_str_value()?
                     .lines()
-                    .map(|line| Value::String(line.to_string()))
+                    .map(|line| Value::String(line.to_string().into()))
                     .collect(),
             ),
             "str_repeat" => {
@@ -237,7 +238,7 @@ impl Interpreter<'_> {
                 if text.len().saturating_mul(count) > MAX_BUILT {
                     return Err(too_large(name));
                 }
-                Value::String(text.repeat(count))
+                Value::String(text.repeat(count).into())
             }
             "str_reverse" => Value::String(next().as_str_value()?.chars().rev().collect()),
             "str_pad_left" | "str_pad_right" => {
@@ -258,21 +259,23 @@ impl Interpreter<'_> {
                 }
                 let padding = std::iter::repeat_n(fill, width.saturating_sub(text.chars().count()))
                     .collect::<String>();
-                Value::String(if name == "str_pad_left" {
-                    padding + &text
-                } else {
-                    text + &padding
-                })
+                let padded = match name {
+                    "str_pad_left" => format!("{padding}{text}"),
+                    _ => format!("{text}{padding}"),
+                };
+                Value::String(padded.into())
             }
-            "str_trim_start" => Value::String(next().as_str_value()?.trim_start().to_string()),
-            "str_trim_end" => Value::String(next().as_str_value()?.trim_end().to_string()),
+            "str_trim_start" => {
+                Value::String(next().as_str_value()?.trim_start().to_string().into())
+            }
+            "str_trim_end" => Value::String(next().as_str_value()?.trim_end().to_string().into()),
             "str_is_empty" => Value::Bool(next().as_str_value()?.is_empty()),
             "str_count" => {
                 let (text, part) = (next().as_str_value()?, next().as_str_value()?);
                 if part.is_empty() {
                     return Err(trap("empty_pattern", "count needs a part to look for"));
                 }
-                Value::Int(text.matches(part.as_str()).count() as i64)
+                Value::Int(text.matches(&*part).count() as i64)
             }
             "str_char_count" => Value::Int(next().as_str_value()?.chars().count() as i64),
             "str_code_point" => match next().as_str_value()?.chars().next() {
@@ -284,14 +287,14 @@ impl Interpreter<'_> {
                     .ok()
                     .and_then(char::from_u32)
                 {
-                    Some(ch) => option_some(Value::String(ch.to_string())),
+                    Some(ch) => option_some(Value::String(ch.to_string().into())),
                     None => option_none(),
                 }
             }
             "str_from_bytes" => {
                 let bytes = bytes_of(next(), name)?;
                 match String::from_utf8(bytes) {
-                    Ok(text) => option_some(Value::String(text)),
+                    Ok(text) => option_some(Value::String(text.into())),
                     Err(_) => option_none(),
                 }
             }
@@ -312,20 +315,42 @@ impl Interpreter<'_> {
                 list.extend(more);
                 Value::Array(list)
             }
+            "vec_zip" => {
+                let (list, other) = (list_of(next(), name)?, list_of(next(), name)?);
+                if list.len() != other.len() {
+                    return Err(trap(
+                        "zip_length_mismatch",
+                        format!(
+                            "'zip' pairs two lists of one length, not {} and {}",
+                            list.len(),
+                            other.len()
+                        ),
+                    ));
+                }
+                let pairs = list.into_iter().zip(other);
+                Value::Array(
+                    pairs
+                        .map(|(left, right)| crate::interp::tuple_value(vec![left, right]))
+                        .collect(),
+                )
+            }
             "vec_to_vec" => Value::Array(list_of(next(), name)?),
-            "vec_sorted" => Value::Array(sorted(list_of(next(), name)?, &mut |a, b| {
-                Ok(order(a, b)? == Ordering::Less)
-            })?),
+            "vec_sorted" => Value::Array(
+                sorted(list_of(next(), name)?.into_inner(), &mut |a, b| {
+                    Ok(order(a, b)? == Ordering::Less)
+                })?
+                .into(),
+            ),
             "vec_reversed" => {
                 let mut list = list_of(next(), name)?;
                 list.reverse();
                 Value::Array(list)
             }
-            "vec_first" => option_of(list_of(next(), name)?.into_iter().next()),
-            "vec_last" => option_of(list_of(next(), name)?.pop()),
+            "vec_first" => option_of(list_of(next(), name)?.first().cloned()),
+            "vec_last" => option_of(list_of(next(), name)?.last().cloned()),
             "vec_get" => {
                 let (list, index) = (list_of(next(), name)?, count_of(&next())?);
-                option_of(list.into_iter().nth(index))
+                option_of(list.get(index).cloned())
             }
             "vec_index_of" => {
                 let (list, wanted) = (list_of(next(), name)?, next());
@@ -372,7 +397,7 @@ impl Interpreter<'_> {
                 if count > MAX_BUILT {
                     return Err(too_large(name));
                 }
-                Value::Array(vec![value; count])
+                Value::Array(vec![value; count].into())
             }
             "range" => {
                 let (start, end) = (next().as_i64()?, next().as_i64()?);
@@ -386,7 +411,7 @@ impl Interpreter<'_> {
             "to_json" => {
                 let mut out = String::new();
                 self.write_json(&next(), &mut out)?;
-                Value::String(out)
+                Value::String(out.into())
             }
             // ---- maps
             "map_of" => {
@@ -403,28 +428,31 @@ impl Interpreter<'_> {
                 }
                 // A key given again keeps its place and takes the later value,
                 // as `set` does.
-                let mut entries: Vec<(Value, Value)> = Vec::new();
+                let mut entries = Entries::default();
                 for (key, value) in keys.into_iter().zip(values) {
-                    match entries.iter_mut().find(|(existing, _)| *existing == key) {
-                        Some((_, held)) => *held = value,
-                        None => entries.push((key, value)),
-                    }
+                    entries.set(key, value);
                 }
-                Value::Map(entries)
+                Value::Map(entries.into())
             }
             "map_keys" | "map_values" => Value::Array(
                 map_of(next(), name)?
-                    .into_iter()
+                    .iter()
                     .map(|(key, value)| if name == "map_keys" { key } else { value })
+                    .cloned()
+                    .collect(),
+            ),
+            "map_entries" => Value::Array(
+                map_of(next(), name)?
+                    .iter()
+                    .map(|(key, value)| {
+                        crate::interp::tuple_value(vec![key.clone(), value.clone()])
+                    })
                     .collect(),
             ),
             "map_is_empty" => Value::Bool(map_of(next(), name)?.is_empty()),
             "map_get_or" => {
                 let (map, key, fallback) = (map_of(next(), name)?, next(), next());
-                map.into_iter()
-                    .find(|(candidate, _)| *candidate == key)
-                    .map(|(_, value)| value)
-                    .unwrap_or(fallback)
+                map.value(&key).cloned().unwrap_or(fallback)
             }
 
             // ---- Option and Result
@@ -488,7 +516,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         let arity = match name {
             "vec_sort" | "vec_reverse" | "vec_clear" | "map_clear" => 1,
@@ -535,13 +563,15 @@ impl Interpreter<'_> {
                 // the list as it was.
                 let taken = items.clone();
                 let done = match rest.first() {
-                    None => sorted(taken, &mut |a, b| Ok(order(a, b)? == Ordering::Less))?,
-                    Some(before) => sorted(taken, &mut |a, b| {
+                    None => sorted(taken.into_inner(), &mut |a, b| {
+                        Ok(order(a, b)? == Ordering::Less)
+                    })?,
+                    Some(before) => sorted(taken.into_inner(), &mut |a, b| {
                         self.apply_value(before, vec![a.clone(), b.clone()])?
                             .as_bool()
                     })?,
                 };
-                *items = done;
+                *items = done.into();
                 Value::Void
             }
             "vec_reverse" => {
@@ -631,6 +661,16 @@ impl Interpreter<'_> {
                     self.write_json(item, out)?;
                 }
                 out.push('}');
+            }
+            Value::Struct(name, fields) if name == crate::ast::TUPLE => {
+                out.push('[');
+                for (index, part) in crate::interp::tuple_parts(fields).enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    self.write_json(part, out)?;
+                }
+                out.push(']');
             }
             Value::Struct(name, fields) => {
                 // The declaration's order, so the same value is the same text.
@@ -764,7 +804,7 @@ fn sorted(
     }
 }
 
-fn list_of(value: Value, name: &str) -> Result<Vec<Value>, String> {
+fn list_of(value: Value, name: &str) -> Result<Shared<Vec<Value>>, String> {
     match value {
         Value::Array(items) => Ok(items),
         _ => Err(trap("type_error", format!("{name} needs a list"))),
@@ -781,7 +821,7 @@ pub(in crate::interp) fn bytes_of(value: Value, name: &str) -> Result<Vec<u8>, S
         .collect()
 }
 
-fn map_of(value: Value, name: &str) -> Result<Vec<(Value, Value)>, String> {
+fn map_of(value: Value, name: &str) -> Result<Shared<Entries>, String> {
     match value {
         Value::Map(entries) => Ok(entries),
         _ => Err(trap("type_error", format!("{name} needs a map"))),

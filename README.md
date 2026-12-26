@@ -279,6 +279,33 @@ textual patch still points at the right lines after unrelated formatting. Real
 patches may also carry authorship and signature metadata; see the
 [signed-patch example](patches/signed_add_crypto_effect.fgp).
 
+### 6. An AI's answer is a typed value
+
+```fgx
+struct Review:
+    product: str
+    stars: u8
+    problems: Vec[(str, i64)]
+    refund: Option[f64]
+
+
+fn read_review(text: str) -> Result[Review, str] effects [ai, alloc]:
+    return ask[Review](f"Read this review of a product:\n\n{text}")
+```
+
+The type is the instruction: its fields are spelled out for the AI, and the
+answer is checked against them before the program sees it. The header says that
+the function asks an AI, the command line says which one and how many tokens it
+may use, and answers can be kept in a file, so tests ask nobody and a second
+run costs nothing:
+
+```powershell
+fgx run main.fgx --allow ai:claude/opus --ai-budget 20000 --ai-replies replies.json
+```
+
+It uses the Claude Code, Codex, or Antigravity account you are signed in to, or
+any local program. See [asking an AI](docs/asking_ai.md).
+
 ## What these ideas provide
 
 | Benefit | How Forgentex approaches it |
@@ -640,7 +667,7 @@ Argument notation used below:
 | `fgx diagnose <file> --json` | Parse and analyze a file, returning structured diagnostics. |
 | `fgx diagnostics list [--json]` | List the diagnostic codes known to the toolchain. |
 | `fgx explain <diagnostic-code> [--json]` | Explain one diagnostic and its likely remedy. |
-| `fgx fmt <file> --to fgx\|fgai` | Format or translate source into the human or agent view. Without `--to`, it formats the current view. |
+| `fgx fmt <file> --to fgx\|fgai` | Format a file, or translate it into the other view, with its comments. Without `--to`, it writes the human view; `--no-comments` leaves the comments out. |
 | `fgx roundtrip <file> --to fgx\|fgai` | Convert through the canonical AST and verify the requested source view. |
 | `fgx check <file> --json` | Run syntax, type, effect, ownership, and other available checks for one file. |
 | `fgx check <file> --target <triple> --json` | Check one file with target-specific rules enabled. |
@@ -664,7 +691,7 @@ Argument notation used below:
 
 | Command | Purpose |
 |---|---|
-| `fgx run <file> [--allow fs.read,net:host,…] [--live …] [--seed N] [-- <argument>…]` | Run the program's `main`, connected to standard input, output, and error; what `main` returns is the exit status. See [running a program](docs/programs.md) and [reaching files, web services, and other programs](docs/outside_world.md). |
+| `fgx run <file> [--allow fs.read,net:host,…] [--live …] [--seed N] [-- <argument>…]` | Run the program's `main`, connected to standard input, output, and error; what `main` returns is the exit status. See [running a program](docs/programs.md) and [reaching files, web services, and other programs](docs/outside_world.md), and [asking an AI](docs/asking_ai.md) (`--allow ai:NAME`, `--ai-replies`, `--ai-budget`, `--ai-program`). |
 | `fgx run <file> --entry <function> [--json-input <file>] [--backend interp]` | Call one function with JSON arguments and print its result, final bindings, and anything it printed as JSON. |
 | `fgx builtins [<filter>] [--json]` | List the built-in functions with their headers (types, bounds, effects) and what each does, from the table the checker reads. |
 | `fgx app-run <project> [--arg <v>]... [--json]` | Run a manifest-backed `hosted_io` function or source-declared governed `pipeline` after compatibility and supply-chain checks. Hosted apps provide scoped bounded file operations; pipeline apps add aggregate compute/memory limits, native artifact verification, and host-controlled no-clobber publication. Reports use the runtime-specific versioned schema; pre-dispatch JSON failures use `forgentex.application_error.v1`. See [the application runtime contract](docs/application_runtime.md). |
@@ -858,6 +885,7 @@ for production commitments. The standing limits are listed in the
 - [V3 progress ledger](docs/v3_progress.md)
 - [Ready for real projects: plan and progress](docs/real_projects_plan.md)
 - [Gap-closure plan](docs/gap_closure_plan.md)
+- [Asking an AI from a program](docs/asking_ai.md)
 - [Human grammar](docs/grammar_human_fgx.md) and [agent grammar](docs/grammar_agent_fgai.md)
 - [Agent workbench protocol](docs/agent_workbench_protocol.md)
 - [Token-efficiency findings](docs/token_efficiency_findings.md)

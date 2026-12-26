@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::ast::{Expr, FunctionDecl, Item, Lent, Program, Stmt, StructDecl, Type};
+use crate::ast::{Expr, FunctionDecl, Item, Lent, Pattern, Program, Stmt, StructDecl, Type};
 use crate::cfg::{build_cfg, liveness, Block, Cfg, Inst, InstKind};
 use crate::diag::Diagnostic;
 use crate::lifetimes::analyze_contracts;
@@ -44,6 +44,7 @@ pub fn check_function(function: &FunctionDecl, program: &Program) -> Vec<Diagnos
 struct ProgramContext<'a> {
     functions: HashMap<String, &'a FunctionDecl>,
     structs: HashMap<String, &'a StructDecl>,
+    enums: HashMap<String, &'a crate::ast::EnumDecl>,
     mutating_params: HashMap<String, BTreeSet<usize>>,
     /// How each trait method takes its arguments, by `Trait::method` and, for
     /// a method only one trait requires, by its name.
@@ -99,6 +100,10 @@ impl<'a> ProgramContext<'a> {
         Self {
             functions,
             structs,
+            enums: program
+                .enums()
+                .map(|decl| (decl.name.clone(), decl))
+                .collect(),
             mutating_params,
             trait_lending,
         }
@@ -137,13 +142,28 @@ impl<'a> ProgramContext<'a> {
             .unwrap_or(true)
     }
 
+    /// What a variant holds, in a value of type `ty`.
+    fn held_type(&self, ty: &Type, variant: &str) -> Option<Type> {
+        match ty {
+            Type::Generic { name, args } => match (name.as_str(), variant) {
+                ("Option", "Some") | ("Result", "Ok") => args.first().cloned(),
+                ("Result", "Err") => args.get(1).cloned(),
+                _ => None,
+            },
+            Type::Named(name) => {
+                let variant = variant.rsplit("::").next()?;
+                let decl = self.enums.get(name)?;
+                let held = decl.variants.iter().find(|known| known.name == variant)?;
+                held.payload.clone()
+            }
+            _ => None,
+        }
+    }
+
     fn field_type(&self, root_ty: &Type, path: &[String]) -> Option<Type> {
         let mut ty = root_ty.clone();
         for segment in path {
-            let Type::Named(name) = &ty else {
-                return None;
-            };
-            let decl = self.structs.get(name)?;
+            let decl = crate::ast::struct_of(&ty, |name| self.structs.get(name).copied())?;
             ty = decl
                 .fields
                 .iter()
@@ -360,7 +380,10 @@ fn apply_inst(
     // pass did with the old value — moved it, aliased it — does not carry
     // into this one. A for-each that consumes each element is not a move of
     // the same value twice.
-    if matches!(inst.kind, InstKind::LoopIterate) {
+    // So does an arm of a `match` with what its pattern binds, which is the
+    // one binding with no statement of its own.
+    let binds_pattern = matches!(inst.kind, InstKind::Let) && inst.source.is_none();
+    if matches!(inst.kind, InstKind::LoopIterate) || binds_pattern {
         for name in &inst.defs {
             state.moved.remove(name);
             state.places.remove(name);
@@ -993,6 +1016,7 @@ fn collect_body_types(body: &[Stmt], context: &ProgramContext, types: &mut HashM
                 types.insert(var.clone(), Type::loop_counter(var_ty.as_ref()));
                 collect_body_types(body, context, types);
             }
+            Stmt::While { body, .. } => collect_body_types(body, context, types),
             Stmt::ForEach {
                 key,
                 var,
@@ -1016,6 +1040,24 @@ fn collect_body_types(body: &[Stmt], context: &ProgramContext, types: &mut HashM
                     };
                 }
                 collect_body_types(body, context, types);
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let taken = infer_expr_type(scrutinee, context, types);
+                for arm in arms {
+                    if let Pattern::Variant {
+                        path,
+                        binding: Some(name),
+                    } = &arm.pattern
+                    {
+                        match taken.as_ref().and_then(|ty| context.held_type(ty, path)) {
+                            Some(ty) => types.insert(name.clone(), ty),
+                            None => types.remove(name),
+                        };
+                    }
+                    collect_body_types(&arm.body, context, types);
+                }
             }
             _ => {}
         }
@@ -1057,6 +1099,25 @@ fn is_affine_function(ty: &Type) -> bool {
 }
 
 fn is_owned_struct(ty: &Type, context: &ProgramContext<'_>) -> bool {
+    // A tuple, or a struct filled in with types, is copied when each of them
+    // is and it is not a struct that moves.
+    if let Type::Generic { name, args } = ty {
+        let decl = context.structs.get(name);
+        if name == crate::ast::TUPLE || decl.is_some() {
+            let copied = |ty: &Type| match ty {
+                Type::Bool | Type::Primitive(_) => true,
+                Type::Generic { name, .. } if name == "Fn" => true,
+                Type::Named(name) => context.structs.get(name).is_some_and(|decl| decl.is_copy()),
+                Type::Generic { name, .. }
+                    if name == crate::ast::TUPLE || context.structs.contains_key(name) =>
+                {
+                    !is_owned_struct(ty, context)
+                }
+                _ => false,
+            };
+            return decl.is_some_and(|decl| !decl.is_copy()) || !args.iter().all(copied);
+        }
+    }
     is_affine_function(ty)
         || matches!(
         ty,

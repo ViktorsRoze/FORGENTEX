@@ -233,27 +233,34 @@ fn a_notebook_runs_its_foreign_capsules_only_live() {
 }
 
 #[test]
-fn fmt_keep_comments_refuses_a_file_whose_comments_it_would_drop() {
+fn fmt_keeps_comments_in_either_syntax() {
     let source = temp_file("fmt_comments.fgx");
     let path = source.to_string_lossy().to_string();
-    // A `#` in a string and C's `#include` in a capsule are not comments.
-    fs::write(&source, "fn f() -> str:\n    return \"a#b\"\n").unwrap();
-    assert_success(fgx(&["fmt", &path, "--keep-comments"]));
-    fs::write(&source, "# about f\nfn f() -> i64:\n    return 1  # one\n").unwrap();
-    let refused = fgx(&["fmt", &path, "--keep-comments"]);
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(stdout(&refused).is_empty(), "{}", stdout(&refused));
-    assert!(
-        stderr(&refused).contains("not formatted: fgx fmt does not keep comments yet, and this file has 2 (the first on line 1); formatting would delete them"),
-        "{}",
-        stderr(&refused)
-    );
-    // Without the flag, fmt still prints the program, as before.
+    let human = "# about f\nfn f() -> i64:\n    # a hundred\n    return 100  # exactly\n";
+    fs::write(&source, human).unwrap();
+    // With or without the flag older editors pass.
+    assert_eq!(assert_success(fgx(&["fmt", &path])), human);
     assert_eq!(
-        assert_success(fgx(&["fmt", &path])),
-        "fn f() -> i64:\n    return 1\n"
+        assert_success(fgx(&["fmt", &path, "--keep-comments"])),
+        human
+    );
+    let agent = assert_success(fgx(&["fmt", &path, "--to", "fgai"]));
+    assert_eq!(
+        agent,
+        "# about f\nF f() -> i64 {\n  # a hundred\n  R 100  # exactly\n}\n"
+    );
+    let dense = temp_file("fmt_comments.fgai");
+    fs::write(&dense, &agent).unwrap();
+    assert_eq!(
+        assert_success(fgx(&["fmt", &dense.to_string_lossy()])),
+        human
+    );
+    assert_eq!(
+        assert_success(fgx(&["fmt", &path, "--no-comments"])),
+        "fn f() -> i64:\n    return 100\n"
     );
     let _ = fs::remove_file(source);
+    let _ = fs::remove_file(dense);
 }
 
 #[test]
@@ -295,6 +302,142 @@ fn the_stock_report_example_reads_reports_and_writes_json() {
         stderr(&output),
         "line 4: expected `item count`, got 'bad line here'\nline 5: 'x' is not a whole number\n"
     );
+}
+
+/// The options of a run that asks a stand-in for an AI: `fgx` running a small
+/// program that reads a prompt and prints an answer.
+fn stand_in(name: &str, body: &str) -> (PathBuf, String) {
+    let file = temp_file(name);
+    let source = format!(
+        "fn main() -> i64 effects [alloc, io.read, io.write]:\n    let lines: Vec[str] = []\n    while true:\n        match read_line():\n            case Some(line):\n                lines.push(line)\n            case None:\n                break\n    let prompt: str = lines.join(\"\\n\")\n{body}    return 0\n"
+    );
+    fs::write(&file, source).unwrap();
+    let command = format!("{} run {}", env!("CARGO_BIN_EXE_fgx"), file.display());
+    (file, command)
+}
+
+const ASKS: &str = "enum Mood:\n    Happy\n    Upset(i64)\n\nstruct Review:\n    product: str\n    stars: u8\n    mood: Mood\n    price: Option[f64]\n\nfn read(text: str) -> Result[Review, str] effects [ai, alloc]:\n    return ask[Review](text)\n\nfn main() -> i64 effects [ai, alloc, io.write]:\n    println(to_json(read(\"one\")))\n    println(to_json(ask_all[i64]([\"two\", \"three\"])))\n    println(ask[str](\"four\").unwrap_or(\"none\"))\n    return 0\n\ntest \"a review is read\":\n    expect read(\"one\").is_ok()\n";
+
+#[test]
+fn a_program_asks_an_ai_for_its_own_types() {
+    // The first review does not fit; told why, the stand-in gives one that
+    // does, in a code fence as models will.
+    let (stand_in_file, command) = stand_in(
+        "ask_stand_in.fgx",
+        "    if prompt.contains(\"does not fit: stars: expected a number u8 can hold\"):\n        println(\"Here you are:\\n```json\\n{\\\"product\\\": \\\"lamp\\\", \\\"stars\\\": 5, \\\"mood\\\": {\\\"Upset\\\": 2}, \\\"price\\\": null}\\n```\")\n    else if prompt.contains(\"\\\"mood\\\": \\\"Happy\\\" or {\\\"Upset\\\": whole number}\"):\n        println(\"{\\\"product\\\": \\\"lamp\\\", \\\"stars\\\": 9000, \\\"mood\\\": \\\"Happy\\\"}\")\n    else if prompt.contains(\"two\"):\n        println(\"2\")\n    else if prompt.contains(\"three\"):\n        println(\"three\")\n    else:\n        println(\"  the \" + prompt)\n",
+    );
+    let program = temp_file("ask_program.fgx");
+    let replies = temp_file("ask_replies.json");
+    let _ = fs::remove_file(&replies);
+    fs::write(&program, ASKS).unwrap();
+    let file = program.to_string_lossy().to_string();
+    let kept = replies.to_string_lossy().to_string();
+    let said = "{\"ok\":{\"product\":\"lamp\",\"stars\":5,\"mood\":{\"Upset\":2},\"price\":null}}\n[{\"ok\":2},{\"err\":\"the answer does not fit i64: not JSON: ";
+    let asked = fgx(&[
+        "run",
+        &file,
+        "--ai-program",
+        &command,
+        "--ai-replies",
+        &kept,
+    ]);
+    let out = assert_success(asked.clone());
+    assert!(out.starts_with(said), "{out}");
+    assert!(out.ends_with("\nthe four\n"), "{out}");
+    assert!(
+        stderr(&asked).contains(" 6 times, ") && stderr(&asked).contains(" tokens of 100000"),
+        "{}",
+        stderr(&asked)
+    );
+    // What is kept is given again, and nobody is asked: in a second run, and
+    // in the program's tests.
+    let again = fgx(&["run", &file, "--ai-replies", &kept]);
+    assert_eq!(assert_success(again.clone()), out);
+    assert_eq!(stderr(&again), "");
+    assert_success(fgx(&["test", &file, "--ai-replies", &kept]));
+    // A type that has changed since is checked against the old answer.
+    fs::write(&program, ASKS.replace("product: str", "name: str")).unwrap();
+    let changed = assert_success(fgx(&["run", &file, "--ai-replies", &kept]));
+    assert!(
+        changed.starts_with("{\"err\":\"the answer does not fit Review: name: missing\"}"),
+        "{changed}"
+    );
+    for file in [stand_in_file, program, replies] {
+        let _ = fs::remove_file(file);
+    }
+}
+
+#[test]
+fn a_run_asks_nobody_it_was_not_told_to() {
+    let (stand_in_file, command) = stand_in("ask_budget.fgx", "    println(\"1\")\n");
+    let program = temp_file("ask_denied.fgx");
+    fs::write(&program, "fn main() -> i64 effects [ai, alloc]:\n    let a: Result[i64, str] = ask[i64](\"first\")\n    let b: Result[i64, str] = ask[i64](\"second\")\n    return 0\n").unwrap();
+    let file = program.to_string_lossy().to_string();
+    let replies = temp_file("ask_none.json");
+    let _ = fs::remove_file(&replies);
+    let refused = |args: &[&str]| {
+        let mut all = vec!["run", file.as_str()];
+        all.extend(args);
+        let output = fgx(&all);
+        assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+        stderr(&output)
+    };
+    assert!(refused(&[]).contains("ai_denied: this run may not ask an AI; add `--allow ai:claude`"));
+    let spent = refused(&["--ai-program", &command, "--ai-budget", "5"]);
+    assert!(
+        spent.contains("ai_budget_spent: this run has used") && spent.contains("was given 5;"),
+        "{spent}"
+    );
+    assert!(refused(&["--allow", "ai:somebody"]).contains("name the AI to ask"));
+    assert!(refused(&["--allow", "ai:claude/--print"]).contains("not a model's name"));
+    assert!(refused(&["--ai-replies", &replies.to_string_lossy()]).contains("ask_none"));
+    fs::write(
+        &replies,
+        "{\"format\": \"forgentex.ai_replies.v1\", \"replies\": []}",
+    )
+    .unwrap();
+    assert!(refused(&["--ai-replies", &replies.to_string_lossy()])
+        .contains("ai_reply_missing: no kept reply as i64 to \"first\""),);
+    // The effect is part of what a function says it does.
+    fs::write(
+        &program,
+        "fn f() -> i64:\n    return ask[i64](\"x\").unwrap_or(0)\n",
+    )
+    .unwrap();
+    let undeclared = fgx(&["check", &file]);
+    assert!(
+        stdout(&undeclared).contains("effect 'ai' is inferred but not declared"),
+        "{}",
+        stdout(&undeclared)
+    );
+    for file in [stand_in_file, program, replies] {
+        let _ = fs::remove_file(file);
+    }
+}
+
+#[test]
+fn the_reviews_example_adds_up_what_an_ai_read() {
+    let path = "examples/real/reviews/main.fgx";
+    let replies = "examples/real/reviews/replies.json";
+    let before = fs::read_to_string(manifest_dir().join(replies)).unwrap();
+    let out = assert_success(fgx(&["run", path, "--ai-replies", replies]));
+    assert!(
+        out.ends_with("kettle problems: 6, lamp problems: 1\n"),
+        "{out}"
+    );
+    assert_success(fgx(&["test", path]));
+    let after = fs::read_to_string(manifest_dir().join(replies)).unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn the_leaderboard_example_ranks_players_with_tuples() {
+    let path = "examples/programs/leaderboard.fgx";
+    assert_eq!(
+        assert_success(fgx(&["run", path])),
+        "1. Ada     55\n2. Grace   45\nfrom 10 to 55 points\n"
+    );
+    assert_success(fgx(&["test", path]));
 }
 
 #[test]

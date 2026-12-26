@@ -220,3 +220,14 @@ fn native_backends_refuse_it_by_name() {
     let text = format!("{ir:?}");
     assert!(text.contains("lent_parameter:p"), "{text}");
 }
+
+#[test]
+fn a_traits_lent_receiver_is_still_lent_after_formatting() {
+    let source = "trait Sized:\n    requires size(self: &Self) -> i64\n    requires grow(self: &mut Self, by: i64) -> void\n";
+    let program = crate::parser::parse_human(source).unwrap();
+    assert_eq!(crate::format::format_human(&program), source);
+    let dense = crate::format::format_agent(&program);
+    assert!(dense.contains("size(self &Self)"), "{dense}");
+    let back = crate::parser::parse_agent(&dense).unwrap();
+    assert_eq!(crate::format::format_human(&back), source);
+}

@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "clock_new" => {
@@ -2953,7 +2953,7 @@ impl Interpreter<'_> {
                         );
                     }
                 }
-                env.insert(tasks_var.clone(), Value::Array(closed_tasks));
+                env.insert(tasks_var.clone(), Value::Array(closed_tasks.into()));
                 let (callable, input, continuations, target) =
                     winner_work.expect("task_race selected one validated task");
                 let result = self.execute_task_chain(*callable, *input, continuations, &target);
@@ -3310,7 +3310,7 @@ impl Interpreter<'_> {
                     results.len(),
                     Some(capacity),
                 );
-                Ok(Some(Value::Array(results)))
+                Ok(Some(Value::Array(results.into())))
             }
             "task_group_await_next" => {
                 expect_arity(name, args, 1)?;

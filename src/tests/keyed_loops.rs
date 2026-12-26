@@ -189,7 +189,7 @@ fn a_loops_names_are_checked_where_they_are_written() {
         refused("for i, x in 0 .. 3:")
     );
     assert!(refused("for i, i in xs:").contains("two names must differ"));
-    assert!(refused("for i, x, y in xs:").contains("`x, y` is not a name"));
+    assert!(refused("for i, x, y in xs:").contains("a for loop binds a name, or two"));
     assert!(refused("for 1x in xs:").contains("`1x` is not a name"));
     let program = parse_human(
         "fn f(xs: &[i64]) -> i64:\n    for i, x in xs:\n        return x\n    return 0\n",

@@ -76,11 +76,20 @@ pub fn cell_function(
 /// their declared types. A binding inside a loop or a branch ends with it.
 pub fn cell_bindings(body: &[Stmt]) -> Vec<(String, Type)> {
     body.iter()
-        .filter_map(|stmt| match stmt {
+        .flat_map(|stmt| match stmt {
             Stmt::Let {
                 name, ty: Some(ty), ..
-            } => Some((name.clone(), ty.clone())),
-            _ => None,
+            } => match (crate::ast::tuple_names(name), ty.tuple_parts()) {
+                // `let (a, b): (i64, str) = ...` leaves `a` and `b`.
+                (Some(names), Some(parts)) => names
+                    .into_iter()
+                    .zip(parts)
+                    .filter(|(name, _)| *name != "_")
+                    .map(|(name, ty)| (name.to_string(), ty.clone()))
+                    .collect(),
+                _ => vec![(name.clone(), ty.clone())],
+            },
+            _ => Vec::new(),
         })
         .collect()
 }

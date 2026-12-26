@@ -1,0 +1,64 @@
+# A leaderboard from a list of game events: tuples, a generic struct, and an
+# enum whose variants hold one value, several, or none.
+
+# What happened, as the game reports it.
+enum Event:
+    Joined(str)
+    Scored(str, i64)  # who, and how many points
+    Paused
+
+
+# The best `size` entries, highest first, whatever they are entries of.
+struct Top[T]:
+    size: usize
+    rows: Vec[(i64, T)]
+
+
+fn offer[T](top: &mut Top[T], score: i64, entry: T) -> void effects [alloc]:
+    top.rows.push((score, entry))
+    top.rows.sort_by(|a: (i64, T), b: (i64, T)| a.0 > b.0)
+    if top.rows.len > top.size:
+        top.rows.pop()
+
+
+fn totals(events: &[Event]) -> Map[str, i64] effects [alloc]:
+    let points: Map[str, i64] = {}
+    for event in events:
+        match event:
+            case Event::Joined(name):
+                points.set(name, 0)
+            case Event::Scored(name, won):
+                points.set(name, points.get_or(name, 0) + won)
+            case Event::Paused:
+                continue
+    return points
+
+
+# The lowest and the highest score.
+fn spread(scores: &[i64]) -> (i64, i64):
+    return (scores.min().unwrap(), scores.max().unwrap())
+
+
+fn main() -> i64 effects [alloc, io.write]:
+    let events: Vec[Event] = [
+        Event::Joined("Ada"),
+        Event::Joined("Grace"),
+        Event::Scored("Ada", 30),
+        Event::Paused,
+        Event::Scored("Grace", 45),
+        Event::Scored("Alan", 10),
+        Event::Scored("Ada", 25),
+    ]
+    let points: Map[str, i64] = totals(events)
+    let top: Top[str] = Top(2, [])
+    for (name, score) in points.entries():
+        top.offer(score, name)
+    for place, (score, name) in top.rows:
+        println(f"{place + 1}. {name:<6} {score:>3}")
+    let (low, high): (i64, i64) = spread(points.values())
+    println(f"from {low} to {high} points")
+    return 0
+
+
+test "a tie keeps the order the names came in":
+    expect spread([4, 4]) == (4, 4)

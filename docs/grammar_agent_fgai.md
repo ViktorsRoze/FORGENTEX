@@ -22,7 +22,7 @@ attribute   ::= "A" ident ("(" attr_args? ")")?
 attr_args   ::= attr_arg ("," attr_arg)*
 attr_arg    ::= ident | int_literal | string_literal
 
-struct_decl ::= "S" ident "{" field_list? "}"
+struct_decl ::= "S" ident ("[" ident ("," ident)* "]")? "{" field_list? "}"
 field_list  ::= field (";" field)* ";"?
 field       ::= ident type inline_attribute*
 inline_attribute ::= "@" ident ("(" attr_args? ")")?
@@ -48,7 +48,7 @@ pipeline_stage ::= "STAGE" ident
 pipeline_edge ::= "EDGE" ident "->" ident "VIA" ident
 
 enum_decl   ::= "EN" ident "{" variant (";" variant)* "}"
-variant     ::= ident ("(" type ")")?
+variant     ::= ident ("(" type ("," type)* ")")?
 
 test_decl   ::= ("TEST" | "XTEST") string_literal "{" expectation* "}"
 expectation ::= "EXPECT" expr | "EXPECT_DIAGNOSTIC" ident
@@ -146,7 +146,8 @@ stmt        ::= let_stmt
              | asm_block
              | expr_stmt
 
-let_stmt    ::= "LET" ident type_annotation? "=" expr
+let_stmt    ::= "LET" binding type_annotation? "=" expr
+binding     ::= ident | "(" ident ("," ident)+ ")"
 type_annotation ::= ":" type
 
 return_stmt ::= "R" expr?
@@ -155,7 +156,7 @@ if_stmt     ::= "IF" expr "{" stmt* "}" ("EI" expr "{" stmt* "}")* ("EL" "{" stm
              | "IF" "LET" pattern "=" expr "{" stmt* "}" ("EL" "{" stmt* "}")?
 while_stmt  ::= "WH" expr "{" stmt* "}"
 for_stmt    ::= "FOR" ident (":" type)? expr expr "{" stmt* "}"   # a start with a space is parenthesized
-for_each_stmt ::= "FE" (ident ",")? ident expr "{" stmt* "}"
+for_each_stmt ::= "FE" (ident ",")? binding expr "{" stmt* "}"
 match_stmt  ::= "MT" expr "{" (pattern "=>" "{" stmt* "}")+ "}"
 set_stmt    ::= "SET" place assign_op expr
 assign_op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
@@ -188,6 +189,7 @@ type        ::= primitive_type
              | projected_type
              | generic_type
              | array_type
+             | tuple_type
              | slice_type
              | pointer_type
 
@@ -204,6 +206,7 @@ projected_type ::= ident "::" ident "[" type "]"
 generic_type ::= ident "[" type ("," type)* "]"
 fn_binder   ::= ident [":" ident ("+" ident)*]
 array_type  ::= "[" type ";" int_literal "]"
+tuple_type  ::= "(" type ("," type)+ ")"
 slice_type  ::= "&[" type "]" | "&mut[" type "]"
 pointer_type ::= "*const" type | "*mut" type
 ```
@@ -253,13 +256,24 @@ remain expressions rather than assignment targets.
 
 ## Comments and Annotations
 
-V1 reserves comments and review annotations, but `.fgai` comments are not
-preserved in the current AST.
-
 ```text
 line_comment ::= "#" text
 review_annotation ::= "#@" annotation_name annotation_payload?
 ```
 
-Agents should prefer explicit node IDs in annotations once annotation
-preservation lands.
+A comment starts at a `#` outside a string literal and runs to the end of the
+line. It is not part of the program, and `fgx fmt` keeps it in either view.
+
+`S` and `EN` are written on one line. They may take several, with one field or
+variant on each and no `;`, and `fgx fmt` writes them so when a field has a
+comment:
+
+```text
+S Place {
+  # above sea level
+  height i64
+  name str  # in English
+}
+```
+
+Review annotations are reserved.

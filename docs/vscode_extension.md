@@ -84,10 +84,9 @@ that folder.
 - Side-by-side human/agent source views.
 - Semantic node ID hovers and document-symbol navigation.
 - CLI-backed diagnostics using `fgx check <file> --json`.
-- Document formatting through `fgx fmt <file> --to fgx|fgai`. The formatter
-  does not keep comments yet, so a file that has some is not formatted: the
-  extension passes `--keep-comments`, `fgx fmt` refuses with how many there
-  are, and the status bar says why, rather than the edit deleting them.
+- Document formatting through `fgx fmt <file> --to fgx|fgai`,
+  which keeps the file's comments. A file it cannot format is left as it is,
+  and the status bar says why.
 - A capsule's `code:` block highlighted in its own language (Python,
   TypeScript, JavaScript, C, C++, CUDA, Rust, Go, Java, C#, Julia, shell,
   PowerShell, and Zig or MoonBit where their grammars are installed).

@@ -40,7 +40,7 @@ fn render_value(value: &Value) -> String {
         Value::Int(v) => v.to_string(),
         Value::Float(v) => v.to_string(),
         Value::Bool(v) => v.to_string(),
-        Value::String(v) => v.clone(),
+        Value::String(v) => v.clone().to_string(),
         Value::Void => "void".to_string(),
         other => format!("{other:?}"),
     }
@@ -75,7 +75,10 @@ fn run_impl(
     args: Vec<String>,
     allow: Vec<String>,
 ) -> NetRunReport {
-    let values = args.into_iter().map(Value::String).collect();
+    let values = args
+        .into_iter()
+        .map(|text| Value::String(text.into()))
+        .collect();
     let (value, ops, error) = match ir {
         Some(ir) => run_entry_with_net_with_ir(program, ir, entry, values, allow.clone()),
         None => run_entry_with_net(program, entry, values, allow.clone()),

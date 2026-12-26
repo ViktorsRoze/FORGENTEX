@@ -1,0 +1,7 @@
+fn main() -> i64 effects [alloc]:
+    let counts: Map[str, i64] = {}
+    let text: str = "the quick brown fox jumps over the lazy dog and the cat"
+    for round in 0 .. 2000:
+        for word in text.split(" "):
+            counts.set(word, counts.get_or(word, 0) + 1)
+    return counts.get_or("the", 0)

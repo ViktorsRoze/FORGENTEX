@@ -188,12 +188,12 @@ fn generate_source(project: &Project, ir: &BackendIr) -> Result<String, String> 
         out.push_str(&emit_named_native_vec_decl(&suffix, &title, &element));
     }
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         out.push_str(&emit_struct_decl_from_ir(ir_struct_for_ast(ir, decl)?)?);
         out.push('\n');
     }
 
-    for decl in program.structs() {
+    for decl in program.structs_with_layout() {
         let suffix = ident(&decl.name);
         out.push_str(&emit_named_native_vec_decl(&suffix, &suffix, &suffix));
     }

@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        _env: &mut HashMap<String, Value>,
+        _env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "section_text" | "section_bytes" => {
@@ -41,7 +41,7 @@ impl Interpreter<'_> {
                         let mut text = section.content.join("
 ");
                         if name == "section_text" {
-                            return Ok(Some(Value::String(text)));
+                            return Ok(Some(Value::String(text.into())));
                         }
                         text.push('\n');
                         text.into_bytes()
@@ -98,7 +98,7 @@ impl Interpreter<'_> {
                             format!("'{id}' is not valid UTF-8, so it has no text to read"),
                         )
                     })?;
-                    return Ok(Some(Value::String(text)));
+                    return Ok(Some(Value::String(text.into())));
                 }
                 Ok(Some(Value::Array(
                     bytes

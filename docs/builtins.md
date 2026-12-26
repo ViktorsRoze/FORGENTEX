@@ -209,6 +209,7 @@ operators is.
 | `vec_clear[T](list: Vec[T]) -> void` | Removes every element. |
 | `vec_extend[T](list: Vec[T], more: &[T]) -> void effects [alloc]` | Appends every element of `more`. |
 | `vec_concat[T](list: &[T], more: &[T]) -> Vec[T] effects [alloc]` | A new list: `list` followed by `more`. |
+| `vec_zip[A, B](list: &[A], other: &[B]) -> Vec[(A, B)] effects [alloc]` | Each element with the one at its position in `other`, `for (name, age) in names.zip(ages):`. Traps if the lists differ in length. |
 | `vec_to_vec[T](list: &[T]) -> Vec[T] effects [alloc]` | A new list with the same elements: `xs[1 .. 3].to_vec()` copies a slice. |
 | `vec_sorted[T: Ord](list: &[T]) -> Vec[T] effects [alloc]` | A new list, sorted smallest first. |
 | `vec_reversed[T](list: &[T]) -> Vec[T] effects [alloc]` | A new list, in reverse order. |
@@ -231,6 +232,7 @@ operators is.
 | `map_of[K, V](keys: Vec[K], values: Vec[V]) -> Map[K, V] effects [alloc]` | A map from each key to the value at its position, as the literal `{k: v, ...}` writes it; a key given again takes the later value. Traps if the lists differ in length. |
 | `map_keys[K, V](map: Map[K, V]) -> Vec[K] effects [alloc]` | The keys, in the order they were first set. |
 | `map_values[K, V](map: Map[K, V]) -> Vec[V] effects [alloc]` | The values, in the order their keys were first set. |
+| `map_entries[K, V](map: Map[K, V]) -> Vec[(K, V)] effects [alloc]` | Each key with its value, in the order the keys were first set: a list, to sort or filter. `for k, v in map:` walks them without one. |
 | `map_get[K, V](map: Map[K, V], key: K) -> Option[V]` | The value for `key`, or `None` if it has none. |
 | `map_has[K, V](map: Map[K, V], key: K) -> bool` | Whether the map has an entry for `key`. |
 | `map_remove[K, V](map: Map[K, V], key: K) -> Option[V]` | Takes the entry for `key` out, and gives its value back, or `None` if there was none. |
@@ -245,6 +247,13 @@ operators is.
 | `to_json[T](value: T) -> str` | The value as compact JSON: a struct an object with its fields in declared order, a list an array, a map with text keys an object, `None` null and `Some(x)` x, `Ok(x)` `{"ok":x}` and `Err(e)` `{"err":e}`, an enum variant its name or `{"Name":x}`. Traps on a value JSON cannot hold: a function, a float that is not finite, a map with other keys. |
 | `from_json[T](text: str) -> Result[T, str]` | JSON as a `T`, written with the type, `from_json[User](text)`: what `to_json` writes, read back. An unknown field is passed over, a missing one is `None` if the field is an `Option`. An `Err` says where: `items[2].price: expected a number, found "x"`. |
 | `json_get(text: str, path: str) -> Option[str]` | What stands at a path in JSON text, `user.roles[0].name`, for picking out one thing: text as itself, anything else as JSON. |
+
+### Asking an AI
+
+| Built-in | What it does |
+| --- | --- |
+| `ask[T](prompt: str) -> Result[T, str] effects [ai, alloc]` | An AI's answer as a `T`, written with the type, `ask[Invoice](f"Read this invoice: {text}")`. The type tells it what to answer, and an answer that does not fit goes back once with why. `ask[str]` takes the answer as it is. The run says who is asked, `--allow ai:claude`; `--ai-replies FILE` keeps the answers and gives them again. |
+| `ask_all[T](prompts: &[str]) -> Vec[Result[T, str]] effects [ai, alloc]` | The answer to each prompt, in order, asked a few at a time. |
 
 ### Notebook media
 

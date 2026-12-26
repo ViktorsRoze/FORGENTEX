@@ -1,0 +1,12 @@
+fn is_vowel(text: str, at: usize) -> bool:
+    let ch: str = text.slice(at, at + 1)
+    return ch == "a" || ch == "e"
+
+
+fn main() -> i64 effects [alloc]:
+    let text: str = "the quick brown fox jumps over the lazy dog ".repeat(500)
+    let found: i64 = 0
+    for i in 0 .. text.len:
+        if is_vowel(text, i):
+            found += 1
+    return found

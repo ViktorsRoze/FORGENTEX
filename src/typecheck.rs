@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use crate::ast::{
@@ -126,6 +127,11 @@ pub fn check(program: &Program) -> Vec<Diagnostic> {
     // Smart-contract capsule review (v2.8): require an ABI hash and deny
     // secret-key/wallet access.
     diagnostics.extend(crate::contract::validate(program));
+    // A tuple binding's own variable is spelled as the binding is written.
+    for diagnostic in &mut diagnostics {
+        let spelled = crate::ast::spell_bindings_in(&diagnostic.message).into_owned();
+        diagnostic.message = spelled;
+    }
     diagnostics
 }
 
@@ -587,6 +593,7 @@ impl<'a> Checker<'a> {
                 .structs()
                 .filter(|decl| decl.is_copy())
                 .map(|decl| decl.name.clone())
+                .chain([crate::ast::TUPLE.to_string()])
                 .collect(),
         }
     }
@@ -595,9 +602,112 @@ impl<'a> Checker<'a> {
     /// not copied (numbers, bools, strings, function values, `@copy` structs)
     /// and not a borrow.
     fn moves_into_type(&self, ty: &Type) -> bool {
-        let copied =
-            is_copy_type(ty) || matches!(ty, Type::Named(name) if self.copy_structs.contains(name));
-        !copied && !is_borrow_type(ty)
+        !self.is_copied(ty) && !is_borrow_type(ty)
+    }
+
+    /// Whether a value of this type is copied where it is used. A tuple, and
+    /// a `@copy` struct filled in with types, is when each of those is.
+    fn is_copied(&self, ty: &Type) -> bool {
+        is_copy_type(ty)
+            || match ty {
+                Type::Named(name) => self.copy_structs.contains(name),
+                Type::Generic { name, args } if self.copy_structs.contains(name) => {
+                    args.iter().all(|arg| self.is_copied(arg))
+                }
+                _ => false,
+            }
+    }
+
+    /// The struct a type names, with its type arguments in place.
+    fn struct_of(&self, ty: &Type) -> Option<Cow<'a, StructDecl>> {
+        crate::ast::struct_of(ty, |name| self.type_env.structs.get(name).copied())
+    }
+
+    /// The type of a field, or of a tuple's part.
+    fn field_type(&self, ty: &Type, field: &str) -> Option<Type> {
+        let decl = self.struct_of(ty)?;
+        let field = decl.fields.iter().find(|known| known.name == field)?;
+        Some(field.ty.clone())
+    }
+
+    /// The type a constructor's call makes from arguments of these types:
+    /// `Pair(1, "a")` is a `Pair[i64, str]`, and `(1, "a")` an `(i64, str)`.
+    fn constructed_type(&self, name: &str, found: &[Type]) -> Option<Type> {
+        if name == crate::ast::TUPLE {
+            return Some(Type::tuple(found.to_vec()));
+        }
+        let decl = self.type_env.structs.get(name)?;
+        let mut bindings = HashMap::new();
+        for (field, found) in decl.fields.iter().zip(found) {
+            unify_type_params(&field.ty, found, &decl.type_params, &mut bindings);
+        }
+        Some(substitute_type_params(
+            &decl.own_type(),
+            &decl.type_params,
+            &bindings,
+        ))
+    }
+
+    /// Struct types written with the wrong number of types: a generic one
+    /// without them, `Pair`, or with too many or too few.
+    fn check_struct_type_args(&mut self) {
+        let mut written = Vec::new();
+        for item in &self.program.items {
+            match item {
+                Item::Function(function) => {
+                    let mut types = function
+                        .params
+                        .iter()
+                        .map(|param| (format!("'{}'", param.name), param.ty.clone()))
+                        .collect::<Vec<_>>();
+                    types.push(("the return type".to_string(), function.ret.clone()));
+                    collect_let_types(&function.body, &mut types);
+                    written.extend(types.into_iter().map(|(at, ty)| (at, ty, &function.id)));
+                }
+                Item::Struct(decl) => written.extend(decl.fields.iter().map(|field| {
+                    let at = format!("'{}.{}'", decl.name, field.name);
+                    (at, field.ty.clone(), &decl.id)
+                })),
+                Item::Enum(decl) => written.extend(decl.variants.iter().filter_map(|variant| {
+                    let at = format!("'{}::{}'", decl.name, variant.name);
+                    Some((at, variant.payload.clone()?, &decl.id))
+                })),
+                _ => {}
+            }
+        }
+        for (at, ty, node) in written {
+            let Some((decl, given)) = self.wrong_type_args(&ty) else {
+                continue;
+            };
+            let own = decl.own_type().to_human();
+            let message = match (decl.type_params.len(), given) {
+                (0, _) => format!("{at} fills in '{}', which takes no types", decl.name),
+                (_, 0) => format!("{at} needs the types '{own}' is filled in with",),
+                (takes, _) => format!("{at} gives '{own}' {given} type(s), and it takes {takes}"),
+            };
+            self.diagnostics.push(
+                Diagnostic::new("struct_type_arguments", node, message)
+                    .suggest("fix_type_arguments"),
+            );
+        }
+    }
+
+    /// A struct in this type that is given the wrong number of types, and how
+    /// many it is given.
+    fn wrong_type_args(&self, ty: &Type) -> Option<(&'a StructDecl, usize)> {
+        let wrong = |name: &str, given: usize| {
+            let decl = self.type_env.structs.get(name).copied()?;
+            (decl.type_params.len() != given).then_some((decl, given))
+        };
+        match ty {
+            Type::Named(name) => wrong(name, 0),
+            Type::Generic { name, args } => wrong(name, args.len())
+                .or_else(|| args.iter().find_map(|arg| self.wrong_type_args(arg))),
+            Type::Array { elem, .. } | Type::Slice { elem, .. } | Type::Pointer { elem, .. } => {
+                self.wrong_type_args(elem)
+            }
+            _ => None,
+        }
     }
 
     /// A `@copy` struct is copied wherever it is used, so every field must be
@@ -607,8 +717,9 @@ impl<'a> Checker<'a> {
     fn validate_copy_structs(&mut self) {
         for decl in self.program.structs().filter(|decl| decl.is_copy()) {
             for field in &decl.fields {
-                let copied = (is_copy_type(&field.ty) && !type_contains_borrow(&field.ty))
-                    || matches!(&field.ty, Type::Named(name) if self.copy_structs.contains(name));
+                // A type parameter is judged where the struct is filled in.
+                let copied = self.is_copied(&field.ty.with_params(&decl.type_params, &[]))
+                    && !type_contains_borrow(&field.ty);
                 if !copied {
                     self.diagnostics.push(
                         Diagnostic::new(
@@ -632,6 +743,7 @@ impl<'a> Checker<'a> {
         self.check_consts();
         self.validate_builtin_type_names();
         self.validate_copy_structs();
+        self.check_struct_type_args();
         self.validate_traits();
         for function in self.program.functions() {
             self.check_function(function);
@@ -1522,9 +1634,13 @@ impl<'a> Checker<'a> {
         match stmt {
             Stmt::Let { name, ty, expr } => {
                 let found = self.infer_expr(expr, locals, &function.id);
+                let spoken = crate::ast::spell_binding(name);
                 self.let_initializers
                     .insert(stmt as *const Stmt as usize, found.clone());
-                if let Some(expected) = ty {
+                if stmt.is_tuple_part() {
+                    // Its type is the part's, which the tuple's gives.
+                    locals.insert(name.clone(), found);
+                } else if let Some(expected) = ty {
                     self.validate_fn_effect_type(expected, &function.id);
                     self.validate_associated_type_projections(expected, locals, &function.id);
                     self.check_expr_assignable(
@@ -1534,24 +1650,25 @@ impl<'a> Checker<'a> {
                         &function.id,
                         TypeDiagnostic::new(
                             "type_mismatch",
-                            format!("let binding '{name}' has incompatible type"),
+                            format!("let binding '{spoken}' has incompatible type"),
                             &["insert_explicit_cast", "replace_local_type"],
                         ),
                     );
                     let normalized = self.normalize_associated_type_projections(expected, locals);
-                    locals.insert(name.clone(), normalized);
+                    let bound = self.check_tuple_binding(name, &normalized, &function.id);
+                    locals.insert(name.clone(), bound);
                 } else {
                     // A concrete initializer type is one `@elide(let_types)`
                     // would put back, so the file that wants that can say so;
                     // a literal or an empty list says no type at all.
                     let message = if crate::elide::is_concrete(&found) {
                         format!(
-                            "let binding '{name}' requires an explicit type, here {}; a file that declares `@elide(let_types)` may leave out one its initializer gives",
+                            "let binding '{spoken}' requires an explicit type, here {}; a file that declares `@elide(let_types)` may leave out one its initializer gives",
                             found.to_human()
                         )
                     } else {
                         format!(
-                            "let binding '{name}' requires an explicit type: an untyped literal or an empty list does not say which"
+                            "let binding '{spoken}' requires an explicit type: an untyped literal or an empty list does not say which"
                         )
                     };
                     self.diagnostics.push(
@@ -1729,6 +1846,7 @@ impl<'a> Checker<'a> {
                 if let Some(key) = key {
                     loop_locals.insert(key.clone(), key_ty);
                 }
+                let element = self.check_tuple_binding(var, &element, &function.id);
                 loop_locals.insert(var.clone(), element);
                 self.check_body(body, ret, &mut loop_locals, function);
             }
@@ -1792,7 +1910,14 @@ impl<'a> Checker<'a> {
                                 // type into the arm body.
                                 if let Some(bind_name) = binding {
                                     match payload {
-                                        Some(ty) => arm_locals.insert(bind_name.clone(), ty),
+                                        Some(ty) => {
+                                            let ty = self.check_tuple_binding(
+                                                bind_name,
+                                                &ty,
+                                                &function.id,
+                                            );
+                                            arm_locals.insert(bind_name.clone(), ty);
+                                        }
                                         None => self.diagnostics.push(
                                             Diagnostic::new(
                                                 "binding_on_data_less_variant",
@@ -3020,6 +3145,47 @@ impl<'a> Checker<'a> {
                         return Type::Unknown;
                     };
                     match &variant.payload {
+                        // `Shape::Rect(w, h)`: one value for each part held.
+                        Some(payload_ty)
+                            if args.len() != 1 && payload_ty.tuple_parts().is_some() =>
+                        {
+                            let parts = payload_ty.tuple_parts().unwrap_or_default();
+                            if args.len() != parts.len() {
+                                self.diagnostics.push(
+                                    Diagnostic::new(
+                                        "variant_arity",
+                                        node,
+                                        format!(
+                                            "variant '{variant_name}' holds {} values, {}, not {}",
+                                            parts.len(),
+                                            payload_ty.to_human(),
+                                            args.len()
+                                        ),
+                                    )
+                                    .suggest("fix_variant_arguments"),
+                                );
+                            }
+                            for (index, arg) in args.iter().enumerate() {
+                                let found = self.infer_expr(arg, locals, node);
+                                let Some(part) = parts.get(index) else {
+                                    continue;
+                                };
+                                self.check_expr_assignable(
+                                    part,
+                                    arg,
+                                    &found,
+                                    node,
+                                    TypeDiagnostic::new(
+                                        "variant_payload_type",
+                                        format!(
+                                            "variant '{variant_name}' value {} has wrong type",
+                                            index + 1
+                                        ),
+                                        &["insert_explicit_cast", "replace_variant_argument"],
+                                    ),
+                                );
+                            }
+                        }
                         Some(payload_ty) => {
                             if args.len() != 1 {
                                 self.diagnostics.push(
@@ -3066,8 +3232,33 @@ impl<'a> Checker<'a> {
                     }
                     return Type::Named(enum_name.to_string());
                 }
-                if let Some(struct_decl) = self.type_env.structs.get(name) {
-                    let fields = struct_decl.fields.clone();
+                if name == crate::ast::TUPLE {
+                    let found = args
+                        .iter()
+                        .map(|arg| self.infer_expr(arg, locals, node))
+                        .collect::<Vec<_>>();
+                    for (index, ty) in found.iter().enumerate() {
+                        if is_borrow_type(ty) {
+                            self.refuse_borrowed_part(index, ty, node);
+                        }
+                    }
+                    return Type::tuple(found);
+                }
+                if let Some(struct_decl) = self.type_env.structs.get(name).copied() {
+                    let generic = !struct_decl.type_params.is_empty();
+                    let mut inferred = Vec::new();
+                    let fields = if generic {
+                        inferred = args
+                            .iter()
+                            .map(|arg| self.infer_expr(arg, locals, node))
+                            .collect();
+                        self.constructed_type(name, &inferred)
+                            .and_then(|ty| self.struct_of(&ty))
+                            .map(|decl| decl.fields.clone())
+                            .unwrap_or_default()
+                    } else {
+                        struct_decl.fields.clone()
+                    };
                     if fields.len() != args.len() {
                         self.diagnostics.push(
                             Diagnostic::new(
@@ -3078,8 +3269,11 @@ impl<'a> Checker<'a> {
                             .suggest("fix_constructor_arguments"),
                         );
                     }
-                    for (field, arg) in fields.iter().zip(args.iter()) {
-                        let found = self.infer_expr(arg, locals, node);
+                    for (index, (field, arg)) in fields.iter().zip(args.iter()).enumerate() {
+                        let found = match inferred.get(index) {
+                            Some(found) => found.clone(),
+                            None => self.infer_expr(arg, locals, node),
+                        };
                         self.check_expr_assignable(
                             &field.ty,
                             arg,
@@ -3091,6 +3285,11 @@ impl<'a> Checker<'a> {
                                 &["insert_explicit_cast", "replace_constructor_argument"],
                             ),
                         );
+                    }
+                    if generic {
+                        return self
+                            .constructed_type(name, &inferred)
+                            .unwrap_or(Type::Unknown);
                     }
                     return Type::Named(name.clone());
                 }
@@ -3366,9 +3565,29 @@ impl<'a> Checker<'a> {
                 if field == "len" && is_len_container {
                     return Type::Primitive("usize".to_string());
                 }
-                match base_ty {
-                    Type::Named(name) => {
-                        let Some(struct_decl) = self.type_env.structs.get(&name) else {
+                if let Some(parts) = base_ty.tuple_parts() {
+                    let part = field.parse::<usize>().ok().and_then(|at| parts.get(at));
+                    return part.cloned().unwrap_or_else(|| {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "unknown_field",
+                                node,
+                                format!(
+                                    "{} has the parts `.0` to `.{}`, not `.{field}`",
+                                    base_ty.to_human(),
+                                    parts.len() - 1
+                                ),
+                            )
+                            .suggest("replace_tuple_part"),
+                        );
+                        Type::Unknown
+                    });
+                }
+                let names_struct = matches!(&base_ty, Type::Named(_))
+                    || matches!(&base_ty, Type::Generic { name, .. } if self.type_env.structs.contains_key(name));
+                match base_ty.clone() {
+                    Type::Named(name) | Type::Generic { name, .. } if names_struct => {
+                        let Some(struct_decl) = self.struct_of(&base_ty) else {
                             self.diagnostics.push(
                                 Diagnostic::new(
                                     "unknown_struct",
@@ -4418,24 +4637,29 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|arg| self.infer_expr(arg, locals, node))
             .collect::<Vec<_>>();
-        let text = Type::Primitive("str".to_string());
+        let (takes, gives) = crate::builtins::typed_call_shape(base, ty.clone());
         if found.len() != 1 {
             self.diagnostics.push(
                 Diagnostic::new(
                     "call_arity",
                     node,
-                    format!("builtin '{base}' expects 1 argument, the text"),
+                    format!("builtin '{base}' expects 1 argument, {}", takes.to_human()),
                 )
                 .suggest("fix_call_arguments"),
             );
-        } else if found[0] != text && found[0] != Type::Unknown {
+        } else if !is_assignable(&takes, &found[0]) && !lists_text(&takes, &found[0]) {
+            let wanted = match base {
+                "ask_all" => "takes a list of prompts",
+                "ask" => "takes a prompt",
+                _ => "reads text",
+            };
             self.diagnostics.push(
                 Diagnostic::new(
                     "argument_type_mismatch",
                     node,
-                    format!("'{base}' reads text, not {}", describe_found(&found[0])),
+                    format!("'{base}' {wanted}, not {}", describe_found(&found[0])),
                 )
-                .with_types(&text, &found[0])
+                .with_types(&takes, &found[0])
                 .suggest("replace_call_argument"),
             );
         }
@@ -4449,10 +4673,7 @@ impl<'a> Checker<'a> {
                 .suggest("replace_type_argument"),
             );
         }
-        Some(Type::Generic {
-            name: "Result".to_string(),
-            args: vec![ty, text],
-        })
+        Some(gives)
     }
 
     /// Why a type has no JSON form, if it has none.
@@ -4462,9 +4683,22 @@ impl<'a> Checker<'a> {
             Type::Primitive(name) if name == "str" || crate::ast::is_numeric_name(name) => None,
             Type::Array { elem, .. } => self.not_from_json(elem, seen),
             Type::Generic { name, args }
-                if matches!(name.as_str(), "Vec" | "Option" | "Result") =>
+                if matches!(
+                    name.as_str(),
+                    "Vec" | "Option" | "Result" | crate::ast::TUPLE
+                ) =>
             {
                 args.iter().find_map(|arg| self.not_from_json(arg, seen))
+            }
+            Type::Generic { name, .. } if self.type_env.structs.contains_key(name) => {
+                if !seen.insert(ty.to_agent()) {
+                    return None;
+                }
+                let decl = self.struct_of(ty)?;
+                decl.fields.iter().find_map(|field| {
+                    self.not_from_json(&field.ty, seen)
+                        .map(|why| format!("in {name}.{}, {why}", field.name))
+                })
             }
             Type::Generic { name, args } if name == "Map" && args.len() == 2 => {
                 if args[0] != Type::Primitive("str".to_string()) {
@@ -4900,6 +5134,21 @@ impl<'a> Checker<'a> {
                 let else_ok = self.check_literal_ranges(expected, else_value, found, node);
                 then_ok && else_ok
             }
+            // A literal in what is made here has the type its place has:
+            // `Pair(300, x)` does not fit a `Pair[i8, str]`.
+            Expr::Call { name, args, .. } if self.held_types(name, expected).is_some() => {
+                let held = self.held_types(name, expected).unwrap_or_default();
+                let literal = |arg: &Expr| {
+                    integer_literal_value(arg).is_some() || matches!(arg, Expr::Call { .. })
+                };
+                let mut fits = true;
+                for (ty, arg) in held.iter().zip(args) {
+                    if literal(arg) {
+                        fits &= self.check_literal_ranges(ty, arg, &Type::Unknown, node);
+                    }
+                }
+                fits
+            }
             _ if integer_literal_value(expr).is_some() => self.check_integer_literal_range(
                 expected,
                 expr,
@@ -4908,6 +5157,71 @@ impl<'a> Checker<'a> {
             ),
             _ => self.check_integer_literal_range(expected, expr, found, node),
         }
+    }
+
+    /// The types a constructor's arguments have in a value of type `ty`, when
+    /// they depend on it: a generic struct's, a tuple's, or those of `Some`,
+    /// `Ok`, and `Err`.
+    fn held_types(&self, constructor: &str, ty: &Type) -> Option<Vec<Type>> {
+        let Type::Generic { name, args } = ty else {
+            return None;
+        };
+        match (constructor, name.as_str()) {
+            ("Some", "Option") | ("Ok", "Result") => Some(vec![args.first()?.clone()]),
+            ("Err", "Result") => Some(vec![args.get(1)?.clone()]),
+            _ if constructor == name => {
+                let decl = self.struct_of(ty)?;
+                Some(decl.fields.iter().map(|field| field.ty.clone()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// What a tuple binding's variable holds: its value's type, or unknown
+    /// when that has another number of parts, so each part is not reported.
+    fn check_tuple_binding(&mut self, binding: &str, ty: &Type, node: &str) -> Type {
+        let Some(names) = crate::ast::tuple_names(binding) else {
+            return ty.clone();
+        };
+        let parts = ty.tuple_parts().map_or(1, <[Type]>::len);
+        if *ty == Type::Unknown || parts == names.len() {
+            return ty.clone();
+        }
+        self.diagnostics.push(
+            Diagnostic::new(
+                "tuple_binding_arity",
+                node,
+                format!(
+                    "`{}` binds {} parts, and {} has {}",
+                    crate::ast::spell_binding(binding),
+                    names.len(),
+                    ty.to_human(),
+                    if parts == 1 {
+                        "one value".to_string()
+                    } else {
+                        parts.to_string()
+                    }
+                ),
+            )
+            .suggest("fix_tuple_binding"),
+        );
+        Type::Unknown
+    }
+
+    /// A tuple holds values: a slice in one could outlive what it borrows.
+    fn refuse_borrowed_part(&mut self, index: usize, ty: &Type, node: &str) {
+        self.diagnostics.push(
+            Diagnostic::new(
+                "reference_not_a_parameter",
+                node,
+                format!(
+                    "part {} of this tuple is {}, which is borrowed; a tuple holds values, so give it a copy, as `clone(...)` makes",
+                    index + 1,
+                    ty.to_human()
+                ),
+            )
+            .suggest("use_owned_type"),
+        );
     }
 
     /// The type of `operand?` from the operand's: the payload of an `Option`
@@ -5109,12 +5423,7 @@ impl<'a> Checker<'a> {
         let len_container = matches!(ty, Type::Slice { .. } | Type::Array { .. })
             || matches!(ty, Type::Generic { name, .. } if name == "Vec" || name == "Map")
             || matches!(ty, Type::Primitive(name) if name == "str");
-        (name == "len" && len_container)
-            || matches!(ty, Type::Named(struct_name) if self
-                .type_env
-                .structs
-                .get(struct_name)
-                .is_some_and(|decl| decl.fields.iter().any(|field| field.name == name)))
+        (name == "len" && len_container) || self.field_type(ty, name).is_some()
     }
 
     fn infer_trait_method_call(
@@ -6613,9 +6922,11 @@ impl<'a> Checker<'a> {
             return;
         }
 
-        if let Some(struct_decl) = self.type_env.structs.get(name) {
-            let fields = struct_decl.fields.clone();
-            for (field, arg) in fields.iter().zip(args.iter()) {
+        if let Some(constructed) = self
+            .constructed_type(name, &arg_types)
+            .and_then(|ty| self.struct_of(&ty))
+        {
+            for (field, arg) in constructed.fields.iter().zip(args.iter()) {
                 let field_ty = self.normalize_safety_type(&field.ty);
                 let value_use = if self.moves_into_type(&field_ty) {
                     ValueUse::Move
@@ -7161,20 +7472,7 @@ impl<'a> Checker<'a> {
                 ty = Type::Primitive("usize".to_string());
                 continue;
             }
-            ty = match ty {
-                Type::Named(name) => self
-                    .type_env
-                    .structs
-                    .get(&name)
-                    .and_then(|decl| {
-                        decl.fields
-                            .iter()
-                            .find(|candidate| candidate.name == *field)
-                    })
-                    .map(|field| field.ty.clone())
-                    .unwrap_or(Type::Unknown),
-                _ => Type::Unknown,
-            };
+            ty = self.field_type(&ty, field).unwrap_or(Type::Unknown);
         }
         ty
     }
@@ -7647,11 +7945,15 @@ impl<'a> Checker<'a> {
                     .unwrap_or(Type::Unknown)],
             },
             Expr::FormatString { .. } => Type::Primitive("str".to_string()),
-            Expr::Call { name, .. } => {
+            Expr::Call { name, args, .. } => {
                 if let Some(ty) = builtin_call_type(name) {
                     ty
-                } else if self.type_env.structs.contains_key(name) {
-                    Type::Named(name.clone())
+                } else if name == crate::ast::TUPLE || self.type_env.structs.contains_key(name) {
+                    let found = args
+                        .iter()
+                        .map(|arg| self.safety_expr_type(arg, env))
+                        .collect::<Vec<_>>();
+                    self.constructed_type(name, &found).unwrap_or(Type::Unknown)
                 } else {
                     self.type_env
                         .functions
@@ -7666,20 +7968,7 @@ impl<'a> Checker<'a> {
                 if field == "len" && matches!(base_ty, Type::Slice { .. } | Type::Array { .. }) {
                     return Type::Primitive("usize".to_string());
                 }
-                match base_ty {
-                    Type::Named(name) => self
-                        .type_env
-                        .structs
-                        .get(&name)
-                        .and_then(|decl| {
-                            decl.fields
-                                .iter()
-                                .find(|candidate| candidate.name == *field)
-                        })
-                        .map(|field| field.ty.clone())
-                        .unwrap_or(Type::Unknown),
-                    _ => Type::Unknown,
-                }
+                self.field_type(&base_ty, field).unwrap_or(Type::Unknown)
             }
             Expr::Index { base, .. } => self
                 .safety_expr_type(base, env)
@@ -7851,12 +8140,13 @@ const METHOD_PREFIXES: [&str; 8] = [
     "str_", "vec_", "map_", "int_", "float_", "bool_", "option_", "result_",
 ];
 
-/// Whether some type has a built-in method of this name, so a method call on
-/// a value whose type is not yet known might reach one.
-pub(crate) fn names_builtin_method(method: &str) -> bool {
-    METHOD_PREFIXES
-        .iter()
-        .any(|prefix| names_builtin(&format!("{prefix}{method}")))
+/// The built-ins a method of this name reaches, one for each prefix of
+/// `METHOD_PREFIXES` that has it.
+pub(crate) fn builtin_methods(method: &str) -> [Option<std::rc::Rc<str>>; 8] {
+    METHOD_PREFIXES.map(|prefix| {
+        let candidate = format!("{prefix}{method}");
+        names_builtin(&candidate).then(|| candidate.into())
+    })
 }
 
 /// Whether this exact name is a built-in: one typed by hand here, or one
@@ -8310,6 +8600,12 @@ fn lent_form(expected: Type, found: &Type, changed: bool) -> Type {
 
 fn is_text(ty: &Type) -> bool {
     matches!(ty, Type::Primitive(name) if name == "str")
+}
+
+/// Whether a slice or an array of the same items is lent where a list is
+/// taken.
+fn lists_text(takes: &Type, found: &Type) -> bool {
+    takes.element_type().is_some() && takes.element_type() == found.iterable_element_type()
 }
 
 fn is_displayable(ty: &Type) -> bool {
@@ -9204,10 +9500,8 @@ fn builtin_call_type(name: &str) -> Option<Type> {
         | "core_runtime_serialize_text_len"
         | "core_stream_count_bytes"
         | "core_runtime_stream_count_bytes" => Some(Type::Primitive("usize".to_string())),
-        _ => crate::builtins::typed_call(name).map(|(_, ty)| Type::Generic {
-            name: "Result".to_string(),
-            args: vec![ty, Type::Primitive("str".to_string())],
-        }),
+        _ => crate::builtins::typed_call(name)
+            .map(|(base, ty)| crate::builtins::typed_call_shape(base, ty).1),
     }
 }
 
@@ -9562,10 +9856,26 @@ fn type_satisfies_trait(
             result
         }
         Type::Generic { name, args }
-            if matches!(name.as_str(), "Vec" | "Map" | "Option" | "Result") =>
+            if matches!(
+                name.as_str(),
+                "Vec" | "Map" | "Option" | "Result" | crate::ast::TUPLE
+            ) =>
         {
             args.iter()
                 .all(|arg| type_satisfies_trait(arg, "Eq", locals, program, visiting))
+        }
+        Type::Generic { .. } if program.struct_of(ty).is_some() => {
+            let key = format!("named:{}", ty.to_agent());
+            if !visiting.insert(key.clone()) {
+                return true;
+            }
+            let decl = program.struct_of(ty).expect("checked");
+            let result = decl
+                .fields
+                .iter()
+                .all(|field| type_satisfies_trait(&field.ty, "Eq", locals, program, visiting));
+            visiting.remove(&key);
+            result
         }
         Type::Array { elem, .. } => type_satisfies_trait(elem, "Eq", locals, program, visiting),
         Type::Generic { .. } | Type::Slice { .. } | Type::Pointer { .. } | Type::Void => false,

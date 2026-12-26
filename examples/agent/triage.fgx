@@ -59,5 +59,8 @@ fn triage(log: str) -> Result[str, str] effects [alloc]:
     let gate: SeverityModel = SeverityModel(threshold: 3)
     let urgent: Vec[Report] = reports.filter(|r: Report| rules.label(r) == "page" || gate.label(r) == "page")
     let paged: Vec[str] = urgent.map(|r: Report| f"{r.service} (sev {r.severity})")
-    let worst: i64 = reports.fold(0, |most: i64, r: Report| r.severity if r.severity > most else most)
+    let worst: i64 = reports.fold(
+        0,
+        |most: i64, r: Report| r.severity if r.severity > most else most,
+    )
     return Ok(f"{reports.len} reports, worst sev {worst}, page: {paged.join(", ")}")

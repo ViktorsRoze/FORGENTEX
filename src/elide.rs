@@ -121,7 +121,7 @@ fn for_each_let(program: &Program, mut visit: impl FnMut(LetPlace, &Stmt)) {
         if let Some((owner, body)) = owned_body(item) {
             let mut position = 0;
             walk(body, &mut |stmt| {
-                if matches!(stmt, Stmt::Let { .. }) {
+                if matches!(stmt, Stmt::Let { .. }) && !stmt.is_tuple_part() {
                     visit((owner.to_string(), position), stmt);
                     position += 1;
                 }
@@ -136,7 +136,7 @@ fn for_each_let_mut(program: &mut Program, mut visit: impl FnMut(LetPlace, &mut 
         if let Some(body) = owned_body_mut(item) {
             let mut position = 0;
             walk_mut(body, &mut |stmt| {
-                if matches!(stmt, Stmt::Let { .. }) {
+                if matches!(stmt, Stmt::Let { .. }) && !stmt.is_tuple_part() {
                     visit((owner.clone(), position), stmt);
                     position += 1;
                 }

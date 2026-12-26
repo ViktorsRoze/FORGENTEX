@@ -129,7 +129,12 @@ pub fn parse_file_detailed(path: &Path, source: &str) -> ParseOutput {
 }
 
 pub fn parse_human(source: &str) -> Result<Program, String> {
-    let lines = source_lines(source);
+    // Blank lines and comments mean nothing outside the content a file
+    // carries, so no block has to look out for them.
+    let lines = source_lines(source)
+        .into_iter()
+        .filter(|line| line.carried || !line.text.is_empty())
+        .collect::<Vec<_>>();
     let mut program = Program::empty();
     let mut index = 0;
     let mut exports = Exports::default();
@@ -291,11 +296,10 @@ pub fn parse_human(source: &str) -> Result<Program, String> {
                 }
                 index += 1;
             }
-            program.items.push(Item::Struct(StructDecl::with_attrs(
-                name.trim().to_string(),
-                std::mem::take(&mut pending_attrs),
-                fields,
-            )));
+            let attrs = std::mem::take(&mut pending_attrs);
+            program
+                .items
+                .push(Item::Struct(struct_decl(name, attrs, fields)?));
             continue;
         }
         if let Some(name) = item_text
@@ -549,7 +553,7 @@ fn parse_data_human(
     let mut saw_content = false;
     while *index < lines.len() {
         let line = &lines[*index];
-        if line.raw.trim().is_empty() {
+        if line.text.is_empty() {
             *index += 1;
             continue;
         }
@@ -604,7 +608,7 @@ fn parse_blob_human(
     *index += 1;
     while *index < lines.len() {
         let line = &lines[*index];
-        if line.raw.trim().is_empty() {
+        if line.text.is_empty() {
             *index += 1;
             continue;
         }
@@ -663,7 +667,7 @@ fn parse_note_human(
     let mut saw_text = false;
     while *index < lines.len() {
         let line = &lines[*index];
-        if line.raw.trim().is_empty() {
+        if line.text.is_empty() {
             *index += 1;
             continue;
         }
@@ -723,14 +727,14 @@ fn parse_capsule_human(
     *index += 1;
     while *index < lines.len() {
         let line = &lines[*index];
-        if line.raw.trim().is_empty() {
+        if line.text.is_empty() {
             *index += 1;
             continue;
         }
         if line.indent == 0 {
             break;
         }
-        let content = line.raw.trim();
+        let content = line.text.trim();
         if let Some(binding) = content.strip_prefix("input ") {
             capsule.inputs.push(parse_capsule_binding(binding, false)?);
         } else if let Some(binding) = content.strip_prefix("output ") {
@@ -783,7 +787,7 @@ fn extract_agent_capsules(source: &str) -> Result<(String, Vec<Capsule>), String
     let mut capsules: Vec<Capsule> = Vec::new();
     let mut i = 0;
     while i < raw.len() {
-        let trimmed = raw[i].trim();
+        let trimmed = strip_comment(raw[i]).trim();
         let Some(header) = trimmed.strip_prefix("CAP ") else {
             out_lines.push(raw[i].to_string());
             i += 1;
@@ -793,7 +797,7 @@ fn extract_agent_capsules(source: &str) -> Result<(String, Vec<Capsule>), String
         i += 1;
         let mut saw_code = false;
         while i < raw.len() {
-            let line = raw[i].trim();
+            let line = strip_comment(raw[i]).trim();
             if line.is_empty() {
                 i += 1;
                 continue;
@@ -827,10 +831,10 @@ fn extract_agent_capsules(source: &str) -> Result<(String, Vec<Capsule>), String
                     i += 1;
                 }
                 capsule.code = code;
-                while i < raw.len() && raw[i].trim().is_empty() {
+                while i < raw.len() && strip_comment(raw[i]).trim().is_empty() {
                     i += 1;
                 }
-                if i >= raw.len() || raw[i].trim() != "ENDCAP" {
+                if i >= raw.len() || strip_comment(raw[i]).trim() != "ENDCAP" {
                     return Err("capsule is missing 'ENDCAP'".to_string());
                 }
                 i += 1;
@@ -908,7 +912,7 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
     let mut sections: Vec<AgentSection> = Vec::new();
     let mut i = 0;
     while i < raw.len() {
-        let trimmed = raw[i].trim();
+        let trimmed = strip_comment(raw[i]).trim();
         let kind = if trimmed.starts_with("DATA ") {
             "DATA"
         } else if trimmed.starts_with("MDCELL ") {
@@ -932,7 +936,7 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
                     if i >= raw.len() {
                         return Err("markdown cell is missing 'ENDCELL'".to_string());
                     }
-                    let line = raw[i].trim();
+                    let line = strip_comment(raw[i]).trim();
                     if line == "ENDCELL" {
                         i += 1;
                         break;
@@ -956,7 +960,7 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
                     if i >= raw.len() {
                         return Err("data section is missing 'ENDDATA'".to_string());
                     }
-                    let line = raw[i].trim();
+                    let line = strip_comment(raw[i]).trim();
                     if line == "ENDDATA" {
                         i += 1;
                         break;
@@ -989,7 +993,7 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
                     if i >= raw.len() {
                         return Err("blob section is missing 'ENDBLOB'".to_string());
                     }
-                    let line = raw[i].trim();
+                    let line = strip_comment(raw[i]).trim();
                     if line == "ENDBLOB" {
                         i += 1;
                         break;
@@ -1041,7 +1045,7 @@ fn extract_agent_sections(source: &str) -> Result<(String, Vec<AgentSection>), S
                     if i >= raw.len() {
                         return Err("note is missing 'ENDNOTE'".to_string());
                     }
-                    let line = raw[i].trim();
+                    let line = strip_comment(raw[i]).trim();
                     if line == "ENDNOTE" {
                         i += 1;
                         break;
@@ -1374,11 +1378,12 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
     // line-oriented parser.
     let (clean_source, sections) = extract_agent_sections(&clean_source)?;
     let source = clean_source.as_str();
-    let lines: Vec<String> = source
-        .lines()
-        .map(|line| strip_comment(line).trim().to_string())
-        .filter(|line| !line.is_empty())
-        .collect();
+    let lines: Vec<String> = fold_agent_fields(
+        source
+            .lines()
+            .map(|line| strip_comment(line).trim())
+            .filter(|line| !line.is_empty()),
+    );
     let mut program = Program::empty();
     let mut index = 0;
     let mut exports = Exports::default();
@@ -1512,8 +1517,8 @@ pub fn parse_agent(source: &str) -> Result<Program, String> {
                 .split_once('{')
                 .ok_or_else(|| format!("invalid agent enum: {line}"))?;
             let body = body.trim_end().trim_end_matches('}');
-            let variants = body
-                .split(';')
+            let variants = split_top_level(body, ';')
+                .into_iter()
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(parse_enum_variant)
@@ -1895,11 +1900,18 @@ fn map_human_stmt_spans(
     prefix: &str,
     map: &mut SourceMap,
 ) {
+    let mut line_idx = *index;
     for (stmt_idx, stmt) in body.iter().enumerate() {
-        let Some(line_idx) = next_stmt_line(lines, index, indent) else {
-            return;
-        };
-        *index = line_idx + 1;
+        // A tuple binding's parts are on its line.
+        if !stmt.is_tuple_part() {
+            let Some(next) = next_stmt_line(lines, index, indent) else {
+                return;
+            };
+            line_idx = next;
+            *index = next + 1;
+        } else if line_idx == *index {
+            line_idx = line_idx.saturating_sub(1);
+        }
         let id = format!("{prefix}.stmt.{stmt_idx}");
         let span = line_span(file, &lines[line_idx]);
         map_stmt_and_expr_spans(stmt, &id, span.clone(), map);
@@ -1977,6 +1989,28 @@ fn map_human_child_bodies(
                 map,
             )
         }
+        // `if let` has its arms where an `if` has its bodies.
+        Stmt::Match {
+            arms, if_let: true, ..
+        } => {
+            for (arm_idx, arm) in arms.iter().enumerate() {
+                if arm_idx == 1 {
+                    if arm.body.is_empty() {
+                        continue;
+                    }
+                    skip_block_header(lines, index, indent, "else:");
+                }
+                map_human_nested_stmt_spans(
+                    file,
+                    lines,
+                    index,
+                    indent + 4,
+                    &arm.body,
+                    &format!("{id}.arm.{arm_idx}"),
+                    map,
+                );
+            }
+        }
         Stmt::Match { arms, .. } => {
             for (arm_idx, arm) in arms.iter().enumerate() {
                 // Each `case ...:` header sits at the match's body indent.
@@ -2038,11 +2072,18 @@ fn map_human_nested_stmt_spans(
     prefix: &str,
     map: &mut SourceMap,
 ) {
+    let mut line_idx = *index;
     for (stmt_idx, stmt) in body.iter().enumerate() {
-        let Some(line_idx) = next_stmt_line(lines, index, indent) else {
-            return;
-        };
-        *index = line_idx + 1;
+        // A tuple binding's parts are on its line.
+        if !stmt.is_tuple_part() {
+            let Some(next) = next_stmt_line(lines, index, indent) else {
+                return;
+            };
+            line_idx = next;
+            *index = next + 1;
+        } else if line_idx == *index {
+            line_idx = line_idx.saturating_sub(1);
+        }
         let id = format!("{prefix}.{stmt_idx}");
         let span = line_span(file, &lines[line_idx]);
         map_stmt_and_expr_spans(stmt, &id, span.clone(), map);
@@ -2051,7 +2092,8 @@ fn map_human_nested_stmt_spans(
 }
 
 fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut SourceMap) {
-    let lines = source_lines(source);
+    // The agent view closes blocks with `}`, so its lines are never joined.
+    let lines = physical_lines(source);
     let mut index = 0;
     for item in &program.items {
         match item {
@@ -2097,7 +2139,8 @@ fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut Sourc
                 index = header_idx + 1;
                 map.add(&cell.id, line_span(file, &lines[header_idx]));
                 if let CellBody::Code { body, .. } = &cell.body {
-                    map_agent_stmt_spans(file, &lines, &mut index, body, &cell.id, map);
+                    let name = |idx: usize| format!("{}.stmt.{idx}", cell.id);
+                    map_agent_block_spans(file, &lines, &mut index, body, &name, map);
                 }
             }
             Item::Struct(decl) => {
@@ -2174,7 +2217,8 @@ fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut Sourc
                         span.clone(),
                     );
                 }
-                map_agent_stmt_spans(file, &lines, &mut index, &function.body, &function.id, map);
+                let name = |idx: usize| format!("{}.stmt.{idx}", function.id);
+                map_agent_block_spans(file, &lines, &mut index, &function.body, &name, map);
             }
             Item::Test(test) => {
                 let Some(line_idx) = find_line_from(&lines, index, |line| {
@@ -2225,83 +2269,96 @@ fn map_agent_source(file: &str, source: &str, program: &Program, map: &mut Sourc
     }
 }
 
-fn map_agent_stmt_spans(
+/// Give the statements of an agent block their lines, up to and with the `}`
+/// that closes it. `name` makes a statement's id from its place in the block.
+fn map_agent_block_spans(
     file: &str,
     lines: &[SourceLine],
     index: &mut usize,
     body: &[Stmt],
-    prefix: &str,
+    name: &dyn Fn(usize) -> String,
     map: &mut SourceMap,
 ) {
+    map_agent_stmts(file, lines, index, body, name, map);
+    if next_agent_stmt_line(lines, index).is_none() && *index < lines.len() {
+        *index += 1;
+    }
+}
+
+fn map_agent_stmts(
+    file: &str,
+    lines: &[SourceLine],
+    index: &mut usize,
+    body: &[Stmt],
+    name: &dyn Fn(usize) -> String,
+    map: &mut SourceMap,
+) {
+    let mut line_idx = *index;
     for (stmt_idx, stmt) in body.iter().enumerate() {
-        let Some(line_idx) = next_agent_stmt_line(lines, index) else {
-            return;
+        // A tuple binding's parts are on its line.
+        if !stmt.is_tuple_part() {
+            let Some(next) = next_agent_stmt_line(lines, index) else {
+                return;
+            };
+            line_idx = next;
+            *index = next + 1;
+        }
+        let id = name(stmt_idx);
+        let span = line_span(file, &lines[line_idx.min(lines.len() - 1)]);
+        map_stmt_and_expr_spans(stmt, &id, span, map);
+        let block = |index: &mut usize, body: &[Stmt], part: &str, map: &mut SourceMap| {
+            let name = |idx: usize| format!("{id}.{part}.{idx}");
+            map_agent_block_spans(file, lines, index, body, &name, map);
         };
-        *index = line_idx + 1;
-        let id = format!("{prefix}.stmt.{stmt_idx}");
-        let span = line_span(file, &lines[line_idx]);
-        map_stmt_and_expr_spans(stmt, &id, span.clone(), map);
         match stmt {
-            Stmt::If { then_body, .. } => map_agent_nested_stmt_spans(
-                file,
-                lines,
-                index,
+            Stmt::If {
                 then_body,
-                &format!("{id}.then"),
-                map,
-            ),
-            Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
-                map_agent_nested_stmt_spans(file, lines, index, body, &format!("{id}.body"), map)
+                else_body,
+                ..
+            } => {
+                block(index, then_body, "then", map);
+                if else_body.is_empty() {
+                    continue;
+                }
+                match next_agent_stmt_line(lines, index).map(|line| lines[line].text.as_str()) {
+                    Some("EL {") => {
+                        *index += 1;
+                        block(index, else_body, "else", map);
+                    }
+                    // `EI cond {` is the `if` that the else holds.
+                    _ => {
+                        let name = |idx: usize| format!("{id}.else.{idx}");
+                        map_agent_stmts(file, lines, index, else_body, &name, map);
+                    }
+                }
+            }
+            Stmt::For { body, .. } | Stmt::ForEach { body, .. } | Stmt::While { body, .. } => {
+                block(index, body, "body", map)
+            }
+            Stmt::Match { arms, if_let, .. } => {
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    if *if_let && arm_idx == 1 && arm.body.is_empty() {
+                        continue;
+                    }
+                    // Each arm has a header, `Shape::Circle(r) => {` or the
+                    // `EL {` of an `IF LET`, whose own line is its first.
+                    if !(*if_let && arm_idx == 0) && next_agent_stmt_line(lines, index).is_some() {
+                        *index += 1;
+                    }
+                    block(index, &arm.body, &format!("arm.{arm_idx}"), map);
+                }
+                if !*if_let && next_agent_stmt_line(lines, index).is_none() {
+                    *index = (*index + 1).min(lines.len());
+                }
             }
             Stmt::Asm(_) => {
                 while *index < lines.len() && lines[*index].text != "}" {
                     *index += 1;
                 }
-                if *index < lines.len() {
-                    *index += 1;
-                }
+                *index = (*index + 1).min(lines.len());
             }
             _ => {}
         }
-    }
-    if *index < lines.len() && lines[*index].text == "}" {
-        *index += 1;
-    }
-}
-
-fn map_agent_nested_stmt_spans(
-    file: &str,
-    lines: &[SourceLine],
-    index: &mut usize,
-    body: &[Stmt],
-    prefix: &str,
-    map: &mut SourceMap,
-) {
-    for (stmt_idx, stmt) in body.iter().enumerate() {
-        let Some(line_idx) = next_agent_stmt_line(lines, index) else {
-            return;
-        };
-        *index = line_idx + 1;
-        let id = format!("{prefix}.{stmt_idx}");
-        let span = line_span(file, &lines[line_idx]);
-        map_stmt_and_expr_spans(stmt, &id, span.clone(), map);
-        match stmt {
-            Stmt::If { then_body, .. } => map_agent_nested_stmt_spans(
-                file,
-                lines,
-                index,
-                then_body,
-                &format!("{id}.then"),
-                map,
-            ),
-            Stmt::For { body, .. } | Stmt::ForEach { body, .. } => {
-                map_agent_nested_stmt_spans(file, lines, index, body, &format!("{id}.body"), map)
-            }
-            _ => {}
-        }
-    }
-    if *index < lines.len() && lines[*index].text == "}" {
-        *index += 1;
     }
 }
 
@@ -2505,28 +2562,45 @@ fn line_span(file: &str, line: &SourceLine) -> SourceSpan {
 }
 
 #[derive(Clone, Debug)]
-struct SourceLine {
+pub(crate) struct SourceLine {
     line_no: usize,
-    indent: usize,
-    text: String,
-    raw: String,
+    pub(crate) indent: usize,
+    pub(crate) text: String,
+    pub(crate) raw: String,
+    /// The index of the last line this one goes on to, itself when it ends
+    /// where it starts.
+    pub(crate) last: usize,
+    /// Its `#` comment, with the `#`.
+    pub(crate) comment: Option<String>,
+    /// It is not Forgentex: foreign code or a section's content.
+    pub(crate) carried: bool,
 }
 
-fn source_lines(source: &str) -> Vec<SourceLine> {
-    let mut lines = source
+/// The lines of a file as they are, each with its comment cut off.
+fn physical_lines(source: &str) -> Vec<SourceLine> {
+    source
         .lines()
         .enumerate()
         .map(|(idx, line)| {
             let line = line.replace('\t', "    ");
             let indent = line.chars().take_while(|ch| *ch == ' ').count();
+            let text = strip_comment(&line);
             SourceLine {
                 line_no: idx + 1,
                 indent,
-                text: strip_comment(&line).trim().to_string(),
+                last: idx,
+                comment: (text.len() < line.len()).then(|| line[text.len()..].to_string()),
+                text: text.trim().to_string(),
                 raw: line,
+                carried: false,
             }
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// The lines of a human-view file, with those that belong together joined.
+pub(crate) fn source_lines(source: &str) -> Vec<SourceLine> {
+    let mut lines = physical_lines(source);
     // A line with a bracket still open goes on in the lines that close it:
     // a long list, map, or call may be written one entry per line. The lines
     // it takes in are left blank, so every line keeps its number. A region
@@ -2537,6 +2611,8 @@ fn source_lines(source: &str) -> Vec<SourceLine> {
     while index < lines.len() {
         let indent = lines[index].raw.len() - lines[index].raw.trim_start().len();
         if verbatim.carries(lines[index].raw.trim(), indent) {
+            lines[index].carried = true;
+            lines[index].comment = None;
             index += 1;
             continue;
         }
@@ -2572,6 +2648,7 @@ fn source_lines(source: &str) -> Vec<SourceLine> {
             }
             next = after;
         }
+        lines[index].last = next - 1;
         index = next;
     }
     lines
@@ -2608,19 +2685,22 @@ fn take_text_block(lines: &mut [SourceLine], open: usize) -> usize {
         crate::ast::push_escaped_char(&mut literal, ch);
     }
     literal.push('"');
-    let after = lines[close].raw.trim_start()["\"\"\"".len()..]
-        .trim()
-        .to_string();
+    let rest = &lines[close].raw.trim_start()["\"\"\"".len()..];
+    let after = strip_comment(rest);
+    let comment = (after.len() < rest.len()).then(|| rest[after.len()..].to_string());
+    let after = after.trim().to_string();
     let head = lines[open].text.trim_end_matches("\"\"\"").to_string();
     lines[open].text = format!("{head}{literal}{after}");
     for line in &mut lines[open + 1..=close] {
         line.text.clear();
+        line.comment = None;
     }
+    lines[close].comment = comment;
     close + 1
 }
 
 /// How many brackets a line leaves open, outside its string literals.
-fn open_brackets(text: &str) -> i64 {
+pub(crate) fn open_brackets(text: &str) -> i64 {
     let mut depth = 0;
     let mut in_string = false;
     let mut escaped = false;
@@ -2723,6 +2803,54 @@ fn is_agent_module_marker(text: &str) -> bool {
     text.starts_with("M ") || text.starts_with("I ") || text.starts_with("IMPORT ")
 }
 
+/// The header of a struct or enum in the agent view, `S` or `EN`.
+fn is_agent_fields_header(line: &str) -> bool {
+    let line = strip_agent_visibility_marker(line);
+    (line.starts_with("S ") || line.starts_with("EN ")) && line.contains('{')
+}
+
+/// Put a struct or enum written with a field per line on one line. The agent
+/// view writes it on one; it takes several when a field has a comment.
+fn fold_agent_fields<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in lines {
+        match out.last_mut() {
+            Some(header) if open => {
+                let end = line.starts_with('}');
+                header.push_str(if header.ends_with('{') || end {
+                    " "
+                } else {
+                    "; "
+                });
+                header.push_str(line);
+                open = !end && open_brackets(header) > 0;
+            }
+            _ => {
+                open = is_agent_fields_header(line) && open_brackets(line) > 0;
+                out.push(line.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A struct or enum on one line of the agent view, as its header up to the
+/// `{` and its fields.
+pub(crate) fn split_agent_fields(line: &str) -> Option<(String, Vec<String>)> {
+    let line = line.trim();
+    if !is_agent_fields_header(line) || !line.ends_with('}') {
+        return None;
+    }
+    let (head, body) = line.strip_suffix('}')?.split_once('{')?;
+    let fields = split_top_level(body, ';')
+        .into_iter()
+        .map(|field| field.trim().to_string())
+        .filter(|field| !field.is_empty())
+        .collect();
+    Some((format!("{}{{", head), fields))
+}
+
 fn strip_agent_visibility_marker(text: &str) -> &str {
     text.strip_prefix("EXPORT ")
         .or_else(|| text.strip_prefix("PUB "))
@@ -2823,9 +2951,8 @@ fn parse_human_function_header(text: &str) -> Result<FunctionHeader, String> {
     let open = rest
         .find('(')
         .ok_or_else(|| format!("function header missing '(': {text}"))?;
-    let close = rest
-        .rfind(')')
-        .ok_or_else(|| format!("function header missing ')': {text}"))?;
+    let close =
+        closing_paren(rest, open).ok_or_else(|| format!("function header missing ')': {text}"))?;
     let (name, type_params, type_bounds) = split_fn_type_params(&rest[..open])?;
     let params = parse_human_params(&rest[open + 1..close])?;
     let after = rest[close + 1..].trim();
@@ -2848,9 +2975,8 @@ fn parse_human_trait_method(text: &str) -> Result<TraitMethodDecl, String> {
     let open = rest
         .find('(')
         .ok_or_else(|| format!("trait method missing '(': {text}"))?;
-    let close = rest
-        .rfind(')')
-        .ok_or_else(|| format!("trait method missing ')': {text}"))?;
+    let close =
+        closing_paren(rest, open).ok_or_else(|| format!("trait method missing ')': {text}"))?;
     let name = rest[..open].trim().to_string();
     let params = parse_human_params(&rest[open + 1..close])?;
     let suffix = rest[close + 1..].trim();
@@ -2892,9 +3018,8 @@ fn parse_agent_trait_method(text: &str) -> Result<TraitMethodDecl, String> {
     let open = rest
         .find('(')
         .ok_or_else(|| format!("trait method missing '(': {text}"))?;
-    let close = rest
-        .rfind(')')
-        .ok_or_else(|| format!("trait method missing ')': {text}"))?;
+    let close =
+        closing_paren(rest, open).ok_or_else(|| format!("trait method missing ')': {text}"))?;
     let name = rest[..open].trim().to_string();
     let params = parse_agent_params(&rest[open + 1..close])?;
     let suffix = rest[close + 1..].trim();
@@ -2926,6 +3051,20 @@ fn parse_agent_trait_const(text: &str) -> Result<TraitConstDecl, String> {
     Ok(TraitConstDecl {
         name: name.trim().to_string(),
         ty: Type::parse(ty),
+    })
+}
+
+/// Where the parenthesis opened at `open` closes. What follows may have its
+/// own, as in `(p: i64) -> (i64, str)`.
+fn closing_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0;
+    text[open..].char_indices().find_map(|(at, ch)| {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(open + at)
     })
 }
 
@@ -3145,6 +3284,12 @@ fn parse_human_block(
                             end.trim()
                         ));
                     }
+                    if var.starts_with('$') {
+                        return Err(format!(
+                            "a range loop counts, so it binds one name, not `{}`",
+                            crate::ast::spell_binding(&var)
+                        ));
+                    }
                     Stmt::For {
                         var,
                         var_ty,
@@ -3161,11 +3306,12 @@ fn parse_human_block(
                             ty.to_human()
                         ));
                     }
+                    let loop_body_with_parts = with_parts(&var, loop_body);
                     Stmt::ForEach {
                         key,
                         var,
                         iterable: parse_expr(source)?,
-                        body: loop_body,
+                        body: loop_body_with_parts,
                     }
                 }
             });
@@ -3223,10 +3369,7 @@ fn parse_human_block(
                 let pattern = parse_pattern(pat.trim())?;
                 *index += 1;
                 let arm_body = parse_human_block(lines, index, indent + 8)?;
-                arms.push(MatchArm {
-                    pattern,
-                    body: arm_body,
-                });
+                arms.push(match_arm(pattern, arm_body));
             }
             if arms.is_empty() {
                 return Err(format!("match must have at least one case: {text}"));
@@ -3263,7 +3406,7 @@ fn parse_human_block(
         if text.starts_with("asm ") {
             return Err(format!("asm block must end with ':': {text}"));
         }
-        body.push(parse_human_simple_stmt(text)?);
+        push_stmt(&mut body, parse_human_simple_stmt(text)?);
         *index += 1;
     }
     Ok(body)
@@ -3334,9 +3477,9 @@ fn parse_human_simple_stmt(text: &str) -> Result<Stmt, String> {
         let (left, expr) =
             split_assignment(rest).ok_or_else(|| format!("invalid let statement: {text}"))?;
         let (name, ty) = if let Some((name, ty)) = split_once(left, ":") {
-            (name.trim().to_string(), Some(Type::parse(ty)))
+            (binding_name(name)?, Some(Type::parse(ty)))
         } else {
-            (left.trim().to_string(), None)
+            (binding_name(left)?, None)
         };
         return Ok(Stmt::Let {
             name,
@@ -3380,7 +3523,26 @@ fn parse_agent_struct(line: &str) -> Result<StructDecl, String> {
             attrs,
         });
     }
-    Ok(StructDecl::new(name, fields))
+    struct_decl(&name, Vec::new(), fields)
+}
+
+/// A struct from its header's name, `Pair[A, B]`, and its fields.
+fn struct_decl(
+    header: &str,
+    attrs: Vec<Attribute>,
+    fields: Vec<Field>,
+) -> Result<StructDecl, String> {
+    let (name, type_params, bounds) = split_fn_type_params(header)?;
+    if let Some(bound) = bounds.first() {
+        return Err(format!(
+            "struct {name} asks `{0}` of its type parameter; a struct takes any type, and the functions that need `{0}` ask for it, `fn f[{1}: {0}](...)`",
+            bound.traits.join(" + "),
+            bound.type_param
+        ));
+    }
+    let mut decl = StructDecl::with_attrs(name, attrs, fields);
+    decl.type_params = type_params;
+    Ok(decl)
 }
 
 fn parse_agent_function_header(line: &str) -> Result<FunctionHeader, String> {
@@ -3397,9 +3559,8 @@ fn parse_agent_function_header(line: &str) -> Result<FunctionHeader, String> {
     let open = rest
         .find('(')
         .ok_or_else(|| format!("agent function missing '(': {line}"))?;
-    let close = rest
-        .rfind(')')
-        .ok_or_else(|| format!("agent function missing ')': {line}"))?;
+    let close =
+        closing_paren(rest, open).ok_or_else(|| format!("agent function missing ')': {line}"))?;
     let (name, type_params, type_bounds) = split_fn_type_params(&rest[..open])?;
     let params = parse_agent_params(&rest[open + 1..close])?;
     let after = rest[close + 1..].trim();
@@ -3532,14 +3693,16 @@ fn parse_enum_variant(text: &str) -> Result<EnumVariant, String> {
         let payload = text[open + 1..]
             .strip_suffix(')')
             .ok_or_else(|| format!("enum variant payload must close with ')': {text}"))?;
-        if split_top_level(payload, ',').len() > 1 {
-            return Err(format!(
-                "a variant holds one value; put several in a struct and hold that, `{name}({name}Data)`: {text}"
-            ));
-        }
+        // Several values are held as a tuple of them.
+        let several = split_top_level(payload, ',').len() > 1;
+        let payload = if several {
+            Type::parse(&format!("({payload})"))
+        } else {
+            Type::parse(payload.trim())
+        };
         Ok(EnumVariant {
             name,
-            payload: Some(Type::parse(payload.trim())),
+            payload: Some(payload),
         })
     } else {
         Ok(EnumVariant {
@@ -3586,13 +3749,16 @@ pub(crate) fn parse_pattern(text: &str) -> Result<Pattern, String> {
         let name = text[open + 1..]
             .strip_suffix(')')
             .ok_or_else(|| format!("pattern binding must close with ')': {text}"))?
-            .trim()
-            .to_string();
-        if !is_identifier(&name) {
-            return Err(format!(
-                "a pattern binds its payload to one name, as in `Some(x)`: {text}"
-            ));
-        }
+            .trim();
+        // `Shape::Rect(w, h)` binds the parts of what the variant holds; what
+        // an `Option` or a `Result` holds is one value, `Some((a, b))`.
+        let several = path.contains("::") && split_top_level(name, ',').len() > 1;
+        let name = if several {
+            binding_name(&format!("({name})"))?
+        } else {
+            binding_name(name)
+                .map_err(|_| format!("a pattern binds what the variant holds to a name, as in `Some(x)`, or to a name for each part, as in `Some((a, b))`: {text}"))?
+        };
         (path, (name != "_").then_some(name))
     } else {
         (text.to_string(), None)
@@ -3634,7 +3800,7 @@ fn parse_agent_match_arms(lines: &[String], index: &mut usize) -> Result<Vec<Mat
         let pattern = parse_pattern(head.trim())?;
         *index += 1;
         let body = parse_agent_block(lines, index)?;
-        arms.push(MatchArm { pattern, body });
+        arms.push(match_arm(pattern, body));
     }
     Err("agent match is missing closing '}'".to_string())
 }
@@ -3726,11 +3892,13 @@ fn parse_agent_block(lines: &[String], index: &mut usize) -> Result<Vec<Stmt>, S
             };
             let (key, var) = loop_names(names)?;
             *index += 1;
+            let iterable = parse_expr(iterable.trim())?;
+            let inner = with_parts(&var, parse_agent_block(lines, index)?);
             body.push(Stmt::ForEach {
                 key,
                 var,
-                iterable: parse_expr(iterable.trim())?,
-                body: parse_agent_block(lines, index)?,
+                iterable,
+                body: inner,
             });
             continue;
         }
@@ -3776,7 +3944,7 @@ fn parse_agent_block(lines: &[String], index: &mut usize) -> Result<Vec<Stmt>, S
             body.push(Stmt::Asm(parse_agent_asm(target, lines, index)));
             continue;
         }
-        body.push(parse_agent_simple_stmt(line)?);
+        push_stmt(&mut body, parse_agent_simple_stmt(line)?);
         *index += 1;
     }
     if !closed {
@@ -3849,9 +4017,9 @@ fn parse_agent_simple_stmt(line: &str) -> Result<Stmt, String> {
         let (left, expr) =
             split_assignment(rest).ok_or_else(|| format!("invalid agent let: {line}"))?;
         let (name, ty) = if let Some((name, ty)) = split_once(left, ":") {
-            (name.trim().to_string(), Some(Type::parse(ty)))
+            (binding_name(name)?, Some(Type::parse(ty)))
         } else {
-            (left.trim().to_string(), None)
+            (binding_name(left)?, None)
         };
         return Ok(Stmt::Let {
             name,
@@ -3892,6 +4060,18 @@ fn tokenize_expr(source: &str) -> Result<Vec<String>, String> {
                     ))
                 }
             };
+            tokens.push(chars[start..index].iter().collect());
+            continue;
+        }
+        // `$a$b` is a tuple binding's own variable, `ast::tuple_binding`, as
+        // the intermediate form writes it.
+        if ch == '$' {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric() || matches!(chars[index], '_' | '$'))
+            {
+                index += 1;
+            }
             tokens.push(chars[start..index].iter().collect());
             continue;
         }
@@ -4052,9 +4232,28 @@ impl ExprParser {
                 expr: Box::new(self.parse_min_prec(PREFIX_OPERAND_PRECEDENCE)?),
             }
         } else if token == "(" {
-            let inner = self.parse_min_prec(0)?;
-            self.expect(")")?;
-            inner
+            let first = self.parse_min_prec(0)?;
+            if self.consume(")") {
+                first
+            } else {
+                // A tuple, `(a, b)`: the call that makes one, by its name.
+                let mut args = vec![first];
+                while !self.consume(")") {
+                    self.expect(",")?;
+                    if self.peek() != Some(")") {
+                        args.push(self.parse_min_prec(0)?);
+                    }
+                }
+                if args.len() == 1 {
+                    return Err("a tuple has two parts or more; `(x)` is `x`".to_string());
+                }
+                Expr::Call {
+                    name: crate::ast::TUPLE.to_string(),
+                    args,
+                    method: false,
+                    labels: Vec::new(),
+                }
+            }
         } else if token == "[" {
             // A list literal. In prefix position `[` cannot be indexing, which
             // only follows an expression. A trailing comma is accepted.
@@ -4102,6 +4301,8 @@ impl ExprParser {
             parse_format_string(&token)?
         } else if token.starts_with(|ch: char| ch.is_ascii_digit()) {
             parse_number(&token)?
+        } else if token.starts_with('$') {
+            Expr::Var(token)
         } else if is_identifier(&token) {
             if token.contains("::") && self.consume("[") {
                 let (trait_name, name) = token.split_once("::").unwrap();
@@ -4180,10 +4381,13 @@ impl ExprParser {
                     };
                     continue;
                 }
-                expr = Expr::Field {
-                    base: Box::new(expr),
-                    field,
-                };
+                // `pair.0.1` is read as a number after the first dot.
+                for field in field.split('.') {
+                    expr = Expr::Field {
+                        base: Box::new(expr),
+                        field: field.to_string(),
+                    };
+                }
                 continue;
             }
             if self.consume("?") {
@@ -4194,7 +4398,9 @@ impl ExprParser {
                 // `from_json[User](text)`: the type is part of which function
                 // is called, so it is kept in the call's name.
                 if let Expr::Var(name) = &expr {
-                    if crate::builtins::TYPED_CALLS.contains(&name.as_str()) {
+                    if crate::builtins::TYPED_CALLS.contains(&name.as_str())
+                        && self.brackets_then_call()
+                    {
                         let ty = self.parse_trait_const_type()?;
                         self.expect("(")?;
                         let (args, labels) = self.parse_args()?;
@@ -4298,8 +4504,8 @@ impl ExprParser {
                     return Err("closure parameter list must close with '|'".to_string());
                 };
                 match token {
-                    "[" => depth += 1,
-                    "]" => depth = depth.saturating_sub(1),
+                    "[" | "(" => depth += 1,
+                    "]" | ")" => depth = depth.saturating_sub(1),
                     "," | "|" if depth == 0 => break,
                     _ => {}
                 }
@@ -4317,6 +4523,23 @@ impl ExprParser {
             break;
         }
         Ok(params)
+    }
+
+    /// Whether the `[` just taken closes right before a `(`, as in
+    /// `ask[Invoice](...)`. In `ask[i]` the name is a list's.
+    fn brackets_then_call(&self) -> bool {
+        let mut depth = 1;
+        for (at, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            match token.as_str() {
+                "[" => depth += 1,
+                "]" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return self.tokens.get(at + 1).is_some_and(|next| next == "(");
+            }
+        }
+        false
     }
 
     /// Parse call arguments up to `)`, each optionally labelled `name: value`.
@@ -4462,10 +4685,7 @@ fn if_let(binding: &str, then_body: Vec<Stmt>, else_body: Vec<Stmt>) -> Result<S
     Ok(Stmt::Match {
         scrutinee: parse_expr(scrutinee.trim())?,
         arms: vec![
-            MatchArm {
-                pattern: parse_pattern(pattern.trim())?,
-                body: then_body,
-            },
+            match_arm(parse_pattern(pattern.trim())?, then_body),
             MatchArm {
                 pattern: Pattern::Wildcard,
                 body: else_body,
@@ -4534,6 +4754,9 @@ fn loop_counter_type(text: &str) -> Result<(&str, Option<Type>), String> {
 fn loop_names(text: &str) -> Result<(Option<String>, String), String> {
     let name = |part: &str| {
         let part = part.trim();
+        if part.starts_with('(') {
+            return binding_name(part);
+        }
         let mut chars = part.chars();
         let starts = chars
             .next()
@@ -4546,9 +4769,19 @@ fn loop_names(text: &str) -> Result<(Option<String>, String), String> {
             ))
         }
     };
-    match text.split_once(',') {
-        Some((key, var)) => {
+    match split_top_level(text, ',').as_slice() {
+        [_, _, _, ..] => Err(format!(
+            "a for loop binds a name, or two as `for i, x in xs:`; to bind the parts of a tuple, `for (a, b) in pairs:`, not `{}`",
+            text.trim()
+        )),
+        [key, var] => {
             let (key, var) = (name(key)?, name(var)?);
+            if key.starts_with('$') {
+                return Err(format!(
+                    "a position or a key is one name, not `{}`",
+                    crate::ast::spell_binding(&key)
+                ));
+            }
             if key == var {
                 return Err(format!(
                     "a for loop's two names must differ: `{key}, {var}`"
@@ -4556,8 +4789,74 @@ fn loop_names(text: &str) -> Result<(Option<String>, String), String> {
             }
             Ok((Some(key), var))
         }
-        None => Ok((None, name(text)?)),
+        _ => Ok((None, name(text)?)),
     }
+}
+
+/// What a `let`, a loop, or a pattern binds: a name, or a tuple's parts,
+/// `(a, b)`, as `ast::tuple_names` describes.
+fn binding_name(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    let named = |name: &str| {
+        is_identifier(name)
+            && name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    };
+    let Some(inner) = text
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return if named(text) {
+            Ok(text.to_string())
+        } else {
+            Err(format!(
+                "`{text}` is not a name, or names in parentheses, `(a, b)`"
+            ))
+        };
+    };
+    let names = inner.split(',').map(str::trim).collect::<Vec<_>>();
+    if names.len() < 2 || !names.iter().all(|name| named(name)) {
+        return Err(format!(
+            "a tuple is bound to two names or more, `(a, b)`, with `_` for a part that is not used, not `{text}`"
+        ));
+    }
+    let used = names.iter().filter(|name| **name != "_");
+    if let Some(name) = used
+        .clone()
+        .find(|name| used.clone().filter(|other| other == name).count() > 1)
+    {
+        return Err(format!("`{text}` binds `{name}` twice"));
+    }
+    Ok(crate::ast::tuple_binding(&names))
+}
+
+/// A statement, and after a `let` that binds a tuple's parts, the parts.
+fn push_stmt(body: &mut Vec<Stmt>, stmt: Stmt) {
+    let parts = match &stmt {
+        Stmt::Let { name, .. } => crate::ast::tuple_part_lets(name),
+        _ => Vec::new(),
+    };
+    body.push(stmt);
+    body.extend(parts);
+}
+
+/// A block that starts by binding the parts of `binding`, if it has any.
+fn with_parts(binding: &str, body: Vec<Stmt>) -> Vec<Stmt> {
+    let mut out = crate::ast::tuple_part_lets(binding);
+    out.extend(body);
+    out
+}
+
+fn match_arm(pattern: Pattern, body: Vec<Stmt>) -> MatchArm {
+    let body = match &pattern {
+        Pattern::Variant {
+            binding: Some(name),
+            ..
+        } => with_parts(name, body),
+        _ => body,
+    };
+    MatchArm { pattern, body }
 }
 
 fn is_identifier(token: &str) -> bool {

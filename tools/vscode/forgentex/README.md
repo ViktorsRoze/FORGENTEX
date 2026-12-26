@@ -42,8 +42,7 @@ Two larger examples are
 ## Features
 
 - **Editing:** highlighting, snippets, completion, hovers, an outline, checks
-  as you type, and formatting. Formatting leaves a file with comments as it
-  is, because `fgx fmt` does not keep comments yet.
+  as you type, and formatting that keeps your comments.
 - **Two views of one program:** *Show Human/Agent Views* opens `.fgx` and
   `.fgai` side by side.
 - **Files in notebooks:** add pictures, sound (waveform and spectrogram), video,
@@ -60,6 +59,10 @@ Two larger examples are
 - **Patch review:** review a semantic patch (`.fgp`) before applying it.
 - **Architecture review:** list a file's unsafe, assembly, ABI, x86-64,
   ARM/AArch64, and RISC-V code.
+- **Asking an AI from a cell:** `ask[Review](prompt)` gives an AI's answer as
+  one of your own types. Name who is asked in `forgentex.notebookAllow`
+  (`ai:claude/opus`); replies are kept beside the notebook and not paid for
+  twice.
 - **Debugging:** run a function under the debugger.
 - **Spelling:** with Code Spell Checker installed, Forgentex's own words are
   not flagged, and neither is the foreign code in a file.

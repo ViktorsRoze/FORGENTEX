@@ -348,10 +348,10 @@ pub(crate) fn parse_application_argument(
             )),
         },
         Type::Primitive(name) | Type::Named(name) if name == "str" => {
-            Ok(Value::String(source.to_string()))
+            Ok(Value::String(source.to_string().into()))
         }
         Type::Named(name) if name == "Path" => crate::interp::normalize_portable_path(source)
-            .map(Value::String)
+            .map(|text| Value::String(text.into()))
             .map_err(|detail| argument_invalid(position, param, source, &detail)),
         Type::Primitive(name) if integer_bounds(name).is_some() => {
             let (min, max) = integer_bounds(name).expect("checked integer type");
@@ -472,7 +472,7 @@ fn application_result(ty: &Type, value: &Value) -> Result<ApplicationResult, App
             (value.to_string(), value.to_string())
         }
         (Type::Primitive(name) | Type::Named(name), Value::String(value)) if name == "str" => {
-            (value.clone(), json::string(value))
+            (value.to_string(), json::string(value))
         }
         (Type::Named(name), Value::String(value)) if name == "Path" => {
             let path = crate::interp::normalize_portable_path(value).map_err(|detail| {

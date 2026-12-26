@@ -1,4 +1,5 @@
 pub mod abi;
+pub mod ai;
 pub mod application;
 pub mod asmcheck;
 pub mod ast;
@@ -21,6 +22,7 @@ pub mod chart;
 pub mod cli;
 mod closure_lower;
 pub mod codebook;
+pub mod comments;
 pub mod compress;
 mod consts;
 pub mod contract;

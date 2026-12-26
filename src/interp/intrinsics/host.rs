@@ -8,7 +8,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "time_now_ms" => {
@@ -29,7 +29,7 @@ impl Interpreter<'_> {
                     .env_get(&variable)
                     .map_err(|error| trap("env_not_granted", error))?
                 {
-                    Some(value) => Ok(Some(option_some(Value::String(value)))),
+                    Some(value) => Ok(Some(option_some(Value::String(value.into())))),
                     None => Ok(Some(option_none())),
                 }
             }

@@ -40,7 +40,7 @@ fn julia_live_call_converts_a_slice_and_returns_a_float() {
         return;
     }
     let program = parse_fixture("examples/julia/norm.fgx");
-    let samples = Value::Array(vec![Value::Float(3.0), Value::Float(4.0)]);
+    let samples = Value::Array(vec![Value::Float(3.0), Value::Float(4.0)].into());
     let (value, calls, err) = run_entry_with_capsules(&program, "signal_level", vec![samples]);
     assert!(err.is_none(), "unexpected error: {err:?}");
     let Some(Value::Float(level)) = value else {

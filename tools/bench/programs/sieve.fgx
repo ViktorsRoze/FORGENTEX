@@ -1,0 +1,15 @@
+fn sieve(limit: usize) -> usize effects [alloc]:
+    let marks: Vec[bool] = vec_of(true, limit + 1)
+    let count: usize = 0
+    for n in 2 .. limit + 1:
+        if marks[n]:
+            count += 1
+            let k: usize = n * n
+            while k <= limit:
+                marks[k] = false
+                k += n
+    return count
+
+
+fn main() -> i64 effects [alloc]:
+    return i64(sieve(100000))

@@ -1,0 +1,64 @@
+# Sorts customers' reviews with an AI, and does the arithmetic itself.
+#
+#     fgx run examples/real/reviews/main.fgx --ai-replies examples/real/reviews/replies.json
+#
+# The answers are kept in replies.json, so this asks nobody and costs nothing.
+# Change a review, and add `--allow ai:claude/haiku` to ask about that one.
+
+enum Mood:
+    Happy
+    Upset
+    Mixed
+
+
+struct Review:
+    product: str
+    mood: Mood
+    stars: u8
+    # What went wrong, and how often.
+    problems: Vec[(str, i64)]
+    refund: Option[f64]
+
+
+data reviews txt:
+    content:
+        Bought the Nimbus kettle for 39.90. Leaks at the base (3 times now) and the lid jammed twice. Two stars. I want my money back.
+        The Atlas lamp is lovely, five stars, my daughter reads by it every night.
+        Nimbus kettle: boils fast, but it leaked once. Three stars, I will keep it.
+        Four stars for the Atlas lamp. The switch stuck once when it was new.
+
+# Reads each review as a `Review`. The type says what is wanted, so the
+# prompt only says what the text is.
+fn read_reviews(texts: &[str]) -> Vec[Result[Review, str]] effects [ai, alloc]:
+    let prompts: Vec[str] = texts.map(|text: str| f"Read this review of a product:\n\n{text}")
+    return ask_all[Review](prompts)
+
+
+# How often each problem was met, over all the reviews of a product.
+fn problems_of(product: str, found: &[Review]) -> i64:
+    let total: i64 = 0
+    for review in found:
+        if review.product.to_lower().contains(product):
+            for (_, times) in review.problems:
+                total += times
+    return total
+
+
+fn main() -> i64 effects [ai, alloc, io.write]:
+    let texts: Vec[str] = section_text("@data.reviews").lines()
+    let found: Vec[Review] = []
+    for i, answer in read_reviews(texts):
+        match answer:
+            case Ok(review):
+                found.push(review)
+            case Err(why):
+                eprintln(f"review {i + 1}: {why}")
+    for review in found:
+        let refund: str = f"refund {review.refund.unwrap_or(0.0):.2f}" if review.refund.is_some() else ""
+        println(f"{review.product:<14} {review.stars} stars  {refund}")
+    println(f"kettle problems: {problems_of("kettle", found)}, lamp problems: {problems_of("lamp", found)}")
+    return 0
+
+
+test "the kettle has more problems than the lamp":
+    expect problems_of("kettle", [Review("Nimbus kettle", Mood::Upset, 2, [("leak", 3), ("lid", 2)], None)]) == 5

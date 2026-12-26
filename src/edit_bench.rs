@@ -68,7 +68,7 @@ fn map_skeleton(program: &Program) -> String {
                 let params = f
                     .params
                     .iter()
-                    .map(|p| format!("{} {}", p.name, p.ty.to_agent()))
+                    .map(|p| format!("{} {}", p.name, p.agent_type()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push_str(&format!(

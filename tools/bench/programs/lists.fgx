@@ -1,0 +1,18 @@
+struct Point:
+    x: i64
+    y: i64
+
+
+fn weight(points: &[Point], at: usize) -> i64:
+    return points[at].x * 2 + points[at].y
+
+
+fn main() -> i64 effects [alloc]:
+    let points: Vec[Point] = []
+    for i: i64 in 0 .. 2000:
+        points.push(Point(i, i + 1))
+    let total: i64 = 0
+    for round in 0 .. 5:
+        for i in 0 .. points.len:
+            total += weight(points, i)
+    return total % 1000

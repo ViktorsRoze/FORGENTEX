@@ -10,9 +10,8 @@
 //!
 //! Nodes are keyed by address. That is sound only for the exact body handed to
 //! [`annotate`], and only for as long as that body is alive, which is why the
-//! interpreter keeps one map per call frame rather than one per program: the
-//! FIR path rebuilds statements per call, so the same address can belong to a
-//! different node once the frame is gone.
+//! interpreter keeps a function's map with the body it prepared, and for as
+//! long.
 //!
 //! The width rule mirrors `typecheck::arithmetic_result`: an integer literal
 //! has no width of its own and takes the other operand's, two literals stay
@@ -23,8 +22,11 @@ use std::collections::HashMap;
 
 use crate::ast::{Expr, Param, Stmt, Type};
 
+/// The width of every arithmetic node of a body, by the node's address.
+pub(crate) type Widths = crate::interp::QuickMap<usize, &'static str>;
+
 /// The width of every arithmetic node in `body`, keyed by node address.
-pub(crate) fn annotate(body: &[Stmt], params: &[Param], ret: &Type) -> HashMap<usize, String> {
+pub(crate) fn annotate(body: &[Stmt], params: &[Param], ret: &Type) -> Widths {
     let mut widths = HashMap::new();
     let mut locals: HashMap<String, Type> = params
         .iter()
@@ -36,6 +38,17 @@ pub(crate) fn annotate(body: &[Stmt], params: &[Param], ret: &Type) -> HashMap<u
     locals.insert("$return".to_string(), ret.clone());
     walk_body(body, &mut locals, &mut widths);
     widths
+        .into_iter()
+        .filter_map(|(node, width)| Some((node, integer_name(&width)?)))
+        .collect()
+}
+
+/// An integer type's name, without a copy of it per node.
+fn integer_name(name: &str) -> Option<&'static str> {
+    const NAMES: [&str; 10] = [
+        "i64", "i32", "i16", "i8", "isize", "u64", "u32", "u16", "u8", "usize",
+    ];
+    NAMES.into_iter().find(|known| *known == name)
 }
 
 fn walk_body(body: &[Stmt], locals: &mut HashMap<String, Type>, out: &mut HashMap<usize, String>) {
@@ -283,6 +296,10 @@ fn infer(expr: &Expr, locals: &HashMap<String, Type>) -> Type {
             _ => Type::Unknown,
         },
         Expr::Field { field, .. } if field == "len" => Type::Primitive("usize".to_string()),
+        Expr::Field { base, field } => infer(base, locals)
+            .tuple_parts()
+            .and_then(|parts| parts.get(field.parse::<usize>().ok()?).cloned())
+            .unwrap_or(Type::Unknown),
         Expr::Binary { op, left, right } if is_checked_op(op) => match kind(expr, locals) {
             Kind::Typed(name) => Type::Primitive(name),
             _ => {

@@ -368,18 +368,21 @@ async function main() {
   const edits = await formatter.provideDocumentFormattingEdits(messy);
   check(Array.isArray(edits) && edits.length === 1 && /fn hello\(\) -> i32/.test(edits[0].newText),
     "formatting normalises spacing via fgx fmt");
-  // `fgx fmt` does not keep comments yet, so a file that has some is left as
-  // it is, and the status bar says why, rather than formatted without them.
+  const commented = makeDocument("# keep me\nfn  hello()  -> i32:\n    return   42  # and me\n", "forgentex-fgx", null);
+  const commentEdits = await formatter.provideDocumentFormattingEdits(commented);
+  check(Array.isArray(commentEdits) && commentEdits.length === 1 &&
+    commentEdits[0].newText === "# keep me\nfn hello() -> i32:\n    return 42  # and me\n",
+    `formatting keeps a file's comments (got ${JSON.stringify(commentEdits)})`);
+  // A file that cannot be formatted is left as it is, and the status bar says
+  // why.
   const statusMessages = [];
   const setStatus = vscodeStub.window.setStatusBarMessage;
   vscodeStub.window.setStatusBarMessage = (message) => { statusMessages.push(message); };
-  const commented = makeDocument("# keep me\nfn  hello()  -> i32:\n    return   42  # and me\n", "forgentex-fgx", null);
-  const commentEdits = await formatter.provideDocumentFormattingEdits(commented);
+  const unparsed = makeDocument("fn hello( -> i32:\n    return 42\n", "forgentex-fgx", null);
+  const unparsedEdits = await formatter.provideDocumentFormattingEdits(unparsed);
   vscodeStub.window.setStatusBarMessage = setStatus;
-  check(Array.isArray(commentEdits) && commentEdits.length === 0,
-    "a file with comments is not formatted, so its comments are not deleted");
-  check(statusMessages.some((message) => /does not keep comments yet/.test(message) && /has 2/.test(message)),
-    `the status bar says why (got ${JSON.stringify(statusMessages)})`);
+  check(Array.isArray(unparsedEdits) && unparsedEdits.length === 0 && statusMessages.length === 1,
+    `a file that does not parse is left alone, and the status bar says why (got ${JSON.stringify(statusMessages)})`);
 
   // 6. Completion must be context sensitive.
   const completer = new extension.__test.ForgentexCompletionProvider();

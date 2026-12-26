@@ -11,7 +11,7 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         match name {
             "core_agent_log_secret" | "core_runtime_agent_log_secret" => {
@@ -23,7 +23,9 @@ impl Interpreter<'_> {
                 expect_arity(name, args, 2)?;
                 let symbol = self.eval_expr(&args[0], env)?.as_str_value()?;
                 let amount = self.eval_expr(&args[1], env)?.as_i64()?;
-                Ok(Some(Value::String(format!("token:mock:{symbol}:{amount}"))))
+                Ok(Some(Value::String(
+                    format!("token:mock:{symbol}:{amount}").into(),
+                )))
             }
             "core_agent_payment_receipt" | "core_runtime_agent_payment_receipt" => {
                 expect_arity(name, args, 4)?;
@@ -31,10 +33,13 @@ impl Interpreter<'_> {
                 let payee = self.eval_expr(&args[1], env)?.as_str_value()?;
                 let amount = self.eval_expr(&args[2], env)?.as_str_value()?;
                 let memo_hash = self.eval_expr(&args[3], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "receipt:mock:{}",
-                    stable_hash(&format!("{payer}:{payee}:{amount}:{memo_hash}"))
-                ))))
+                Ok(Some(Value::String(
+                    format!(
+                        "receipt:mock:{}",
+                        stable_hash(&format!("{payer}:{payee}:{amount}:{memo_hash}"))
+                    )
+                    .into(),
+                )))
             }
             "core_agent_receipt_ok" | "core_runtime_agent_receipt_ok" => {
                 expect_arity(name, args, 1)?;
@@ -44,10 +49,9 @@ impl Interpreter<'_> {
             "core_agent_signed_patch_hash" | "core_runtime_agent_signed_patch_hash" => {
                 expect_arity(name, args, 1)?;
                 let patch = self.eval_expr(&args[0], env)?.as_str_value()?;
-                Ok(Some(Value::String(format!(
-                    "patch-hash:blake3:{}",
-                    stable_hash(&patch)
-                ))))
+                Ok(Some(Value::String(
+                    format!("patch-hash:blake3:{}", stable_hash(&patch)).into(),
+                )))
             }
             _ => Ok(None),
         }

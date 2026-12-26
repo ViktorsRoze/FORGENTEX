@@ -41,25 +41,61 @@ happened, newest first.
 | [x] | `&T` and `&mut T` parameters, for structs and every other type: [lending](ownership_model.md#lending) |
 | [ ] | A slice as a struct field is refused, as the charter decided; five examples hold one and need another shape first |
 | [x] | Methods on a struct: any function whose first parameter is the struct, `order.total()` |
-| [ ] | Generic structs |
-| [ ] | Tuples, and enum variants with several values |
-| [ ] | `fgx fmt` keeps comments |
+| [x] | [Generic structs](type_system_v1.md#generic-structs) |
+| [x] | [Tuples](type_system_v1.md#tuples), and enum variants with several values |
+| [x] | `fgx fmt` keeps comments, in either view |
 
 ## Step 4: speed
 
 | | Item |
 |---|---|
-| [ ] | The interpreter finds a variable by its place, not by its name |
+| [x] | The interpreter repeats no work: a call, a read, and a change cost the same whatever the size of the data |
+| [ ] | The interpreter finds a variable by its place, not by its name: what is left of the gap to Python is spread over every step |
 | [ ] | Lists, maps, and text in native builds |
 
 ## Step 5: typed AI calls
 
 | | Item |
 |---|---|
-| [ ] | `ask[T](prompt)`: a checked `T` or an error, with an `ai` effect, a token budget, and recorded replies for tests |
+| [x] | [`ask[T](prompt)`](asking_ai.md): a checked `T` or an error, with an `ai` effect, a token budget, and recorded replies for tests |
+| [x] | `ask_all[T](prompts)`: several at once |
+| [x] | The example program: [examples/real/reviews](../examples/real/reviews) |
 
 ## Progress
 
+- 2026-12-26: `ask[T]` and `ask_all[T]`. The type is spelled out for the AI,
+  its answer is read by the rules of `from_json`, and one that does not fit
+  goes back once with why. Tried with Claude Code, Codex, and Antigravity: all
+  three gave the same right answer to the first try. Writing the example found
+  two faults in the borrow checker, now fixed: a value bound by `case` in a
+  loop could be reported as moved the time before, and one pushed to a list
+  twice was not reported.
+- 2026-12-26: the interpreter. Measured first (`tools/bench/run.py`, eight
+  small programs against CPython), which showed that finding variables by name
+  was not the trouble: every call parsed its function's body again, reading
+  `xs[i].x` or passing a list copied the list, and a map looked at every key.
+  A body is now prepared once; lists, maps, structs, and strings are shared
+  until one is changed; and a map has an index. Reading a struct from a list of
+  2,000 through a function went from 5,900 ms to 14, recursion from 955 to 66,
+  a loop from 902 to 268. All eight are now 3 to 7 times as slow as Python,
+  where they were 12 to 2,900.
+- 2026-12-26: `fgx fmt` writes a line of the human view that would be longer
+  than 100 columns with one entry per line.
+- 2026-12-26: generic structs, tuples, and enum variants that hold several
+  values. A tuple is a struct every program has, so most passes needed nothing
+  new; `let (a, b)`, `for (a, b) in`, and `case Shape::Rect(w, h):` take one
+  apart. New built-ins: `zip` and `entries`. Also fixed: `Some(300)` was
+  accepted for an `Option[i8]`, and in the agent view the lines of an `else`, a
+  `match`, and everything after them were unknown to diagnostics. Native builds
+  refuse tuples and generic structs by name; laying them out is part of step 4.
+- 2026-12-26: `fgx fmt` keeps comments, in either view and across the two
+  (`src/comments.rs`); so do the language server's formatting and the commands
+  that add a section to a file. The agent view writes a struct or enum with one
+  field per line when a field has a comment. Tested by putting a comment above,
+  beside, and after every line of every example. That found three bugs, now
+  fixed: a comment or a blank line inside a trait, an impl, or a capsule's
+  header was a syntax error, and formatting turned a trait method's
+  `self: &Self` into `self: Self`.
 - 2026-12-26: a parameter can be lent its argument, `&Order` or `&mut Order`.
   Methods on a struct turned out to need nothing new: `order.total()` already
   calls `total(order)`, and with lending it no longer takes the order away.

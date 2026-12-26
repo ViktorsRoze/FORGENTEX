@@ -58,7 +58,7 @@ attribute   ::= "@" ident ("(" attr_args? ")")? newline
 attr_args   ::= attr_arg ("," attr_arg)*
 attr_arg    ::= ident | int_literal | string_literal
 
-struct_decl ::= "struct" ident ":" newline indent field+ dedent
+struct_decl ::= "struct" ident ("[" ident ("," ident)* "]")? ":" newline indent field+ dedent
 field       ::= attribute* ident ":" type newline
 
 trait_decl  ::= "trait" ident ":" newline (indent trait_item+ dedent)?
@@ -88,7 +88,7 @@ pipeline_stage ::= "stage" ident newline
 pipeline_edge ::= "edge" ident "->" ident "via" ident newline
 
 enum_decl   ::= "enum" ident ":" newline indent variant+ dedent
-variant     ::= ident ("(" type ")")? newline
+variant     ::= ident ("(" type ("," type)* ")")? newline
 
 test_decl   ::= "xfail"? "test" string_literal ":" newline indent expectation+ dedent
 expectation ::= "expect" expr newline | "expect_diagnostic" ident newline
@@ -212,7 +212,8 @@ stmt        ::= let_stmt
              | asm_block
              | expr_stmt
 
-let_stmt    ::= "let" ident type_annotation? "=" expr newline
+let_stmt    ::= "let" binding type_annotation? "=" expr newline
+binding     ::= ident | "(" ident ("," ident)+ ")"   # a name, or one for each part of a tuple
 type_annotation ::= ":" type
 
 return_stmt ::= "return" expr? newline
@@ -225,13 +226,13 @@ if_stmt     ::= "if" expr ":" newline block
                 ("else" ":" newline block)?
 while_stmt  ::= "while" expr ":" newline block
 for_stmt    ::= "for" ident (":" type)? "in" expr ".." expr ":" newline block
-             | "for" (ident ",")? ident "in" expr ":" newline block
+             | "for" (ident ",")? binding "in" expr ":" newline block
 match_stmt  ::= "match" expr ":" newline indent match_arm+ dedent
 match_arm   ::= "case" pattern ":" newline block
 pattern     ::= "_"
               | int_literal | "-" int_literal | string_literal | bool_literal
-              | ("Some" | "Ok" | "Err") ("(" ident ")")? | "None"
-              | variant_path ("(" ident ")")?
+              | ("Some" | "Ok" | "Err") ("(" binding ")")? | "None"
+              | variant_path ("(" ident ("," ident)* ")")?
 
 assign_stmt ::= place assign_op expr newline
 assign_op   ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="
@@ -309,6 +310,7 @@ type        ::= primitive_type
              | projected_type
              | generic_type
              | array_type
+             | tuple_type
              | slice_type
              | pointer_type
 
@@ -325,6 +327,7 @@ projected_type ::= ident "::" ident "[" type "]"
 generic_type ::= ident "[" type ("," type)* "]"
 fn_binder   ::= ident [":" ident ("+" ident)*]
 array_type  ::= "[" type ";" int_literal "]"
+tuple_type  ::= "(" type ("," type)+ ")"
 slice_type  ::= "&[" type "]" | "&mut" "[" type "]"
 pointer_type ::= "*const" type | "*mut" type
 ```
@@ -550,9 +553,6 @@ is refused, so bind the base with `let` first or write the end.
 
 ## Comments and Annotations
 
-V1 reserves comments and review annotations, but the current AST does not
-preserve them yet.
-
 ```text
 line_comment ::= "#" text newline
 review_annotation ::= "#@" annotation_name annotation_payload? newline
@@ -561,5 +561,10 @@ review_annotation ::= "#@" annotation_name annotation_payload? newline
 A comment starts at a `#` outside a string literal and runs to the end of the
 line; a `#` inside one, `"x#y"` or `f"{n:#>6}"`, is text.
 
-When comment preservation is implemented, annotations attach to the next AST node
-at the same indentation level unless they use an explicit node ID.
+Comments are not part of the program. `fgx fmt` keeps each one with the line of
+code it is about, in either view: above it, beside it, or at the end of a block
+when it is indented deeper than what follows. A comment inside a line that goes
+on over several, such as a long list, moves above it. `--no-comments` leaves
+them out.
+
+Review annotations are reserved.

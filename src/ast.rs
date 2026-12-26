@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -405,8 +406,48 @@ pub struct Attribute {
 pub struct StructDecl {
     pub id: String,
     pub name: String,
+    /// The types it is filled in with where it is used: `struct Pair[A, B]:`
+    /// declares `["A", "B"]`, and `Pair[i64, str]` is one of its types.
+    pub type_params: Vec<String>,
     pub attrs: Vec<Attribute>,
     pub fields: Vec<Field>,
+}
+
+/// The name of a tuple's type and of the call that makes one. A tuple,
+/// `(i64, str)`, is a struct every program has: its fields are `0`, `1`, and
+/// so on, and it is copied when all of them are.
+pub const TUPLE: &str = "(,)";
+
+/// The struct a type names, with its type arguments in place of its
+/// parameters, so that its fields have the types they have in that value.
+/// `find` finds a declaration by name.
+pub fn struct_of<'a>(
+    ty: &Type,
+    find: impl Fn(&str) -> Option<&'a StructDecl>,
+) -> Option<Cow<'a, StructDecl>> {
+    match ty {
+        Type::Named(name) => {
+            let decl = find(name)?;
+            Some(if decl.type_params.is_empty() {
+                Cow::Borrowed(decl)
+            } else {
+                Cow::Owned(decl.with_type_args(&[]))
+            })
+        }
+        Type::Generic { name, args } if name == TUPLE => {
+            let fields = args.iter().enumerate().map(|(index, ty)| Field {
+                name: index.to_string(),
+                ty: ty.clone(),
+                attrs: Vec::new(),
+            });
+            Some(Cow::Owned(StructDecl::new(name.clone(), fields.collect())))
+        }
+        Type::Generic { name, args } => {
+            let decl = find(name).filter(|decl| !decl.type_params.is_empty())?;
+            Some(Cow::Owned(decl.with_type_args(args)))
+        }
+        _ => None,
+    }
 }
 
 impl StructDecl {
@@ -417,6 +458,29 @@ impl StructDecl {
         self.attrs
             .iter()
             .any(|attr| attr.name == "copy" && attr.args.is_empty())
+    }
+
+    /// This struct with types in place of its parameters. One that is not
+    /// given is unknown.
+    pub fn with_type_args(&self, args: &[Type]) -> StructDecl {
+        let mut decl = self.clone();
+        for field in &mut decl.fields {
+            field.ty = field.ty.with_params(&self.type_params, args);
+        }
+        decl.type_params.clear();
+        decl
+    }
+
+    /// The type of one of its values, named by its own parameters.
+    pub fn own_type(&self) -> Type {
+        if self.type_params.is_empty() {
+            Type::Named(self.name.clone())
+        } else {
+            Type::Generic {
+                name: self.name.clone(),
+                args: self.type_params.iter().cloned().map(Type::Named).collect(),
+            }
+        }
     }
 }
 
@@ -1089,7 +1153,90 @@ impl Capsule {
     }
 }
 
+/// The name of a tuple binding, `(a, b)`: what `let (a, b): (i64, str) = f()`,
+/// `for (a, b) in pairs:`, and `case Shape::Rect(a, b):` bind.
+///
+/// Such a binding is one variable for the whole value, named `$a$b`, followed
+/// by a `let` for each part, `let a = $a$b.0`. No program can write that name,
+/// every pass reads the parts as the fields they are, and the formatter prints
+/// the binding as it was written and leaves its parts out.
+pub fn tuple_binding(names: &[&str]) -> String {
+    names.iter().map(|name| format!("${name}")).collect()
+}
+
+/// The names a tuple binding binds, or `None` for a plain name.
+pub fn tuple_names(binding: &str) -> Option<Vec<&str>> {
+    Some(binding.strip_prefix('$')?.split('$').collect())
+}
+
+/// A binding as a program writes it: `(a, b)`, or the plain name it is.
+pub fn spell_binding(binding: &str) -> Cow<'_, str> {
+    match tuple_names(binding) {
+        Some(names) => Cow::Owned(format!("({})", names.join(", "))),
+        None => Cow::Borrowed(binding),
+    }
+}
+
+/// Text for a person, with every tuple binding in it spelled as written.
+pub fn spell_bindings_in(text: &str) -> Cow<'_, str> {
+    if !text.contains('$') {
+        return Cow::Borrowed(text);
+    }
+    let named = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let (before, from) = rest.split_at(at);
+        let end = from.find(|ch| !named(ch)).unwrap_or(from.len());
+        out.push_str(before);
+        // `$int` and the like are types, with one name.
+        match from[1..end].contains('$') {
+            true => out.push_str(&spell_binding(&from[..end])),
+            false => out.push_str(&from[..end]),
+        }
+        rest = &from[end..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// The `let`s that bind a tuple binding's parts; none for a plain name. `_`
+/// binds nothing.
+pub fn tuple_part_lets(binding: &str) -> Vec<Stmt> {
+    tuple_names(binding)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, name)| *name != "_")
+        .map(|(index, name)| Stmt::Let {
+            name: name.to_string(),
+            ty: None,
+            expr: Expr::Field {
+                base: Box::new(Expr::Var(binding.to_string())),
+                field: index.to_string(),
+            },
+        })
+        .collect()
+}
+
+impl Stmt {
+    /// Whether this is a part of the tuple binding before it, which was
+    /// written there and not as a statement of its own.
+    pub fn is_tuple_part(&self) -> bool {
+        matches!(
+            self,
+            Stmt::Let { ty: None, expr: Expr::Field { base, .. }, .. }
+                if matches!(base.as_ref(), Expr::Var(name) if name.starts_with('$'))
+        )
+    }
+}
+
 impl Program {
+    /// The struct a type names, with its type arguments in place.
+    pub fn struct_of(&self, ty: &Type) -> Option<Cow<'_, StructDecl>> {
+        struct_of(ty, |name| self.structs().find(|decl| decl.name == name))
+    }
+
     pub fn empty() -> Self {
         Self {
             items: Vec::new(),
@@ -1110,6 +1257,12 @@ impl Program {
             Item::Struct(decl) => Some(decl),
             _ => None,
         })
+    }
+
+    /// The structs with one layout: all but the generic ones, which have one
+    /// for each way they are filled in.
+    pub fn structs_with_layout(&self) -> impl Iterator<Item = &StructDecl> {
+        self.structs().filter(|decl| decl.type_params.is_empty())
     }
 
     pub fn enums(&self) -> impl Iterator<Item = &EnumDecl> {
@@ -1267,6 +1420,7 @@ impl StructDecl {
         Self {
             id,
             name,
+            type_params: Vec::new(),
             attrs: Vec::new(),
             fields,
         }
@@ -1277,6 +1431,7 @@ impl StructDecl {
         Self {
             id,
             name,
+            type_params: Vec::new(),
             attrs,
             fields,
         }
@@ -1385,6 +1540,20 @@ impl Type {
                 elem: Box::new(Type::parse(inner)),
             };
         }
+        if let Some(inner) = compact
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            let args = split_type_args(inner)
+                .into_iter()
+                .map(Type::parse)
+                .collect::<Vec<_>>();
+            // `(T)` is `T`; a tuple has two parts or more.
+            return match <[Type; 1]>::try_from(args) {
+                Ok([only]) => only,
+                Err(args) => Type::tuple(args),
+            };
+        }
         if let Some(generic) = parse_generic_type(&compact) {
             return generic;
         }
@@ -1392,6 +1561,54 @@ impl Type {
             Type::Primitive(compact)
         } else {
             Type::Named(compact)
+        }
+    }
+
+    /// The type of a tuple of these types.
+    pub fn tuple(args: Vec<Type>) -> Self {
+        Type::Generic {
+            name: TUPLE.to_string(),
+            args,
+        }
+    }
+
+    /// The types of a tuple's parts, if this is a tuple.
+    pub fn tuple_parts(&self) -> Option<&[Type]> {
+        match self {
+            Type::Generic { name, args } if name == TUPLE => Some(args),
+            _ => None,
+        }
+    }
+
+    /// This type with `args` in place of `params`. A parameter that is not
+    /// given is unknown.
+    pub fn with_params(&self, params: &[String], args: &[Type]) -> Type {
+        let inside = |ty: &Type| Box::new(ty.with_params(params, args));
+        match self {
+            Type::Named(name) => match params.iter().position(|param| param == name) {
+                Some(index) => args.get(index).cloned().unwrap_or(Type::Unknown),
+                None => self.clone(),
+            },
+            Type::Generic { name, args: own } => Type::Generic {
+                name: name.clone(),
+                args: own
+                    .iter()
+                    .map(|arg| arg.with_params(params, args))
+                    .collect(),
+            },
+            Type::Array { elem, len } => Type::Array {
+                elem: inside(elem),
+                len: *len,
+            },
+            Type::Slice { mutable, elem } => Type::Slice {
+                mutable: *mutable,
+                elem: inside(elem),
+            },
+            Type::Pointer { mutable, elem } => Type::Pointer {
+                mutable: *mutable,
+                elem: inside(elem),
+            },
+            Type::Bool | Type::Primitive(_) | Type::Void | Type::Unknown => self.clone(),
         }
     }
 
@@ -1405,6 +1622,9 @@ impl Type {
                     .map(Type::to_human)
                     .collect::<Vec<_>>()
                     .join(", ");
+                if name == TUPLE {
+                    return format!("({args})");
+                }
                 format!("{name}[{args}]")
             }
             Type::Array { elem, len } => format!("[{}; {len}]", elem.to_human()),
@@ -1443,6 +1663,9 @@ impl Type {
                     .map(Type::to_agent)
                     .collect::<Vec<_>>()
                     .join(",");
+                if name == TUPLE {
+                    return format!("({args})");
+                }
                 format!("{name}[{args}]")
             }
             Type::Array { elem, len } => format!("[{};{len}]", elem.to_agent()),
@@ -2634,6 +2857,12 @@ fn struct_to_canonical_json(out: &mut String, decl: &StructDecl, indent: usize) 
     push_prop(out, indent + 1, "kind", &quoted("struct"), true);
     push_prop(out, indent + 1, "id", &quoted(&decl.id), true);
     push_prop(out, indent + 1, "name", &quoted(&decl.name), true);
+    // Only for a generic struct, so every other keeps its canonical form.
+    if !decl.type_params.is_empty() {
+        let params = decl.type_params.iter().map(|param| quoted(param));
+        let params = params.collect::<Vec<_>>().join(", ");
+        push_prop(out, indent + 1, "type_params", &format!("[{params}]"), true);
+    }
     push_array_block_start(out, indent + 1, "fields");
     for (idx, field) in decl.fields.iter().enumerate() {
         if idx > 0 {
@@ -2830,6 +3059,8 @@ fn param_to_canonical_json(
 /// when it carries a payload (the agent type rendering).
 pub fn variant_repr(variant: &EnumVariant) -> String {
     match &variant.payload {
+        // A tuple is held as several values, `Rect(i64,i64)`.
+        Some(ty) if ty.tuple_parts().is_some() => format!("{}{}", variant.name, ty.to_agent()),
         Some(ty) => format!("{}({})", variant.name, ty.to_agent()),
         None => variant.name.clone(),
     }
@@ -2842,7 +3073,13 @@ pub fn pattern_to_string(pattern: &Pattern) -> String {
         Pattern::Variant {
             path,
             binding: Some(name),
-        } => format!("{path}({name})"),
+        } if path.contains("::") && name.starts_with('$') => {
+            format!("{path}{}", spell_binding(name))
+        }
+        Pattern::Variant {
+            path,
+            binding: Some(name),
+        } => format!("{path}({})", spell_binding(name)),
         Pattern::Variant {
             path,
             binding: None,

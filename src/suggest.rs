@@ -87,11 +87,6 @@ const FOREIGN: &[(&str, &str, &str)] = &[
         "list",
         "`for x in list:`, which walks the list itself",
     ),
-    (
-        "zip",
-        "list",
-        "`for i, x in list:`, reading the other list at `i`",
-    ),
     // Text.
     ("strip", "text", "`trim`"),
     ("lstrip", "text", "`trim_start`"),
@@ -131,11 +126,6 @@ const FOREIGN: &[(&str, &str, &str)] = &[
     ("delete", "map", "`remove`"),
     (
         "items",
-        "map",
-        "`for key, value in map:`, which walks the map itself",
-    ),
-    (
-        "entries",
         "map",
         "`for key, value in map:`, which walks the map itself",
     ),

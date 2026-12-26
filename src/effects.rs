@@ -124,6 +124,7 @@ pub fn is_known_effect(effect: &str) -> bool {
             | "network.http"
             | "network.websocket"
             | "process.run"
+            | "ai"
             | "serialize"
             | "stream"
             | "crypto.sign"
@@ -393,6 +394,11 @@ fn collect_expr_effects(
             } else {
                 name.clone()
             };
+            // `ask[Invoice](...)` is `ask`, whatever it is told to make.
+            let resolved = match crate::builtins::typed_call(&resolved) {
+                Some((base, _)) => base.to_string(),
+                None => resolved,
+            };
             for effect in builtin_effects(&resolved) {
                 effects.insert(effect.to_string());
             }
@@ -509,7 +515,17 @@ fn owns_heap(
 ) -> bool {
     match ty {
         Type::Generic { name, .. } if name == "Vec" || name == "Map" => true,
-        Type::Generic { args, .. } => args.iter().any(|arg| owns_heap(arg, structs, visiting)),
+        Type::Generic { name, args } => {
+            let fields = structs
+                .get(name)
+                .filter(|_| visiting.insert(name.clone()))
+                .is_some_and(|decl| {
+                    decl.fields
+                        .iter()
+                        .any(|field| owns_heap(&field.ty, structs, visiting))
+                });
+            fields || args.iter().any(|arg| owns_heap(arg, structs, visiting))
+        }
         Type::Array { elem, .. } => owns_heap(elem, structs, visiting),
         Type::Named(name) => match structs.get(name) {
             Some(decl) if visiting.insert(name.clone()) => decl
@@ -594,8 +610,22 @@ fn expr_type(
                 check_intrinsic_call(name, &arg_types, "@effects").0
             } else if let Some((_, ret, _)) = env.get(name).and_then(Type::function_parts) {
                 ret.clone()
-            } else if structs.contains_key(name) {
-                Type::Named(name.clone())
+            } else if name == crate::ast::TUPLE {
+                Type::tuple(
+                    args.iter()
+                        .map(|arg| expr_type(arg, env, functions, structs))
+                        .collect(),
+                )
+            } else if let Some(decl) = structs.get(name) {
+                // What a generic one is filled in with is not needed here; a
+                // field of an unknown type is assumed to allocate.
+                match decl.type_params.len() {
+                    0 => Type::Named(name.clone()),
+                    count => Type::Generic {
+                        name: name.clone(),
+                        args: vec![Type::Unknown; count],
+                    },
+                }
             } else {
                 // A method call that reaches a built-in for its receiver's
                 // type returns what that built-in returns, so the next call
@@ -622,18 +652,12 @@ fn expr_type(
             if field == "len" && matches!(base_ty, Type::Slice { .. } | Type::Array { .. }) {
                 return Type::Primitive("usize".to_string());
             }
-            match base_ty {
-                Type::Named(name) => structs
-                    .get(&name)
-                    .and_then(|decl| {
-                        decl.fields
-                            .iter()
-                            .find(|candidate| candidate.name == *field)
-                    })
-                    .map(|field| field.ty.clone())
-                    .unwrap_or(Type::Unknown),
-                _ => Type::Unknown,
-            }
+            crate::ast::struct_of(&base_ty, |name| structs.get(name).copied())
+                .and_then(|decl| {
+                    let field = decl.fields.iter().find(|known| known.name == *field)?;
+                    Some(field.ty.clone())
+                })
+                .unwrap_or(Type::Unknown)
         }
         Expr::Index { base, .. } => expr_type(base, env, functions, structs)
             .element_type()

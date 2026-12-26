@@ -198,3 +198,5 @@ matches
 match
 groups
 replace
+zip
+entries

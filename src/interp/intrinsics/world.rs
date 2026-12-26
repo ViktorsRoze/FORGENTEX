@@ -30,12 +30,13 @@ fn compiled(pattern: &str) -> Result<std::rc::Rc<Regex>, String> {
 
 fn piece(text: &str, spans: &Spans, group: usize) -> Value {
     let found = spans[group].map_or("", |(start, end)| &text[start..end]);
-    Value::String(found.to_string())
+    Value::String(found.to_string().into())
 }
 
 fn texts(value: Value, name: &str) -> Result<Vec<String>, String> {
+    let text = |item: &Value| item.as_str_value().map(String::from);
     match value {
-        Value::Array(items) => items.iter().map(Value::as_str_value).collect(),
+        Value::Array(items) => items.iter().map(text).collect(),
         _ => Err(trap("type_error", format!("{name} needs a list of text"))),
     }
 }
@@ -45,11 +46,19 @@ impl Interpreter<'_> {
         &self,
         name: &str,
         args: &[Expr],
-        env: &mut HashMap<String, Value>,
+        env: &mut Env,
     ) -> Result<Option<Value>, String> {
         if let Some((base, ty)) = crate::builtins::typed_call(name) {
             expect_arity(base, args, 1)?;
-            let text = self.eval_expr(&args[0], env)?.as_str_value()?;
+            let given = self.eval_expr(&args[0], env)?;
+            if base == "ask_all" {
+                let answers = self.ask(&ty, &texts(given, base)?)?;
+                return Ok(Some(Value::Array(answers.into())));
+            }
+            let text = given.as_str_value()?;
+            if base == "ask" {
+                return Ok(self.ask(&ty, &[text.to_string()])?.pop());
+            }
             return Ok(Some(self.read_typed_json(&text, &ty)));
         }
         let arity = match name {
@@ -75,7 +84,7 @@ impl Interpreter<'_> {
                 let path = next().as_str_value()?;
                 world_result(self.require_io()?.read_whole(&path)?.and_then(|bytes| {
                     String::from_utf8(bytes)
-                        .map(Value::String)
+                        .map(|text| Value::String(text.into()))
                         .map_err(|_| format!("{path}: not UTF-8 text"))
                 }))
             }
@@ -104,9 +113,14 @@ impl Interpreter<'_> {
             }
             "list_dir" => {
                 let names = self.require_io()?.names_in(&next().as_str_value()?)?;
-                world_result(
-                    names.map(|names| Value::Array(names.into_iter().map(Value::String).collect())),
-                )
+                world_result(names.map(|names| {
+                    Value::Array(
+                        names
+                            .into_iter()
+                            .map(|text| Value::String(text.into()))
+                            .collect(),
+                    )
+                }))
             }
             "file_exists" | "dir_exists" => {
                 let path = next().as_str_value()?;
@@ -129,24 +143,37 @@ impl Interpreter<'_> {
                 };
                 let headers = headers
                     .iter()
-                    .map(|(name, value)| Ok((name.as_str_value()?, value.as_str_value()?)))
+                    .map(|(name, value)| {
+                        let (name, value) = (name.as_str_value()?, value.as_str_value()?);
+                        Ok((name.to_string(), value.to_string()))
+                    })
                     .collect::<Result<Vec<_>, String>>()?;
                 let body = next().as_str_value()?;
                 let parts = self
                     .require_net()?
                     .http_exchange(&method, &url, &headers, &body)?;
-                world_result(
-                    parts.map(|parts| Value::Array(parts.into_iter().map(Value::String).collect())),
-                )
+                world_result(parts.map(|parts| {
+                    Value::Array(
+                        parts
+                            .into_iter()
+                            .map(|text| Value::String(text.into()))
+                            .collect(),
+                    )
+                }))
             }
             "program_exchange" => {
                 let program = next().as_str_value()?;
                 let arguments = texts(next(), name)?;
                 let input = next().as_str_value()?;
                 let parts = self.host.program_exchange(&program, &arguments, &input)?;
-                world_result(
-                    parts.map(|parts| Value::Array(parts.into_iter().map(Value::String).collect())),
-                )
+                world_result(parts.map(|parts| {
+                    Value::Array(
+                        parts
+                            .into_iter()
+                            .map(|text| Value::String(text.into()))
+                            .collect(),
+                    )
+                }))
             }
 
             // ---- dates
@@ -154,7 +181,8 @@ impl Interpreter<'_> {
                 let (ms, layout) = (next().as_i64()?, next().as_str_value()?);
                 Value::String(
                     crate::datetime::format(ms, &layout)
-                        .map_err(|error| trap("invalid_layout", error))?,
+                        .map_err(|error| trap("invalid_layout", error))?
+                        .into(),
                 )
             }
             "time_parse" => {
@@ -198,14 +226,15 @@ impl Interpreter<'_> {
             }
             "str_match_replace" => {
                 let (text, regex) = (next().as_str_value()?, compiled(&next().as_str_value()?)?);
-                Value::String(regex.replace(&text, &next().as_str_value()?))
+                Value::String(regex.replace(&text, &next().as_str_value()?).into())
             }
 
             // ---- JSON
             _ => {
                 let (text, path) = (next().as_str_value()?, next().as_str_value()?);
-                decode::json_get(&text, &path)
-                    .map_or_else(option_none, |found| option_some(Value::String(found)))
+                decode::json_get(&text, &path).map_or_else(option_none, |found| {
+                    option_some(Value::String(found.into()))
+                })
             }
         }))
     }

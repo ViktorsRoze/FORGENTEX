@@ -11,6 +11,7 @@ use crate::backend::{
 use crate::borrow::analyze_borrows;
 use crate::borrow_conformance::{run_borrow_conformance, run_borrow_conformance_with_campaign};
 use crate::cfg::{back_edges, build_cfg, cfg_to_json, loop_carried_live};
+use crate::comments::Syntax;
 use crate::diag::{diagnostics_to_json, diagnostics_to_lines};
 use crate::diagnostic_catalog::{
     build_fix_plan, diagnostic_catalog_json, diagnostic_catalog_text, explain_json, explain_text,
@@ -107,7 +108,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "build" => cmd_build(&args[2..]),
         "new" => cmd_new(&args[2..]),
         "lock" => cmd_lock(&args[2..]),
-        "test" => cmd_test(&args[2..]),
+        "test" => asking(cmd_test, &args[2..]),
         "publish" => cmd_publish(&args[2..]),
         "audit" => cmd_audit(&args[2..]),
         "verify" => cmd_verify(&args[2..]),
@@ -115,8 +116,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         "fs" => cmd_fs(&args[2..]),
         "effects" => cmd_effects(&args[2..]),
         "patch" => cmd_patch(&args[2..]),
-        "run" => cmd_run(&args[2..]),
-        "notebook" => cmd_notebook(&args[2..]),
+        "run" => asking(cmd_run, &args[2..]),
+        "notebook" => asking(cmd_notebook, &args[2..]),
         "debug" => cmd_debug(&args[2..]),
         "dap" => cmd_dap(&args[2..]),
         "optimize" => cmd_optimize(&args[2..]),
@@ -313,30 +314,21 @@ fn cmd_parse(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `fgx fmt <file> [--to fgx|fgai] [--explicit | --elide <kinds>]`: the file
-/// in its canonical layout. A file is written in the style it declares;
+/// `fgx fmt <file> [--to fgx|fgai] [--explicit | --elide <kinds>]
+/// [--no-comments]`: the file in its canonical layout, with its comments in
+/// either syntax (see `comments.rs`). A file is written in the style it declares;
 /// `--explicit` writes everything an elision leaves out and drops the
 /// declaration, and `--elide let_types` declares elisions and leaves out what
 /// they cover. See `elide.rs`.
 fn cmd_fmt(args: &[String]) -> Result<(), String> {
     let file = required_arg(args, 0, "fmt <file> --to fgx|fgai")?;
     let to = option_value(args, "--to").unwrap_or("fgx");
+    let to = match to {
+        "fgx" => Syntax::Human,
+        "fgai" => Syntax::Agent,
+        other => return Err(format!("unknown format target '{other}'")),
+    };
     let mut program = read_program(file)?;
-    // The formatter writes the program, and comments are not part of it yet,
-    // so a file's comments would be lost. An editor that replaces the file
-    // with this output passes `--keep-comments` and is refused instead.
-    if args.iter().any(|arg| arg == "--keep-comments") {
-        let source =
-            fs::read_to_string(file).map_err(|err| format!("failed to read {file}: {err}"))?;
-        let comments = crate::lexer::lex(file, &source).comments;
-        if let Some(first) = comments.first() {
-            return Err(format!(
-                "not formatted: fgx fmt does not keep comments yet, and this file has {} (the first on line {}); formatting would delete them",
-                comments.len(),
-                first.span.start_line
-            ));
-        }
-    }
     let explicit = args.iter().any(|arg| arg == "--explicit");
     let elide = option_value(args, "--elide");
     if explicit && elide.is_some() {
@@ -352,11 +344,21 @@ fn cmd_fmt(args: &[String]) -> Result<(), String> {
             program.elide.declare(kind.trim())?;
         }
     }
-    match to {
-        "fgx" => print!("{}", format_human(&program)),
-        "fgai" => print!("{}", format_agent(&program)),
-        other => return Err(format!("unknown format target '{other}'")),
+    // `--keep-comments` is what fmt does; editors made before it did pass it.
+    if args.iter().any(|arg| arg == "--no-comments") {
+        print!(
+            "{}",
+            match to {
+                Syntax::Human => format_human(&program),
+                Syntax::Agent => format_agent(&program),
+            }
+        );
+        return Ok(());
     }
+    let source = fs::read_to_string(file).map_err(|err| format!("failed to read {file}: {err}"))?;
+    let text = crate::comments::render(&source, Syntax::of(file), &program, to)
+        .map_err(|err| format!("{err}; `--no-comments` leaves them out"))?;
+    print!("{text}");
     Ok(())
 }
 
@@ -1158,11 +1160,9 @@ fn item_hash(item: &crate::ast::Item) -> String {
 /// Write a project back to the file it came from, in the syntax it was written
 /// in. A `.fgai` project stays dense; a `.fgx` project stays readable.
 fn write_project(file: &str, program: &crate::ast::Program) -> Result<(), String> {
-    let rendered = if file.ends_with(".fgai") {
-        crate::format::format_agent(program)
-    } else {
-        crate::format::format_human(program)
-    };
+    let source = std::fs::read_to_string(file).unwrap_or_default();
+    let syntax = Syntax::of(file);
+    let rendered = crate::comments::render(&source, syntax, program, syntax)?;
     // Parse what will be written before replacing the file: a project that
     // cannot be read back is worse than a failed add.
     let reparsed = if file.ends_with(".fgai") {
@@ -2940,6 +2940,9 @@ fn live_grants(args: &[String]) -> Result<Option<crate::interp::LiveGrants>, Str
     for item in allowed {
         match item.split_once(':') {
             _ if item == "capsules" => grants.capsules = true,
+            // Who is asked is `start_ai`'s to read.
+            Some(("ai", _)) => {}
+            _ if item == "ai" => {}
             _ if item == "fs.read" || item == "fs.write" => grants.fs.push(item),
             Some(("fs.read" | "fs.write", folder)) if !folder.is_empty() => grants.fs.push(item),
             Some(("net", host)) if !host.is_empty() => {
@@ -2949,12 +2952,75 @@ fn live_grants(args: &[String]) -> Result<Option<crate::interp::LiveGrants>, Str
             Some(("run", program)) if !program.is_empty() => grants.run.push(program.to_string()),
             _ => {
                 return Err(format!(
-                    "--allow does not know '{item}'; it takes fs.read, fs.write, fs.read:FOLDER, fs.write:FOLDER, net:HOST, env:NAME, run:PROGRAM, and capsules"
+                    "--allow does not know '{item}'; it takes fs.read, fs.write, fs.read:FOLDER, fs.write:FOLDER, net:HOST, env:NAME, run:PROGRAM, ai:NAME, and capsules"
                 ))
             }
         }
     }
     Ok(Some(grants))
+}
+
+/// What this run may ask an AI: `--allow ai:claude/opus` says who, or
+/// `--ai-program "ollama run llama3"` which program; `--ai-budget` how many
+/// tokens; `--ai-replies` the file whose answers are given again.
+fn start_ai(args: &[String]) -> Result<(), String> {
+    let named = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--allow")
+        .flat_map(|pair| pair[1].split(',').map(str::trim))
+        .filter(|item| *item == "ai" || item.starts_with("ai:"))
+        .collect::<Vec<_>>();
+    let program = option_value(args, "--ai-program");
+    let agent = match (named.as_slice(), program) {
+        ([], None) => None,
+        ([] | ["ai"], Some(command)) => Some(crate::ai::Agent::program(command)?),
+        ([one], None) => {
+            let name = one
+                .strip_prefix("ai")
+                .unwrap_or(one)
+                .trim_start_matches(':');
+            Some(crate::ai::Agent::named(name)?)
+        }
+        _ => {
+            return Err(
+                "a run asks one AI: name it once, with `--allow ai:NAME` or `--ai-program`"
+                    .to_string(),
+            )
+        }
+    };
+    let budget = option_value(args, "--ai-budget")
+        .map(|budget| {
+            budget
+                .replace('_', "")
+                .parse::<u64>()
+                .map_err(|_| format!("--ai-budget takes a number of tokens, not '{budget}'"))
+        })
+        .transpose()?;
+    let replies = option_value(args, "--ai-replies").map(Path::new);
+    if agent.is_some() || replies.is_some() {
+        crate::ai::start_session(crate::ai::Session::new(agent, budget, replies)?);
+    }
+    Ok(())
+}
+
+/// Run a command that may ask an AI, and say afterwards what it asked.
+fn asking(command: fn(&[String]) -> Result<(), String>, args: &[String]) -> Result<(), String> {
+    // What follows `--` is the program's.
+    let own = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    start_ai(&args[..own])?;
+    let done = command(args);
+    report_ai();
+    done
+}
+
+/// After a run, say on standard error what it asked and what that took.
+fn report_ai() {
+    if let Some(said) = crate::ai::session().and_then(crate::ai::Session::summary) {
+        eprintln!("{said}");
+    }
 }
 
 /// `fgx notebook run <file> [--json] [--through <cell-id>]`: run a file's
@@ -3191,6 +3257,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if program.find_function("main").is_some() {
         let status = crate::interp::run_main(&program, &ir, program_args, live)?;
         if status != 0 {
+            report_ai();
             std::process::exit(status);
         }
         return Ok(());
@@ -3711,7 +3778,7 @@ Commands:\n\
   fgx diagnose <file> --json\n\
   fgx diagnostics list [--json]\n\
   fgx explain <diagnostic-code> [--json]\n\
-  fgx fmt <file> --to fgx|fgai [--explicit | --elide let_types]\n\
+  fgx fmt <file> --to fgx|fgai [--explicit | --elide let_types] [--no-comments]\n\
   fgx read <file> [--session <state>] [--fresh]\n\
   fgx builtins [<filter>] [--json]\n\
   fgx roundtrip <file> --to fgx|fgai\n\
@@ -3781,7 +3848,7 @@ Commands:\n\
   fgx fs extract <file> --out <dir> [--json]\n\
   fgx effects <file> --json\n\
   fgx patch <source> <patch> --review|--check-only|--emit-review-json [--codebook <file>] [--project <path>]\n\
-  fgx run <file> [--allow fs.read,fs.write:dir,net:host,env:NAME,run:program] [--live ...] [--seed N] [-- <argument>...]\n\
+  fgx run <file> [--allow fs.read,fs.write:dir,net:host,env:NAME,run:program,ai:claude/opus] [--ai-replies <file>] [--ai-budget <tokens>] [--ai-program <command>] [--live ...] [--seed N] [-- <argument>...]\n\
   fgx run <file> --entry <function> [--json-input <file>] [--backend interp] [--seed N]\n\
   fgx notebook run <file> [--json] [--through <cell-id>]\n\
   fgx notebook render <file> [--out <file>] [--fragment]\n\

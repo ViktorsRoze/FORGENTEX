@@ -402,7 +402,7 @@ fn live_zig_capsule_reads_and_copies_back_scalar_slices() {
         return;
     }
     let read_program = parse_human(SUM_I16_ZIG_LIVE).unwrap();
-    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)]);
+    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)].into());
     let (value, calls, error) =
         run_entry_with_capsules(&read_program, "sum_with_zig", vec![samples]);
     assert!(error.is_none(), "unexpected: {error:?}");
@@ -410,7 +410,7 @@ fn live_zig_capsule_reads_and_copies_back_scalar_slices() {
     assert_eq!(calls[0].language, "zig");
 
     let mutate_program = parse_human(GAIN_I16_ZIG_LIVE).unwrap();
-    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)]);
+    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)].into());
     let (value, calls, error) =
         run_entry_with_capsules(&mutate_program, "boost_zig_then_first", vec![samples]);
     assert!(error.is_none(), "unexpected: {error:?}");
@@ -463,7 +463,7 @@ fn live_rust_capsule_reads_a_scalar_slice() {
         return;
     }
     let program = parse_human(SUM_I16_RUST_LIVE).unwrap();
-    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)]);
+    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)].into());
     let (value, calls, error) = run_entry_with_capsules(&program, "sum_with_rust", vec![samples]);
     assert!(error.is_none(), "unexpected: {error:?}");
     assert_eq!(value, Some(Value::Int(4500)));
@@ -478,7 +478,7 @@ fn live_rust_capsule_copies_back_a_mutable_scalar_slice() {
         return;
     }
     let program = parse_human(GAIN_I16_RUST_LIVE).unwrap();
-    let samples = Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(-30)]);
+    let samples = Value::Array(vec![Value::Int(10), Value::Int(20), Value::Int(-30)].into());
     let (value, calls, error) =
         run_entry_with_capsules(&program, "boost_rust_then_first", vec![samples]);
     assert!(error.is_none(), "unexpected: {error:?}");
@@ -519,12 +519,9 @@ fn live_c_rust_and_zig_owned_outputs_return_arrays_and_receipt_lengths() {
         assert!(error.is_none(), "unexpected: {error:?}");
         assert_eq!(
             value,
-            Some(Value::Array(vec![
-                Value::Int(1),
-                Value::Int(2),
-                Value::Int(3),
-                Value::Int(4),
-            ]))
+            Some(Value::Array(
+                vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4),].into()
+            ))
         );
         assert_eq!(calls[0].language, language);
         assert_eq!(
@@ -573,12 +570,15 @@ fn live_c_rust_and_zig_owned_i16_outputs_return_typed_arrays() {
         assert!(error.is_none(), "unexpected: {error:?}");
         assert_eq!(
             value,
-            Some(Value::Array(vec![
-                Value::Int(-200),
-                Value::Int(-100),
-                Value::Int(0),
-                Value::Int(100),
-            ]))
+            Some(Value::Array(
+                vec![
+                    Value::Int(-200),
+                    Value::Int(-100),
+                    Value::Int(0),
+                    Value::Int(100),
+                ]
+                .into()
+            ))
         );
         assert_eq!(
             calls[0]
@@ -622,12 +622,15 @@ fn live_c_rust_and_zig_owned_i32_outputs_return_typed_arrays() {
         assert!(error.is_none(), "unexpected: {error:?}");
         assert_eq!(
             value,
-            Some(Value::Array(vec![
-                Value::Int(-200000),
-                Value::Int(-100000),
-                Value::Int(0),
-                Value::Int(100000),
-            ]))
+            Some(Value::Array(
+                vec![
+                    Value::Int(-200000),
+                    Value::Int(-100000),
+                    Value::Int(0),
+                    Value::Int(100000),
+                ]
+                .into()
+            ))
         );
         assert_eq!(
             calls[0]
@@ -662,12 +665,15 @@ fn live_c_rust_and_zig_owned_u64_outputs_preserve_the_full_range() {
             crate::native_build::detect_zig_toolchain().is_some(),
         ),
     ];
-    let expected = Some(Value::Array(vec![
-        Value::Int(3_000_000_000),
-        Value::Int(5_000_000_000),
-        Value::Int(7_000_000_000),
-        Value::UInt(u64::MAX),
-    ]));
+    let expected = Some(Value::Array(
+        vec![
+            Value::Int(3_000_000_000),
+            Value::Int(5_000_000_000),
+            Value::Int(7_000_000_000),
+            Value::UInt(u64::MAX),
+        ]
+        .into(),
+    ));
     for (source, entry, available) in cases {
         if !available {
             continue;
@@ -776,7 +782,7 @@ fn live_record_slice_inputs_are_borrowed_copies_across_all_native_languages() {
     ];
     let record = |id, delta, score| {
         Value::Struct(
-            "InputRecord".to_string(),
+            "InputRecord".to_string().into(),
             [
                 ("id".to_string(), Value::UInt(id)),
                 ("delta".to_string(), Value::Int(delta)),
@@ -791,7 +797,7 @@ fn live_record_slice_inputs_are_borrowed_copies_across_all_native_languages() {
             continue;
         }
         let program = parse_human(source).unwrap();
-        let records = Value::Array(vec![record(7, -3, 1.25), record(u64::MAX, 9, -2.5)]);
+        let records = Value::Array(vec![record(7, -3, 1.25), record(u64::MAX, 9, -2.5)].into());
         let (value, calls, error) = run_entry_with_capsules(&program, entry, vec![records]);
         assert!(error.is_none(), "{entry}: {error:?}");
         assert_eq!(value, Some(Value::UInt(u64::MAX)), "{entry}");
@@ -832,7 +838,7 @@ fn live_mutable_record_slices_copy_back_across_all_native_languages() {
     ];
     let record = |id, delta, score| {
         Value::Struct(
-            "MutableRecord".to_string(),
+            "MutableRecord".to_string().into(),
             [
                 ("id".to_string(), Value::UInt(id)),
                 ("delta".to_string(), Value::Int(delta)),
@@ -848,7 +854,7 @@ fn live_mutable_record_slices_copy_back_across_all_native_languages() {
         }
         let program = parse_human(source).unwrap();
         assert!(crate::typecheck::check(&program).is_empty(), "{entry}");
-        let records = Value::Array(vec![record(7, 3, 1.25), record(9, -4, -2.5)]);
+        let records = Value::Array(vec![record(7, 3, 1.25), record(9, -4, -2.5)].into());
         let (value, calls, error) = run_entry_with_capsules(&program, entry, vec![records]);
         assert!(error.is_none(), "{entry}: {error:?}");
         assert_eq!(value, Some(Value::UInt(u64::MAX)), "{entry}");
@@ -950,12 +956,15 @@ fn live_c_rust_and_zig_owned_isize_outputs_return_pointer_width_arrays() {
             crate::native_build::detect_zig_toolchain().is_some(),
         ),
     ];
-    let expected = Some(Value::Array(vec![
-        Value::Int(-5_000_000_000),
-        Value::Int(0),
-        Value::Int(5_000_000_000),
-        Value::Int(10_000_000_000),
-    ]));
+    let expected = Some(Value::Array(
+        vec![
+            Value::Int(-5_000_000_000),
+            Value::Int(0),
+            Value::Int(5_000_000_000),
+            Value::Int(10_000_000_000),
+        ]
+        .into(),
+    ));
     for (source, entry, available) in cases {
         if !available {
             continue;
@@ -1007,12 +1016,15 @@ fn live_c_cpp_rust_and_zig_owned_usize_outputs_preserve_the_host_range() {
     } else {
         Value::Int(usize::MAX as i64)
     };
-    let expected = Some(Value::Array(vec![
-        Value::Int(0),
-        Value::Int(3_000_000_000),
-        Value::Int(6_000_000_000),
-        host_max,
-    ]));
+    let expected = Some(Value::Array(
+        vec![
+            Value::Int(0),
+            Value::Int(3_000_000_000),
+            Value::Int(6_000_000_000),
+            host_max,
+        ]
+        .into(),
+    ));
     for (source, entry, available) in cases {
         if !available {
             continue;
@@ -1037,12 +1049,15 @@ fn live_c_cpp_rust_and_zig_owned_usize_outputs_preserve_the_host_range() {
 
 #[test]
 fn live_c_rust_and_zig_owned_float_outputs_return_typed_arrays() {
-    let f32_expected = Some(Value::Array(vec![
-        Value::Float(f64::from(0.1_f32)),
-        Value::Float(-1.5),
-        Value::Float(1.25),
-        Value::Float(3.5),
-    ]));
+    let f32_expected = Some(Value::Array(
+        vec![
+            Value::Float(f64::from(0.1_f32)),
+            Value::Float(-1.5),
+            Value::Float(1.25),
+            Value::Float(3.5),
+        ]
+        .into(),
+    ));
     let f32_cases = [
         (
             OWNED_F32_C_LIVE,
@@ -1077,12 +1092,15 @@ fn live_c_rust_and_zig_owned_float_outputs_return_typed_arrays() {
         );
     }
 
-    let f64_expected = Some(Value::Array(vec![
-        Value::Float(1.0000000000000002),
-        Value::Float(-2.5),
-        Value::Float(0.0),
-        Value::Float(std::f64::consts::PI),
-    ]));
+    let f64_expected = Some(Value::Array(
+        vec![
+            Value::Float(1.0000000000000002),
+            Value::Float(-2.5),
+            Value::Float(0.0),
+            Value::Float(std::f64::consts::PI),
+        ]
+        .into(),
+    ));
     let f64_cases = [
         (
             OWNED_F64_C_LIVE,
@@ -1149,7 +1167,10 @@ fn live_c_cpp_rust_and_zig_owned_strings_return_validated_language_values() {
         let program = parse_human(source).unwrap();
         let (value, calls, error) = run_entry_with_capsules(&program, entry, Vec::new());
         assert!(error.is_none(), "unexpected: {error:?}");
-        assert_eq!(value, Some(Value::String("Forgentex,\n✓".to_string())));
+        assert_eq!(
+            value,
+            Some(Value::String("Forgentex,\n✓".to_string().into()))
+        );
         assert_eq!(
             calls[0]
                 .native
@@ -1197,7 +1218,7 @@ fn live_c_cpp_rust_and_zig_mutable_strings_copy_back_atomically() {
         let (value, calls, error) = run_entry_with_capsules(
             &program,
             entry,
-            vec![Value::String("forgentex,✓".to_string())],
+            vec![Value::String("forgentex,✓".to_string().into())],
         );
         assert!(error.is_none(), "{entry}: {error:?}");
         assert_eq!(value, Some(Value::Int(0)), "{entry}");
@@ -1252,8 +1273,11 @@ fn live_c_cpp_rust_and_zig_resizable_strings_commit_validated_growth() {
         let input = &program.capsules().next().unwrap().inputs[0].ty;
         assert_eq!(input.to_human(), "&mut String");
         assert_eq!(input.to_agent(), "&mutString");
-        let (value, calls, error) =
-            run_entry_with_capsules(&program, entry, vec![Value::String("hi".to_string())]);
+        let (value, calls, error) = run_entry_with_capsules(
+            &program,
+            entry,
+            vec![Value::String("hi".to_string().into())],
+        );
         assert!(error.is_none(), "{entry}: {error:?}");
         assert_eq!(value, Some(Value::Int(4)), "{entry}");
         assert_eq!(calls.len(), 2, "{entry}");
@@ -1282,8 +1306,8 @@ fn live_mixed_mutable_inputs_commit_as_one_transaction() {
         &program,
         "revise_twice_from_c",
         vec![
-            Value::String("forgentex".to_string()),
-            Value::Array(vec![Value::Int(1), Value::Int(9)]),
+            Value::String("forgentex".to_string().into()),
+            Value::Array(vec![Value::Int(1), Value::Int(9)].into()),
         ],
     );
     assert!(error.is_none(), "{error:?}");
@@ -1305,11 +1329,14 @@ fn malformed_later_mutation_cannot_partially_commit_an_earlier_value() {
         crate::ast::Expr::Var("text".to_string()),
         crate::ast::Expr::Var("samples".to_string()),
     ];
-    let mut env = std::collections::HashMap::from([
-        ("text".to_string(), Value::String("before".to_string())),
+    let mut env = crate::interp::Env::from([
+        (
+            "text".to_string(),
+            Value::String("before".to_string().into()),
+        ),
         (
             "samples".to_string(),
-            Value::Array(vec![Value::Int(1), Value::Int(9)]),
+            Value::Array(vec![Value::Int(1), Value::Int(9)].into()),
         ),
     ]);
     let before = env.clone();
@@ -1402,7 +1429,7 @@ fn malformed_record_copy_back_cannot_partially_commit_an_earlier_slice() {
     ];
     let record = |id, delta, score| {
         Value::Struct(
-            "TxRecord".to_string(),
+            "TxRecord".to_string().into(),
             [
                 ("id".to_string(), Value::UInt(id)),
                 ("delta".to_string(), Value::Int(delta)),
@@ -1412,14 +1439,14 @@ fn malformed_record_copy_back_cannot_partially_commit_an_earlier_slice() {
             .collect(),
         )
     };
-    let mut env = std::collections::HashMap::from([
+    let mut env = crate::interp::Env::from([
         (
             "samples".to_string(),
-            Value::Array(vec![Value::Int(1), Value::Int(2)]),
+            Value::Array(vec![Value::Int(1), Value::Int(2)].into()),
         ),
         (
             "records".to_string(),
-            Value::Array(vec![record(7, -3, 1.25)]),
+            Value::Array(vec![record(7, -3, 1.25)].into()),
         ),
     ]);
     let before = env.clone();
@@ -1464,7 +1491,7 @@ fn malformed_record_copy_back_cannot_partially_commit_an_earlier_slice() {
         .unwrap();
     assert_eq!(
         env.get("samples"),
-        Some(&Value::Array(vec![Value::Int(8), Value::Int(9)]))
+        Some(&Value::Array(vec![Value::Int(8), Value::Int(9)].into()))
     );
     let Some(Value::Array(records)) = env.get("records") else {
         panic!("record array copy-back missing")
@@ -1488,10 +1515,10 @@ fn mutable_record_copy_back_rebuilds_nested_structs_and_fixed_arrays() {
     let source_args = [crate::ast::Expr::Var("batches".to_string())];
     let pair = |left, right| {
         Value::Struct(
-            "Pair".to_string(),
+            "Pair".to_string().into(),
             [(
                 "values".to_string(),
-                Value::Array(vec![Value::Int(left), Value::Int(right)]),
+                Value::Array(vec![Value::Int(left), Value::Int(right)].into()),
             )]
             .into_iter()
             .collect(),
@@ -1499,22 +1526,22 @@ fn mutable_record_copy_back_rebuilds_nested_structs_and_fixed_arrays() {
     };
     let batch = |id, left, right, first, second| {
         Value::Struct(
-            "Batch".to_string(),
+            "Batch".to_string().into(),
             [
                 ("id".to_string(), Value::Int(id)),
                 ("pair".to_string(), pair(left, right)),
                 (
                     "totals".to_string(),
-                    Value::Array(vec![Value::Int(first), Value::Int(second)]),
+                    Value::Array(vec![Value::Int(first), Value::Int(second)].into()),
                 ),
             ]
             .into_iter()
             .collect(),
         )
     };
-    let mut env = std::collections::HashMap::from([(
+    let mut env = crate::interp::Env::from([(
         "batches".to_string(),
-        Value::Array(vec![batch(1, 2, 3, 4, 5)]),
+        Value::Array(vec![batch(1, 2, 3, 4, 5)].into()),
     )]);
     let mutations = [crate::ffi::NativeMutation {
         input_index: 0,
@@ -1532,7 +1559,7 @@ fn mutable_record_copy_back_rebuilds_nested_structs_and_fixed_arrays() {
         .unwrap();
     assert_eq!(
         env.get("batches"),
-        Some(&Value::Array(vec![batch(9, -2, 3, 100, -200)]))
+        Some(&Value::Array(vec![batch(9, -2, 3, 100, -200)].into()))
     );
 }
 
@@ -1547,9 +1574,9 @@ fn resizable_string_growth_is_staged_with_every_other_mutation() {
         crate::ast::Expr::Var("left".to_string()),
         crate::ast::Expr::Var("right".to_string()),
     ];
-    let mut env = std::collections::HashMap::from([
-        ("left".to_string(), Value::String("a".to_string())),
-        ("right".to_string(), Value::String("b".to_string())),
+    let mut env = crate::interp::Env::from([
+        ("left".to_string(), Value::String("a".to_string().into())),
+        ("right".to_string(), Value::String("b".to_string().into())),
     ]);
     let before = env.clone();
     let malformed = vec![
@@ -1593,8 +1620,14 @@ fn resizable_string_growth_is_staged_with_every_other_mutation() {
     ];
     crate::interp::apply_native_mutations(&program, capsule, &source_args, &valid, &mut env)
         .unwrap();
-    assert_eq!(env.get("left"), Some(&Value::String("alpha".to_string())));
-    assert_eq!(env.get("right"), Some(&Value::String("beta".to_string())));
+    assert_eq!(
+        env.get("left"),
+        Some(&Value::String("alpha".to_string().into()))
+    );
+    assert_eq!(
+        env.get("right"),
+        Some(&Value::String("beta".to_string().into()))
+    );
 }
 
 #[test]
@@ -1627,8 +1660,11 @@ fn live_c_cpp_rust_and_zig_borrow_language_strings_without_ownership_transfer() 
             continue;
         }
         let program = parse_human(source).unwrap();
-        let (value, calls, error) =
-            run_entry_with_capsules(&program, entry, vec![Value::String(text.to_string())]);
+        let (value, calls, error) = run_entry_with_capsules(
+            &program,
+            entry,
+            vec![Value::String(text.to_string().into())],
+        );
         assert!(error.is_none(), "unexpected: {error:?}");
         assert_eq!(value, Some(Value::Int(439)));
         assert_eq!(
@@ -2098,7 +2134,7 @@ fn live_c_capsule_reads_a_scalar_slice() {
         "unexpected diagnostics: {diagnostics:?}"
     );
 
-    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)]);
+    let samples = Value::Array(vec![Value::Int(1200), Value::Int(-200), Value::Int(3500)].into());
     let (value, calls, err) = run_entry_with_capsules(&program, "sum_live", vec![samples]);
     assert!(err.is_none(), "unexpected error: {err:?}");
     assert_eq!(value, Some(Value::Int(4500)));
@@ -2122,7 +2158,7 @@ fn live_c_capsule_copies_back_a_mutable_scalar_slice() {
         "unexpected diagnostics: {diagnostics:?}"
     );
 
-    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)]);
+    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)].into());
     let (value, calls, err) = run_entry_with_capsules(&program, "boost_then_first", vec![samples]);
     assert!(err.is_none(), "unexpected error: {err:?}");
     assert_eq!(value, Some(Value::Int(105)));
@@ -2146,7 +2182,7 @@ fn live_cpp_capsule_copies_back_a_mutable_scalar_slice() {
         "unexpected diagnostics: {diagnostics:?}"
     );
 
-    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)]);
+    let samples = Value::Array(vec![Value::Int(100), Value::Int(-4)].into());
     let (value, calls, err) =
         run_entry_with_capsules(&program, "boost_cpp_then_first", vec![samples]);
     assert!(err.is_none(), "unexpected error: {err:?}");
@@ -2174,7 +2210,7 @@ fn live_c_capsule_accepts_a_reviewed_repr_c_struct_input() {
     fields.insert("width".to_string(), Value::Int(1280));
     fields.insert("height".to_string(), Value::Int(720));
     fields.insert("exposure".to_string(), Value::Float(3.5));
-    let params = Value::Struct("RenderParams".to_string(), fields);
+    let params = Value::Struct("RenderParams".into(), fields.into());
     let (value, calls, err) = run_entry_with_capsules(&program, "render_param_score", vec![params]);
     assert!(err.is_none(), "unexpected error: {err:?}");
     assert_eq!(value, Some(Value::Int(2003)));
@@ -2239,7 +2275,7 @@ fn live_rust_capsule_accepts_and_returns_a_reviewed_repr_c_struct_by_value() {
     fields.insert("width".to_string(), Value::Int(1280));
     fields.insert("height".to_string(), Value::Int(720));
     fields.insert("exposure".to_string(), Value::Float(1.25));
-    let params = Value::Struct("RenderParams".to_string(), fields);
+    let params = Value::Struct("RenderParams".into(), fields.into());
     let (value, calls, err) =
         run_entry_with_capsules(&program, "adjust_render_params", vec![params]);
     assert!(err.is_none(), "unexpected error: {err:?}");
@@ -2270,9 +2306,9 @@ fn live_c_capsule_preserves_nested_struct_types_across_the_boundary() {
     region.insert("id".to_string(), Value::Int(7));
     region.insert(
         "bounds".to_string(),
-        Value::Struct("Bounds".to_string(), bounds),
+        Value::Struct("Bounds".into(), bounds.into()),
     );
-    let input = Value::Struct("Region".to_string(), region);
+    let input = Value::Struct("Region".into(), region.into());
     let (value, calls, error) = run_entry_with_capsules(&program, "adjust_region", vec![input]);
     assert!(error.is_none(), "unexpected error: {error:?}");
     let Value::Struct(name, fields) = value.expect("nested struct result") else {
@@ -2299,14 +2335,17 @@ fn live_c_capsule_preserves_fixed_array_fields_across_the_boundary() {
     window.insert("id".to_string(), Value::Int(7));
     window.insert(
         "samples".to_string(),
-        Value::Array(vec![
-            Value::Int(-10),
-            Value::Int(20),
-            Value::Int(-30),
-            Value::Int(40),
-        ]),
+        Value::Array(
+            vec![
+                Value::Int(-10),
+                Value::Int(20),
+                Value::Int(-30),
+                Value::Int(40),
+            ]
+            .into(),
+        ),
     );
-    let input = Value::Struct("SampleWindow".to_string(), window);
+    let input = Value::Struct("SampleWindow".into(), window.into());
     let (value, calls, error) = run_entry_with_capsules(&program, "adjust_samples", vec![input]);
     assert!(error.is_none(), "unexpected error: {error:?}");
     let Value::Struct(name, fields) = value.expect("fixed-array struct result") else {
@@ -2315,12 +2354,15 @@ fn live_c_capsule_preserves_fixed_array_fields_across_the_boundary() {
     assert_eq!(name, "SampleWindow");
     assert_eq!(
         fields.get("samples"),
-        Some(&Value::Array(vec![
-            Value::Int(-9),
-            Value::Int(22),
-            Value::Int(-27),
-            Value::Int(44),
-        ]))
+        Some(&Value::Array(
+            vec![
+                Value::Int(-9),
+                Value::Int(22),
+                Value::Int(-27),
+                Value::Int(44),
+            ]
+            .into()
+        ))
     );
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].decision, "allow");
@@ -2329,12 +2371,12 @@ fn live_c_capsule_preserves_fixed_array_fields_across_the_boundary() {
     short_window.insert("id".to_string(), Value::Int(7));
     short_window.insert(
         "samples".to_string(),
-        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)]),
+        Value::Array(vec![Value::Int(1), Value::Int(2), Value::Int(3)].into()),
     );
     let (_, denied_calls, denied) = run_entry_with_capsules(
         &program,
         "adjust_samples",
-        vec![Value::Struct("SampleWindow".to_string(), short_window)],
+        vec![Value::Struct("SampleWindow".into(), short_window.into())],
     );
     assert!(
         denied
@@ -2356,15 +2398,15 @@ fn live_c_capsule_preserves_struct_array_fields_across_the_boundary() {
         let mut fields = std::collections::HashMap::new();
         fields.insert("x".to_string(), Value::Int(x));
         fields.insert("y".to_string(), Value::Int(y));
-        Value::Struct("NativePoint".to_string(), fields)
+        Value::Struct("NativePoint".into(), fields.into())
     };
     let mut batch = std::collections::HashMap::new();
     batch.insert("id".to_string(), Value::Int(7));
     batch.insert(
         "points".to_string(),
-        Value::Array(vec![point(-10, 20), point(-30, 40), point(-50, 60)]),
+        Value::Array(vec![point(-10, 20), point(-30, 40), point(-50, 60)].into()),
     );
-    let input = Value::Struct("PointBatch".to_string(), batch);
+    let input = Value::Struct("PointBatch".into(), batch.into());
     let (value, calls, error) = run_entry_with_capsules(&program, "shift_points", vec![input]);
     assert!(error.is_none(), "unexpected error: {error:?}");
     let Value::Struct(name, fields) = value.expect("struct-array result") else {
@@ -2389,18 +2431,21 @@ fn live_c_capsule_preserves_nested_struct_array_fields_across_the_boundary() {
         let mut fields = std::collections::HashMap::new();
         fields.insert("x".to_string(), Value::Int(x));
         fields.insert("y".to_string(), Value::Int(y));
-        Value::Struct("GridPoint".to_string(), fields)
+        Value::Struct("GridPoint".into(), fields.into())
     };
     let mut grid = std::collections::HashMap::new();
     grid.insert("id".to_string(), Value::Int(9));
     grid.insert(
         "points".to_string(),
-        Value::Array(vec![
-            Value::Array(vec![point(-10, 20), point(-30, 40)]),
-            Value::Array(vec![point(-50, 60), point(-70, 80)]),
-        ]),
+        Value::Array(
+            vec![
+                Value::Array(vec![point(-10, 20), point(-30, 40)].into()),
+                Value::Array(vec![point(-50, 60), point(-70, 80)].into()),
+            ]
+            .into(),
+        ),
     );
-    let input = Value::Struct("PointGrid".to_string(), grid);
+    let input = Value::Struct("PointGrid".into(), grid.into());
     let (value, calls, error) = run_entry_with_capsules(&program, "shift_grid", vec![input]);
     assert!(error.is_none(), "unexpected error: {error:?}");
     let Value::Struct(name, fields) = value.expect("nested struct-array result") else {
@@ -2409,10 +2454,13 @@ fn live_c_capsule_preserves_nested_struct_array_fields_across_the_boundary() {
     assert_eq!(name, "PointGrid");
     assert_eq!(
         fields.get("points"),
-        Some(&Value::Array(vec![
-            Value::Array(vec![point(-9, 19), point(-28, 38)]),
-            Value::Array(vec![point(-47, 57), point(-66, 76)]),
-        ]))
+        Some(&Value::Array(
+            vec![
+                Value::Array(vec![point(-9, 19), point(-28, 38)].into()),
+                Value::Array(vec![point(-47, 57), point(-66, 76)].into()),
+            ]
+            .into()
+        ))
     );
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].decision, "allow");
@@ -2428,7 +2476,7 @@ fn live_zig_capsule_accepts_and_returns_a_reviewed_repr_c_struct_by_value() {
     fields.insert("width".to_string(), Value::Int(1280));
     fields.insert("height".to_string(), Value::Int(720));
     fields.insert("exposure".to_string(), Value::Float(1.25));
-    let params = Value::Struct("RenderParams".to_string(), fields);
+    let params = Value::Struct("RenderParams".into(), fields.into());
     let (value, calls, err) =
         run_entry_with_capsules(&program, "adjust_render_params_with_zig", vec![params]);
     assert!(err.is_none(), "unexpected error: {err:?}");
@@ -2515,7 +2563,7 @@ fn live_jvm_capsule_call_returns_a_string_result() {
     let program = parse_human(BAND_JAVA).unwrap();
     let (value, _calls, err) = run_entry_with_capsules(&program, "classify", vec![Value::Int(95)]);
     assert!(err.is_none(), "unexpected error: {err:?}");
-    assert_eq!(value, Some(Value::String("high".to_string())));
+    assert_eq!(value, Some(Value::String("high".to_string().into())));
 }
 
 // A capsule whose output bundles several values into a struct — the practical
@@ -2590,7 +2638,7 @@ fn capsule_effect_gate_denies_ungranted_effects() {
     let (value, calls, err) = run_entry_with_capsule_effects(
         &program,
         "get",
-        vec![Value::String("http://x".to_string())],
+        vec![Value::String("http://x".to_string().into())],
         vec!["alloc".to_string()],
     );
     assert!(value.is_none(), "the call must not run");

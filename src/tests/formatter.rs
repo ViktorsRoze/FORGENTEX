@@ -61,3 +61,43 @@ fn all_v0_examples_roundtrip_to_their_own_mode() {
         assert_eq!(program, reparsed, "{path} should roundtrip");
     }
 }
+
+#[test]
+fn a_long_line_of_the_human_view_has_one_entry_per_line() {
+    let source = "\
+fn describe(
+    title: str,
+    points: &[(str, i64)],
+    limits: Map[str, i64],
+    separator: str,
+) -> str effects [alloc]:
+    let events: Vec[(str, i64)] = [
+        (\"the first of the events\", 1),
+        (\"the second of the events\", 2),
+        (\"the third of the events\", 3),
+    ]
+    let codes: Vec[i64] = [
+        100001, 100002, 100003, 100004, 100005, 100006, 100007, 100008, 100009, 100010, 100011,
+        100012, 100013,
+    ]
+    let limited: Map[str, i64] = {
+        \"a rather long name for a key\": 1,
+        \"another rather long name for a key\": 2,
+        \"short\": 3,
+    }
+    println(join_all(
+        title,
+        \"a piece of text that is somewhat long\",
+        \"and another piece of text, longer still\",
+        separator,
+    ))
+    return title
+";
+    let program = crate::parser::parse_human(source).unwrap();
+    assert_eq!(crate::format::format_human(&program), source);
+    // The agent view has a statement on a line, however long.
+    let dense = crate::format::format_agent(&program);
+    assert_eq!(dense.lines().count(), 7, "{dense}");
+    let back = crate::parser::parse_agent(&dense).unwrap();
+    assert_eq!(crate::format::format_human(&back), source);
+}

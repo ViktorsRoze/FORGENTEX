@@ -44,7 +44,7 @@ const HUMAN_COMPLETIONS = {
     "alloc", "cpu", "cpu.render", "fs.read", "fs.write", "io.read", "io.write",
     "media.encode", "network.read", "network.write", "crypto.hash",
     "crypto.sign", "concurrency.task", "concurrency.channel", "gpu.render",
-    "clock.read", "env.read", "random"
+    "clock.read", "env.read", "random", "ai", "network.http", "process.run"
   ],
   bindings: ["read", "rw", "move", "update"]
 };
@@ -462,10 +462,11 @@ class ForgentexFormattingProvider {
     }
     const to = document.languageId === "forgentex-fgai" ? "fgai" : "fgx";
     try {
-      // `fgx fmt` does not keep comments yet. With `--keep-comments` it
-      // refuses a file that has some rather than print it without them, and
-      // the document is left as it is, with the reason in the status bar
-      // (not a popup, since format-on-save would raise one on every save).
+      // `fgx fmt` keeps comments. One from before it did refuses a file that
+      // has some when it is passed `--keep-comments`, rather than print it
+      // without them; the document is then left as it is, with the reason in
+      // the status bar (not a popup, since format-on-save would raise one on
+      // every save).
       const result = await runFgxFull(
         ["fmt", target, "--to", to, "--keep-comments"],
         workspaceRootFor(document.isUntitled ? undefined : document.uri.fsPath)

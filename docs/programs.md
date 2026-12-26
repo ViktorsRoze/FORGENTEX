@@ -126,6 +126,10 @@ tests run code; anything the function printed is in the report's `stdout` and
   lines of its input, taking `read_line`'s `Option` apart with `match`.
 - [`word_count.fgx`](../examples/programs/word_count.fgx) counts words in a
   map and prints the most frequent.
+- [`leaderboard.fgx`](../examples/programs/leaderboard.fgx) ranks players from
+  a list of events: tuples taken apart in `let` and `for`, a generic struct
+  lent to a function that changes it, and an enum whose variants hold one
+  value, several, or none.
 - [`tour.fgx`](../examples/tour/tour.fgx) is a tour of the language in one
   program: consts, a `@copy` struct, an enum and `match`, a bounded generic
   function that borrows its list, `Result` with `if let` and `?`, closures,

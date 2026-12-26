@@ -345,6 +345,18 @@ function stubNotebook(cells, uri) {
 (async () => {
   const data = await serializerEntry.serializer.deserializeNotebook(new TextEncoder().encode(notebookSource));
   const saved = new TextDecoder().decode(await serializerEntry.serializer.serializeNotebook(data));
+  // Running a cell runs those before it again, so what they asked an AI is
+  // kept beside the notebook; a notebook that asks nobody gets no such file.
+  const asking = { uri: { scheme: "file", fsPath: path.join(scratchDir, "asks.fgx") } };
+  const keptFile = `${asking.uri.fsPath}.replies.json`;
+  check(
+    notebook.keptReplies(asking, "fs.read:data, ai:claude/opus").join(" ") === `--ai-replies ${keptFile}` &&
+      notebook.keptReplies(asking, "net:ai.example.com").length === 0 &&
+      notebook.keptReplies({ uri: { scheme: "untitled", fsPath: "Untitled-1" } }, "ai:codex").length === 0,
+    "an AI's replies are kept beside the notebook, when it may ask one");
+  fs.writeFileSync(keptFile, "{}");
+  check(notebook.keptReplies(asking, "").length === 2, "replies that are kept are used without asking anyone");
+  fs.unlinkSync(keptFile);
   check(saved === notebookSource, "the serializer saves an unchanged notebook byte for byte");
   const live = stubNotebook(data.cells, notebookPath);
   const classify = live.cells.find((cell) => cell.document.getText().startsWith("cell classify"));

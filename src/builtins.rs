@@ -446,6 +446,10 @@ const GROUPS: &[(&str, &[Row])] = &[
                 "A new list: `list` followed by `more`.",
             ),
             reads(
+                "fn vec_zip[A, B](list: &[A], other: &[B]) -> Vec[(A, B)] effects [alloc]",
+                "Each element with the one at its position in `other`, `for (name, age) in names.zip(ages):`. Traps if the lists differ in length.",
+            ),
+            reads(
                 "fn vec_to_vec[T](list: &[T]) -> Vec[T] effects [alloc]",
                 "A new list with the same elements: `xs[1 .. 3].to_vec()` copies a slice.",
             ),
@@ -519,6 +523,10 @@ const GROUPS: &[(&str, &[Row])] = &[
                 "The values, in the order their keys were first set.",
             ),
             reads(
+                "fn map_entries[K, V](map: Map[K, V]) -> Vec[(K, V)] effects [alloc]",
+                "Each key with its value, in the order the keys were first set: a list, to sort or filter. `for k, v in map:` walks them without one.",
+            ),
+            reads(
                 "fn map_get[K, V](map: Map[K, V], key: K) -> Option[V]",
                 "The value for `key`, or `None` if it has none.",
             ),
@@ -558,6 +566,19 @@ const GROUPS: &[(&str, &[Row])] = &[
             reads(
                 "fn json_get(text: str, path: str) -> Option[str]",
                 "What stands at a path in JSON text, `user.roles[0].name`, for picking out one thing: text as itself, anything else as JSON.",
+            ),
+        ],
+    ),
+    (
+        "Asking an AI",
+        &[
+            reads(
+                "fn ask[T](prompt: str) -> Result[T, str] effects [ai, alloc]",
+                "An AI's answer as a `T`, written with the type, `ask[Invoice](f\"Read this invoice: {text}\")`. The type tells it what to answer, and an answer that does not fit goes back once with why. `ask[str]` takes the answer as it is. The run says who is asked, `--allow ai:claude`; `--ai-replies FILE` keeps the answers and gives them again.",
+            ),
+            reads(
+                "fn ask_all[T](prompts: &[str]) -> Vec[Result[T, str]] effects [ai, alloc]",
+                "The answer to each prompt, in order, asked a few at a time.",
             ),
         ],
     ),
@@ -665,7 +686,25 @@ pub fn typed_call(name: &str) -> Option<(&'static str, crate::ast::Type)> {
 }
 
 /// The built-ins that are told a type rather than finding it.
-pub const TYPED_CALLS: &[&str] = &["from_json"];
+pub const TYPED_CALLS: &[&str] = &["from_json", "ask", "ask_all"];
+
+/// What a typed call takes and gives, for the type it is told.
+pub fn typed_call_shape(base: &str, ty: crate::ast::Type) -> (crate::ast::Type, crate::ast::Type) {
+    use crate::ast::Type;
+    let text = Type::Primitive("str".to_string());
+    let vec_of = |item: Type| Type::Generic {
+        name: "Vec".to_string(),
+        args: vec![item],
+    };
+    let result = Type::Generic {
+        name: "Result".to_string(),
+        args: vec![ty, text.clone()],
+    };
+    match base {
+        "ask_all" => (vec_of(text), vec_of(result)),
+        _ => (text, result),
+    }
+}
 
 /// The everyday built-ins the checker still types by hand, for suggesting a
 /// name; a test holds each to be one the checker knows.
