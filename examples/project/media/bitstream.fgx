@@ -4,7 +4,7 @@ import core.slice
 import media.types
 
 export struct BitReader:
-    data: &[u8]
+    byte_count: usize
     bit_pos: usize
 
 export fn read_bits(data: &[u8], bit_pos: usize, count: usize) -> u32:

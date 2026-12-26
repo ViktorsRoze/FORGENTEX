@@ -1,4 +1,4 @@
-S AudioBlock { samples &[i16]; rate u32; channels u8 }
+S AudioBlock { samples Vec[i16]; rate u32; channels u8 }
 
 F clamp_i16(x f32) -> i16 {
   R core_math_clamp_i16(x)

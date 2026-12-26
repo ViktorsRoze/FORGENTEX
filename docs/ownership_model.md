@@ -91,8 +91,8 @@ type: a struct, a `Map`, a `Vec`, a number.
   as a value, and a trait's method may take `&Self` but not `&mut Self`.
 
 A list's elements are also lent as a slice, `&[T]`, which a fixed array fits
-too. Native builds refuse a function with a lent parameter for now, as
-`lent_parameter:name`.
+too. In a native build `&T` is passed as a copy and `&mut T` as a slice of that
+one value.
 
 The v0.14 ownership increment tracks moves through owned struct fields. Moving
 `pair.left` does not move `pair.right`, but it does leave `pair` partially moved
@@ -174,6 +174,40 @@ fn ok(xs: &mut [u8]) -> void:
     alias[0] = 1             # accepted
 ```
 
+## What a Struct Holds
+
+A struct owns what is in it. A slice in a field would be a borrow that no
+signature shows and that could outlive the list it was taken from, so it is
+refused (`reference_not_a_parameter`), and so is one in an enum variant, in a
+tuple, and in the types a generic struct is filled in with. A function type may
+mention a slice, `read: Fn[&[u8], usize, u8]`, since it holds none.
+
+There are two shapes to use instead. Hold the list, when the data belongs to
+the struct:
+
+```fgx
+struct Recording:
+    samples: Vec[i16]
+    rate: u32
+```
+
+Or hold a position, and leave the data a parameter, when many readers look at
+one list or the program is built natively:
+
+```fgx
+struct BitReader:
+    at: usize
+
+
+fn next_byte(reader: &mut BitReader, data: &[u8]) -> u8:
+    let byte: u8 = data[reader.at]
+    reader.at += 1
+    return byte
+```
+
+Two fields may be lent at once, `fill(pair.left, pair.right)`, and one field
+may not be lent twice.
+
 ## Reference Returns
 
 V0 has no lifetime syntax. The checker infers one safe case: returning a borrow
@@ -235,8 +269,6 @@ unsafe fn ok(ptr: *const u8) -> u8:
 These pieces are intentionally deferred:
 
 - explicit borrow expressions such as `&x`: a call lends by its parameter.
-- refusing a slice, `&[T]`, as a struct's field, as `&T` is refused; five
-  examples and the FFI's block types hold one today.
 - named lifetime parameters.
 - proving disjoint slice ranges and other advanced alias proofs.
 - full interprocedural lifetime inference.

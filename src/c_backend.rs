@@ -54,9 +54,7 @@ fn build_c_project_inner(
         ));
     }
     let mut project = load_project(input)?;
-    crate::monomorphize::monomorphize_project(&mut project)?;
-    crate::consts::inline_project(&mut project);
-    crate::closure_lower::lower_non_capturing_closures(&mut project);
+    crate::native_shapes::prepare(&mut project)?;
     let report = optimize.then(|| crate::optimize::optimize_project(&mut project));
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "c")?;
     let package = package_ident(&project.manifest.name);
@@ -92,9 +90,7 @@ pub fn generate_c_for_project(input: &Path) -> Result<(String, String), String> 
         ));
     }
     let mut project = load_project(input)?;
-    crate::monomorphize::monomorphize_project(&mut project)?;
-    crate::consts::inline_project(&mut project);
-    crate::closure_lower::lower_non_capturing_closures(&mut project);
+    crate::native_shapes::prepare(&mut project)?;
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "c")?;
     let header_name = format!("{}.h", package_ident(&project.manifest.name));
     Ok((
@@ -112,11 +108,11 @@ pub fn generate_c_for_project(input: &Path) -> Result<(String, String), String> 
 /// public signature therefore belongs in the header regardless of its own
 /// visibility, and is expanded transitively because a public struct's fields are
 /// just as visible as the struct.
-fn types_required_by_public_api(
+pub(crate) fn types_required_by_public_api(
     program: &Program,
     ir: &BackendIr,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    let mut pending: Vec<String> = Vec::new();
+    let mut pending = structs_held_by_enums(program);
     for function in program.functions() {
         if !ir_function_for_ast(ir, function)?.public {
             continue;
@@ -368,35 +364,26 @@ fn generate_header(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
         }
     }
 
-    for decl in program.enums() {
-        out.push_str(&emit_enum_decl_from_ir(ir_enum_for_ast(ir, decl)?)?);
-        out.push('\n');
-    }
-
-    for decl in program.enums() {
-        emit_native_named_array_layouts(&types, &decl.name, &mut out)?;
-    }
-
-    for decl in program.enums() {
-        let suffix = ident(&decl.name);
-        let element = ident(&decl.name);
-        out.push_str(&emit_native_vec_decl(&suffix, &element));
-    }
-
-    for decl in program.structs_with_layout() {
-        let ir_struct = ir_struct_for_ast(ir, decl)?;
-        if ir_struct.public || required.contains(&decl.name) {
-            out.push_str(&emit_struct_decl_from_ir(ir_struct)?);
-            out.push('\n');
-            emit_native_named_array_layouts(&types, &decl.name, &mut out)?;
-        }
-    }
-
-    for decl in program.structs_with_layout() {
-        let ir_struct = ir_struct_for_ast(ir, decl)?;
-        if ir_struct.public || required.contains(&decl.name) {
-            let suffix = ident(&decl.name);
-            out.push_str(&emit_native_vec_decl(&suffix, &suffix));
+    // Each type after those it holds; C reads a header once, from the top.
+    for decl in in_layout_order(&program) {
+        match decl {
+            Declared::Enum(decl) => {
+                out.push_str(&emit_enum_decl_from_ir(ir_enum_for_ast(ir, decl)?)?);
+                out.push('\n');
+                emit_native_named_array_layouts(&types, &decl.name, &mut out)?;
+                let suffix = ident(&decl.name);
+                out.push_str(&emit_native_vec_decl(&suffix, &suffix));
+            }
+            Declared::Struct(decl) => {
+                let ir_struct = ir_struct_for_ast(ir, decl)?;
+                if ir_struct.public || required.contains(&decl.name) {
+                    out.push_str(&emit_struct_decl_from_ir(ir_struct)?);
+                    out.push('\n');
+                    emit_native_named_array_layouts(&types, &decl.name, &mut out)?;
+                    let suffix = ident(&decl.name);
+                    out.push_str(&emit_native_vec_decl(&suffix, &suffix));
+                }
+            }
         }
     }
 
@@ -409,6 +396,78 @@ fn generate_header(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
     }
     out.push_str(&format!("\n#endif /* {guard} */\n"));
     Ok(out)
+}
+
+/// A type the program declares that has a layout.
+#[derive(Clone, Copy)]
+enum Declared<'p> {
+    Enum(&'p EnumDecl),
+    Struct(&'p StructDecl),
+}
+
+impl<'p> Declared<'p> {
+    fn name(self) -> &'p str {
+        match self {
+            Declared::Enum(decl) => &decl.name,
+            Declared::Struct(decl) => &decl.name,
+        }
+    }
+
+    fn held(self) -> Vec<&'p Type> {
+        match self {
+            Declared::Enum(decl) => {
+                let variants = decl.variants.iter();
+                variants.filter_map(|v| v.payload.as_ref()).collect()
+            }
+            Declared::Struct(decl) => decl.fields.iter().map(|field| &field.ty).collect(),
+        }
+    }
+}
+
+/// The program's enums and then its structs, except that each comes after the
+/// types it holds.
+fn in_layout_order(program: &Program) -> Vec<Declared<'_>> {
+    fn place<'p>(
+        decl: Declared<'p>,
+        all: &[Declared<'p>],
+        seen: &mut std::collections::BTreeSet<&'p str>,
+        out: &mut Vec<Declared<'p>>,
+    ) {
+        if !seen.insert(decl.name()) {
+            return;
+        }
+        let mut names = Vec::new();
+        for ty in decl.held() {
+            collect_named_types(ty, &mut names);
+        }
+        for held in names {
+            if let Some(held) = all.iter().find(|other| other.name() == held) {
+                place(*held, all, seen, out);
+            }
+        }
+        out.push(decl);
+    }
+    let all = (program.enums().map(Declared::Enum))
+        .chain(program.structs_with_layout().map(Declared::Struct))
+        .collect::<Vec<_>>();
+    let mut out = Vec::with_capacity(all.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for decl in &all {
+        place(*decl, &all, &mut seen, &mut out);
+    }
+    out
+}
+
+/// The structs an enum's variants hold, and what those hold: the header has
+/// every enum, so it has these too.
+fn structs_held_by_enums(program: &Program) -> Vec<String> {
+    let mut names = Vec::new();
+    for decl in program.enums() {
+        for ty in Declared::Enum(decl).held() {
+            collect_named_types(ty, &mut names);
+        }
+    }
+    names
 }
 
 fn emit_native_vec_decl(suffix: &str, element: &str) -> String {
@@ -440,7 +499,10 @@ fn generate_source(project: &Project, header_name: &str, ir: &BackendIr) -> Resu
     out.push_str(&fir_signature_comment(ir));
     out.push_str(&format!("#include \"{header_name}\"\n\n"));
 
-    for decl in program.structs_with_layout() {
+    for decl in in_layout_order(&program) {
+        let Declared::Struct(decl) = decl else {
+            continue;
+        };
         let ir_struct = ir_struct_for_ast(ir, decl)?;
         if !ir_struct.public && !required.contains(&decl.name) {
             out.push_str(&emit_struct_decl_from_ir(ir_struct)?);
@@ -1199,6 +1261,13 @@ fn emit_expr(
     env: &Env,
     structs: &HashMap<String, StructDecl>,
 ) -> Result<String, String> {
+    if let Some(place) = crate::native_shapes::lent_place(expr) {
+        // `&mut T` as a slice of the one value.
+        let ty = inferred_c_type(place, env, structs);
+        let slice = slice_type_name(&ty, true)?;
+        let place = emit_expr(place, env, structs)?;
+        return Ok(format!("(({slice}){{ .data = &({place}), .len = 1 }})"));
+    }
     match expr {
         Expr::Lambda { .. } => Err("C backend cannot lower closures yet".to_string()),
         Expr::SliceRange { .. } => {
@@ -1884,7 +1953,15 @@ fn inferred_c_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDecl>
         },
         Expr::Unary { expr, .. } => inferred_c_type(expr, env, structs),
         Expr::Try(_) => Type::Unknown,
+        Expr::Binary { op, .. } if crate::native_shapes::compares(op) => Type::Bool,
         Expr::Binary { left, right, .. } => {
+            // A literal has the type of what it is put with.
+            let literal = |expr: &Expr| matches!(expr, Expr::Int(_) | Expr::Float(_));
+            match (literal(left), literal(right)) {
+                (true, false) => return inferred_c_type(right, env, structs),
+                (false, true) => return inferred_c_type(left, env, structs),
+                _ => {}
+            }
             let left = inferred_c_type(left, env, structs);
             let right = inferred_c_type(right, env, structs);
             if left == right {
@@ -1910,7 +1987,13 @@ fn inferred_c_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDecl>
                 Type::Primitive("i64".to_string())
             }
         }
-        Expr::Field { .. } => Type::Unknown,
+        Expr::Field { base, field } => match inferred_c_type(base, env, structs) {
+            Type::Named(name) => structs
+                .get(&name)
+                .and_then(|decl| decl.fields.iter().find(|known| known.name == *field))
+                .map_or(Type::Unknown, |found| found.ty.clone()),
+            _ => Type::Unknown,
+        },
     }
 }
 
@@ -2196,7 +2279,9 @@ impl TypeRegistry {
                 emit_wrapper_typedef(&array, &mut emitted_wrappers, &mut out);
             }
         }
-        for ((mutable, _), elem) in &self.slices {
+        // A slice of the program's own type is declared after that type.
+        let known = |elem: &Type| named_leaf(elem).is_none();
+        for ((mutable, _), elem) in self.slices.iter().filter(|(_, elem)| known(elem)) {
             emit_wrapper_typedef(
                 &Type::Slice {
                     mutable: *mutable,
@@ -2214,6 +2299,15 @@ impl TypeRegistry {
     }
 }
 
+/// The program's own type at the bottom of a type of arrays.
+fn named_leaf(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Named(name) => Some(name),
+        Type::Array { elem, .. } => named_leaf(elem),
+        _ => None,
+    }
+}
+
 fn array_named_leaf(ty: &Type) -> Option<&str> {
     match ty {
         Type::Array { elem, .. } => match elem.as_ref() {
@@ -2225,9 +2319,10 @@ fn array_named_leaf(ty: &Type) -> Option<&str> {
     }
 }
 
+/// The arrays and slices of one of the program's own types, which follow it.
 fn emit_native_named_array_layouts(
     types: &TypeRegistry,
-    named_leaf: &str,
+    leaf: &str,
     out: &mut String,
 ) -> Result<(), String> {
     let arrays = types
@@ -2238,7 +2333,7 @@ fn emit_native_named_array_layouts(
                 elem: Box::new(elem.clone()),
                 len: *len,
             };
-            (array_named_leaf(&array) == Some(named_leaf) && is_native_vec_array_element(&array))
+            (array_named_leaf(&array) == Some(leaf) && is_native_vec_array_element(&array))
                 .then_some(array)
         })
         .collect::<Vec<_>>();
@@ -2246,6 +2341,15 @@ fn emit_native_named_array_layouts(
     let mut emitted_wrappers = BTreeSet::new();
     for array in &arrays {
         emit_wrapper_typedef(array, &mut emitted_wrappers, &mut typedefs);
+    }
+    for ((mutable, _), elem) in &types.slices {
+        if named_leaf(elem) == Some(leaf) {
+            let slice = Type::Slice {
+                mutable: *mutable,
+                elem: Box::new(elem.clone()),
+            };
+            emit_wrapper_typedef(&slice, &mut emitted_wrappers, &mut typedefs);
+        }
     }
     for typedef in typedefs {
         out.push_str(&typedef);

@@ -167,8 +167,8 @@ argument for each, `Shape::Rect(2, 3)`, and taken apart with one name for each,
 `case Shape::Rect(w, h):`. It holds a tuple of them, so `Shape::Rect(size)`
 takes one that is made already.
 
-Native builds do not lay out tuples and generic structs yet, and refuse a
-function that uses one (`generic_type`).
+A native build makes a struct for each tuple and each way a generic struct is
+filled in, `Tuple2_i64_bool` and `Pair_i64_str`.
 
 ## Diagnostics
 

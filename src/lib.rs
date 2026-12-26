@@ -65,6 +65,7 @@ mod monomorphize;
 pub mod moonbit_run;
 pub mod native_build;
 pub mod native_capsule;
+mod native_shapes;
 pub mod net_run;
 pub mod node_run;
 pub mod notebook;

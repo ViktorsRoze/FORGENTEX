@@ -42,6 +42,15 @@ The v0 C backend lowers safe functions only:
 - `let`, `return`, `require`, `if`, `for`, assignments, expression statements
 - arithmetic, comparisons, casts, calls, indexing, field access
 - `.len` on slices and arrays
+- a tuple, and a generic struct with its types filled in, as a struct with a
+  name of its own: `(i64, bool)` is `Tuple2_i64_bool`, with the fields `part0`
+  and `part1`, and `Pair[i64, f32]` is `Pair_i64_f32`; an enum variant with
+  several values holds such a tuple
+- `for x in xs:` and `for i, x in xs:` over a slice, an array, or a list, as a
+  counted loop; one whose body changes `xs` is refused (`op:for_each`), since
+  the loop visits the elements as they were
+- `order: &Order` as a copy, and `order: &mut Order` as a slice of that one
+  value, which is how it stands in the header
 - fresh annotated function-, branch-, or loop-local `Vec[T]` for `bool`, every signed/unsigned
   integer width (including pointer-sized integers), `f32`/`f64`, and declared
   data-less or payload enums, backend-lowerable named structs, and borrowed
@@ -57,6 +66,9 @@ The v0 C backend lowers safe functions only:
   those value layouts; plus a direct returned `pop`; checked
   index/len/write, return-safe cleanup, normal scope cleanup, and loop-control
   cleanup before `break` or `continue`
+
+The Zig backend is given the same shapes: `src/native_shapes.rs` rewrites a
+project into them before either backend sees it.
 
 The backend rejects:
 

@@ -4,7 +4,7 @@ Agent syntax uses `.fgai` files. It is compact, brace-delimited, deterministic,
 and maps to the same AST as `.fgx`.
 
 ```text
-S AudioBlock { samples &[i16]; rate u32; channels u8 }
+S AudioBlock { samples Vec[i16]; rate u32; channels u8 }
 
 F clamp_i16(x f32) -> i16 {
   IF x > 32767.0 {

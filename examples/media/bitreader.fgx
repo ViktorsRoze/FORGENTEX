@@ -1,7 +1,7 @@
 import core.slice
 
 struct BitReader:
-    data: &[u8]
+    data: Vec[u8]
     bit_pos: usize
 
 fn read_bits(data: &[u8], bit_pos: usize, count: usize) -> u32:

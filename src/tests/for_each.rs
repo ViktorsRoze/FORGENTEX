@@ -202,23 +202,6 @@ fn walking_a_literal_list_allocates_it() {
     assert_eq!(undeclared, vec!["undeclared_effect".to_string()]);
 }
 
-#[test]
-fn native_backends_refuse_a_for_each_rather_than_lower_it_weakly() {
-    let dir = std::env::temp_dir().join(format!("forgentex_{}_for_each_c", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(
-        dir.join("Forgentex.toml"),
-        "[package]\nname = \"loops\"\nversion = \"0.1.0\"\nroot = \"src\"\n",
-    )
-    .unwrap();
-    let source = PROGRAM.split("\n\n\nfn total").next().unwrap();
-    std::fs::write(dir.join("src/main.fgx"), format!("{source}\n")).unwrap();
-    let error = crate::c_backend::build_c_project(&dir, &dir.join("out-c")).unwrap_err();
-    assert!(error.contains("op:for_each"), "{error}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 const PACKETS: &str = "\
 struct Packet:
     value: u8

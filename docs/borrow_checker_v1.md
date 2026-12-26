@@ -290,24 +290,17 @@ Place and projection alias analysis:
 
 ```forgentex
 struct Pair:
-    left: &mut [u8]
-    right: &mut [u8]
+    left: Vec[u8]
+    right: Vec[u8]
 
-fn fill(left: &mut [u8], right: &mut [u8]) -> void:
-    return
+fn fill(left: &mut Vec[u8], right: &mut Vec[u8]) -> void:
+    left[0] = right[0]
 
-fn ok(pair: Pair) -> void:
-    let left: &mut [u8] = pair.left
-    let right: &mut [u8] = pair.right
-    left[0] = 1              # accepted in v0.21
-    right[0] = 2
+fn ok(pair: &mut Pair) -> void:
     fill(pair.left, pair.right)
 
-fn bad(pair: Pair) -> void:
-    let left: &mut [u8] = pair.left
-    let also_left: &mut [u8] = pair.left
-    left[0] = 1              # mutable_borrow_alias: pair.left overlaps
-    also_left[0] = 2
+fn bad(pair: &mut Pair) -> void:
+    fill(pair.left, pair.left)   # mutable_borrow_alias: lent twice at once
 ```
 
 The rule is still a local proof. It accepts clear field and constant-index

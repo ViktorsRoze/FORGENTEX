@@ -1,7 +1,7 @@
 module media.types
 
 export struct AudioBlock:
-    samples: &[i16]
+    sample_count: usize
     rate: u32
     channels: u8
 

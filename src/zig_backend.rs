@@ -52,9 +52,7 @@ fn build_zig_project_inner(
         ));
     }
     let mut project = load_project(input)?;
-    crate::monomorphize::monomorphize_project(&mut project)?;
-    crate::consts::inline_project(&mut project);
-    crate::closure_lower::lower_non_capturing_closures(&mut project);
+    crate::native_shapes::prepare(&mut project)?;
     let report = optimize.then(|| crate::optimize::optimize_project(&mut project));
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "zig")?;
     let package = package_ident(&project.manifest.name);
@@ -84,9 +82,7 @@ pub fn generate_zig_for_project(input: &Path) -> Result<String, String> {
         ));
     }
     let mut project = load_project(input)?;
-    crate::monomorphize::monomorphize_project(&mut project)?;
-    crate::consts::inline_project(&mut project);
-    crate::closure_lower::lower_non_capturing_closures(&mut project);
+    crate::native_shapes::prepare(&mut project)?;
     let ir = crate::backend::generate_ready_backend_ir_from_project(&project, "zig")?;
     generate_source(&project, &ir)
 }
@@ -176,8 +172,12 @@ fn generate_source(project: &Project, ir: &BackendIr) -> Result<String, String> 
         ));
     }
 
+    // A caller can name each type an exported function takes or gives.
+    let required = crate::c_backend::types_required_by_public_api(&program, ir)?;
     for decl in program.enums() {
-        out.push_str(&emit_enum_decl_from_ir(ir_enum_for_ast(ir, decl)?)?);
+        let ir_enum = ir_enum_for_ast(ir, decl)?;
+        let public = ir_enum.public || required.contains(&decl.name);
+        out.push_str(&emit_enum_decl_from_ir(ir_enum, public)?);
         out.push('\n');
     }
 
@@ -189,7 +189,9 @@ fn generate_source(project: &Project, ir: &BackendIr) -> Result<String, String> 
     }
 
     for decl in program.structs_with_layout() {
-        out.push_str(&emit_struct_decl_from_ir(ir_struct_for_ast(ir, decl)?)?);
+        let ir_struct = ir_struct_for_ast(ir, decl)?;
+        let public = ir_struct.public || required.contains(&decl.name);
+        out.push_str(&emit_struct_decl_from_ir(ir_struct, public)?);
         out.push('\n');
     }
 
@@ -253,8 +255,8 @@ fn fgx_vec_{suffix}_pop_value(vec: *FgxVec{title}) ?{element} {{\n\
     )
 }
 
-fn emit_enum_decl_from_ir(decl: &IrEnum) -> Result<String, String> {
-    let visibility = if decl.public { "pub " } else { "" };
+fn emit_enum_decl_from_ir(decl: &IrEnum, public: bool) -> Result<String, String> {
+    let visibility = if public { "pub " } else { "" };
     let mut out = String::new();
     out.push_str(&format!("// FIR enum {}\n", decl.id));
     if enum_is_tagged_union_ir(decl) {
@@ -285,8 +287,8 @@ fn emit_enum_decl_from_ir(decl: &IrEnum) -> Result<String, String> {
     Ok(out)
 }
 
-fn emit_struct_decl_from_ir(decl: &IrStruct) -> Result<String, String> {
-    let visibility = if decl.public { "pub " } else { "" };
+fn emit_struct_decl_from_ir(decl: &IrStruct, public: bool) -> Result<String, String> {
+    let visibility = if public { "pub " } else { "" };
     let mut out = String::new();
     out.push_str(&format!("// FIR struct {}\n", decl.id));
     out.push_str(&format!(
@@ -863,6 +865,10 @@ fn emit_expr(
     env: &Env,
     structs: &HashMap<String, StructDecl>,
 ) -> Result<String, String> {
+    if let Some(place) = crate::native_shapes::lent_place(expr) {
+        // `&mut T` as a slice of the one value.
+        return Ok(format!("(&({}))[0..1]", emit_expr(place, env, structs)?));
+    }
     match expr {
         Expr::Lambda { .. } => Err("Zig backend cannot lower closures yet".to_string()),
         Expr::SliceRange { .. } => {
@@ -912,6 +918,20 @@ fn emit_expr(
         Expr::Conditional { .. } => Err(
             "Zig backend does not lower conditional expressions yet (op:conditional)".to_string(),
         ),
+        // Zig asks which way a signed division rounds: toward zero, as here.
+        Expr::Binary { op, left, right }
+            if matches!(op.as_str(), "/" | "%")
+                && inferred_zig_type(expr, env, structs)
+                    .to_agent()
+                    .starts_with('i') =>
+        {
+            Ok(format!(
+                "{}({}, {})",
+                if op == "/" { "@divTrunc" } else { "@rem" },
+                emit_expr(left, env, structs)?,
+                emit_expr(right, env, structs)?
+            ))
+        }
         Expr::Binary { op, left, right } => Ok(format!(
             "({} {} {})",
             emit_expr(left, env, structs)?,
@@ -1414,7 +1434,15 @@ fn inferred_zig_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDec
         },
         Expr::Unary { expr, .. } => inferred_zig_type(expr, env, structs),
         Expr::Try(_) => Type::Unknown,
+        Expr::Binary { op, .. } if crate::native_shapes::compares(op) => Type::Bool,
         Expr::Binary { left, right, .. } => {
+            // A literal has the type of what it is put with.
+            let literal = |expr: &Expr| matches!(expr, Expr::Int(_) | Expr::Float(_));
+            match (literal(left), literal(right)) {
+                (true, false) => return inferred_zig_type(right, env, structs),
+                (false, true) => return inferred_zig_type(left, env, structs),
+                _ => {}
+            }
             let left = inferred_zig_type(left, env, structs);
             let right = inferred_zig_type(right, env, structs);
             if left == right {
@@ -1426,7 +1454,13 @@ fn inferred_zig_type(expr: &Expr, env: &Env, structs: &HashMap<String, StructDec
             }
         }
         Expr::Conditional { .. } => Type::Unknown,
-        Expr::Field { .. } => Type::Unknown,
+        Expr::Field { base, field } => match inferred_zig_type(base, env, structs) {
+            Type::Named(name) => structs
+                .get(&name)
+                .and_then(|decl| decl.fields.iter().find(|known| known.name == *field))
+                .map_or(Type::Unknown, |found| found.ty.clone()),
+            _ => Type::Unknown,
+        },
     }
 }
 

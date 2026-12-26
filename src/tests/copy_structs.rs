@@ -103,7 +103,6 @@ fn a_copy_struct_holds_only_copied_fields() {
         ("name: str", true),
         ("inner: Inner", true),
         ("items: Vec[i64]", false),
-        ("view: &[i64]", false),
         ("bag: Bag", false),
     ] {
         let source = format!(
@@ -118,6 +117,13 @@ fn a_copy_struct_holds_only_copied_fields() {
             assert!(found[0].1.contains("is marked @copy"), "{field}: {found:?}");
         }
     }
+}
+
+#[test]
+fn a_slice_in_a_copy_struct_is_one_mistake() {
+    let found = diagnostics("@copy\nstruct View:\n    items: &[i64]\n");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "reference_not_a_parameter");
 }
 
 #[test]

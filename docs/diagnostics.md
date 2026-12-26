@@ -249,7 +249,7 @@ so this index cannot quietly fall behind the checker.
 | `lent_value_given_away` | A parameter taken as `&T` or `&mut T` is returned, stored, or passed on by value. |
 | `lent_parameter_shadowed` | A local takes the name of a `&mut T` parameter. |
 | `lending_function_not_a_value` | A function with a `&mut T` parameter is used as a function value. |
-| `reference_not_a_parameter` | `&T` is written for a field, a local, or a result; only a parameter is lent a value. |
+| `reference_not_a_parameter` | `&T` is written for a field, a local, or a result, where only a parameter is lent a value; or a struct, a variant, or a tuple would hold a slice, `&[T]`, which it would outlive. Hold a `Vec[T]`, or keep the slice a parameter and hold a position in it. |
 | `trait_method_lends_to_change` | A trait's method takes `&mut T`, which is not supported yet. |
 
 ### Built-ins told a type, patterns, and layouts

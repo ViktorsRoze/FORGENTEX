@@ -301,76 +301,102 @@ fn bad(xs: &mut [u8]) -> void:
     assert!(json.contains("mutable call argument for 'fill' 'alias'"));
 }
 
-#[test]
-fn projection_alias_analysis_allows_disjoint_field_borrows() {
-    let source = "\
+/// A struct with two lists, and a function that is lent both to change.
+const PAIR: &str = "\
 struct Pair:
-    left: &mut [u8]
-    right: &mut [u8]
+    left: Vec[u8]
+    right: Vec[u8]
 
-fn ok(pair: Pair) -> void:
-    let left: &mut [u8] = pair.left
-    let right: &mut [u8] = pair.right
-    left[0] = 1
-    right[0] = 2
+fn fill(left: &mut Vec[u8], right: &mut Vec[u8]) -> void:
+    left[0] = right[0]
+
+";
+
+#[test]
+fn two_fields_of_a_struct_are_lent_at_once() {
+    let source =
+        format!("{PAIR}fn ok(pair: &mut Pair) -> void:\n    fill(pair.left, pair.right)\n");
+    assert_eq!(diagnostics(&source), Vec::new());
+}
+
+#[test]
+fn one_field_of_a_struct_is_not_lent_twice() {
+    let source =
+        format!("{PAIR}fn bad(pair: &mut Pair) -> void:\n    fill(pair.left, pair.left)\n");
+    let json = diagnostics_to_json(&diagnostics(&source));
+    assert!(
+        json.contains("\"error\": \"mutable_borrow_alias\""),
+        "{json}"
+    );
+    assert!(
+        json.contains("'fill' is lent `pair.left` to change as 'left', and `pair.left` as 'right'"),
+        "{json}"
+    );
+}
+
+/// Every problem a program has, by code.
+fn codes(source: &str) -> Vec<String> {
+    let found = diagnostics(source);
+    found.into_iter().map(|problem| problem.code).collect()
+}
+
+#[test]
+fn a_struct_holds_no_slice() {
+    for held in [
+        "&[u8]",
+        "&mut [u8]",
+        "&mut str",
+        "Option[&[u8]]",
+        "Vec[&[u8]]",
+        "[&[u8]; 2]",
+        "(i64, &[u8])",
+    ] {
+        let refused = ["reference_not_a_parameter"];
+        let in_a_field = format!("struct View:\n    data: {held}\n");
+        assert_eq!(codes(&in_a_field), refused, "{held}");
+        let in_a_variant = format!("enum View:\n    Nothing\n    Data({held})\n");
+        assert_eq!(codes(&in_a_variant), refused, "{held}");
+    }
+    let said = diagnostics("struct View:\n    data: &[u8]\n    at: usize\n");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(
+        said[0].message,
+        "'View.data' cannot hold `&[u8]`, which is borrowed: hold a `Vec[u8]`, or pass the slice to the functions that read it and hold a position in it"
+    );
+}
+
+#[test]
+fn a_generic_struct_is_not_filled_in_with_a_slice() {
+    let head = "struct Pair[A, B]:\n    a: A\n    b: B\n\n";
+    let refused = ["reference_not_a_parameter"];
+    for source in [
+        "fn f(p: Pair[&[u8], i64]) -> i64:\n    return p.b\n",
+        "fn f(p: (i64, &[u8])) -> i64:\n    return p.0\n",
+        "fn f(xs: &[u8]) -> i64:\n    return Pair(1, xs).a\n",
+        "fn f(xs: &[u8]) -> i64:\n    return (1, xs).0\n",
+    ] {
+        assert_eq!(codes(&format!("{head}{source}")), refused, "{source}");
+    }
+}
+
+#[test]
+fn what_only_mentions_a_slice_holds_none() {
+    // A function's type names what it takes; a position goes with a slice.
+    let source = "\
+struct Reader:
+    at: usize
+    read: Fn[&[u8], usize, u8]
+
+fn next(reader: &mut Reader, data: &[u8]) -> u8:
+    let read: Fn[&[u8], usize, u8] = reader.read
+    let byte: u8 = read(data, reader.at)
+    reader.at += 1
+    return byte
+
+fn first(xs: &[u8]) -> &[u8]:
+    return xs[0 .. 1]
 ";
     assert_eq!(diagnostics(source), Vec::new());
-}
-
-#[test]
-fn projection_alias_analysis_rejects_overlapping_field_borrows() {
-    let source = "\
-struct Pair:
-    left: &mut [u8]
-    right: &mut [u8]
-
-fn bad(pair: Pair) -> void:
-    let left: &mut [u8] = pair.left
-    let also_left: &mut [u8] = pair.left
-    left[0] = 1
-    also_left[0] = 2
-";
-    let json = diagnostics_to_json(&diagnostics(source));
-
-    assert!(
-        json.contains("\"error\": \"mutable_borrow_alias\""),
-        "{json}"
-    );
-    assert!(json.contains("live borrow alias 'also_left' of 'pair.left'"));
-}
-
-#[test]
-fn projection_alias_analysis_checks_call_arguments() {
-    let disjoint = "\
-struct Pair:
-    left: &mut [u8]
-    right: &mut [u8]
-
-fn fill(left: &mut [u8], right: &mut [u8]) -> void:
-    return
-
-fn ok(pair: Pair) -> void:
-    fill(pair.left, pair.right)
-";
-    assert_eq!(diagnostics(disjoint), Vec::new());
-
-    let overlapping = "\
-struct Pair:
-    left: &mut [u8]
-    right: &mut [u8]
-
-fn fill(left: &mut [u8], right: &mut [u8]) -> void:
-    return
-
-fn bad(pair: Pair) -> void:
-    fill(pair.left, pair.left)
-";
-    let json = diagnostics_to_json(&diagnostics(overlapping));
-    assert!(
-        json.contains("\"error\": \"mutable_borrow_alias\""),
-        "{json}"
-    );
-    assert!(json.contains("call to 'fill' aliases mutable borrow of 'pair.left'"));
 }
 
 #[test]

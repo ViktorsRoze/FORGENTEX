@@ -39,7 +39,7 @@ happened, newest first.
 | | Item |
 |---|---|
 | [x] | `&T` and `&mut T` parameters, for structs and every other type: [lending](ownership_model.md#lending) |
-| [ ] | A slice as a struct field is refused, as the charter decided; five examples hold one and need another shape first |
+| [x] | A slice as a struct field is refused, as the charter decided: [what a struct holds](ownership_model.md#what-a-struct-holds) |
 | [x] | Methods on a struct: any function whose first parameter is the struct, `order.total()` |
 | [x] | [Generic structs](type_system_v1.md#generic-structs) |
 | [x] | [Tuples](type_system_v1.md#tuples), and enum variants with several values |
@@ -51,6 +51,7 @@ happened, newest first.
 |---|---|
 | [x] | The interpreter repeats no work: a call, a read, and a change cost the same whatever the size of the data |
 | [ ] | The interpreter finds a variable by its place, not by its name: what is left of the gap to Python is spread over every step |
+| [x] | Loops over lists, lent parameters, tuples, and generic structs in native builds |
 | [ ] | Lists, maps, and text in native builds |
 
 ## Step 5: typed AI calls
@@ -63,6 +64,18 @@ happened, newest first.
 
 ## Progress
 
+- 2026-12-26: native builds take loops over lists, `&T` and `&mut T`, tuples,
+  generic structs, and variants with several values (`src/native_shapes.rs`).
+  A test builds one program that uses them all in C and in Zig, runs both, and
+  compares them with the interpreter. That found older faults, now fixed: a
+  slice of a struct did not compile in C, and in Zig neither did signed
+  division, a conversion of `i + 1`, or naming a struct that an exported
+  function takes. Lists, maps, and text need a runtime of their own underneath
+  and are the next piece.
+- 2026-12-26: a struct, a variant, a tuple, and what a generic struct is filled
+  in with may not hold a slice, which finishes step 3. Three examples hold a
+  `Vec` now, and the native media project holds a length and a position while
+  its functions take the slice.
 - 2026-12-26: `ask[T]` and `ask_all[T]`. The type is spelled out for the AI,
   its answer is read by the rules of `from_json`, and one that does not fit
   goes back once with why. Tried with Claude Code, Codex, and Antigravity: all

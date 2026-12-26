@@ -5,7 +5,7 @@ indentation-based for the first demo.
 
 ```forgentex
 struct AudioBlock:
-    samples: &[i16]
+    samples: Vec[i16]
     rate: u32
     channels: u8
 

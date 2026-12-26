@@ -676,6 +676,21 @@ impl<'a> Checker<'a> {
             }
         }
         for (at, ty, node) in written {
+            // In a declaration it is the field or the variant that is refused.
+            let declared = node.starts_with("@struct.") || node.starts_with("@enum.");
+            if let Some(filled) = self.filled_with_a_borrow(&ty).filter(|_| !declared) {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "reference_not_a_parameter",
+                        node,
+                        format!(
+                            "{at} fills in '{}' with a borrowed slice, and it holds values; use the owned type, `Vec[T]` for `&[T]`",
+                            filled.to_human()
+                        ),
+                    )
+                    .suggest("use_owned_type"),
+                );
+            }
             let Some((decl, given)) = self.wrong_type_args(&ty) else {
                 continue;
             };
@@ -689,6 +704,23 @@ impl<'a> Checker<'a> {
                 Diagnostic::new("struct_type_arguments", node, message)
                     .suggest("fix_type_arguments"),
             );
+        }
+    }
+
+    /// A generic struct or a tuple in this type that would hold a slice.
+    fn filled_with_a_borrow<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
+        match ty {
+            Type::Generic { name, args } => {
+                let holds = name == crate::ast::TUPLE || self.type_env.structs.contains_key(name);
+                if holds && args.iter().any(|arg| borrow_held_in(arg).is_some()) {
+                    return Some(ty);
+                }
+                args.iter().find_map(|arg| self.filled_with_a_borrow(arg))
+            }
+            Type::Array { elem, .. } | Type::Slice { elem, .. } | Type::Pointer { elem, .. } => {
+                self.filled_with_a_borrow(elem)
+            }
+            _ => None,
         }
     }
 
@@ -717,6 +749,10 @@ impl<'a> Checker<'a> {
     fn validate_copy_structs(&mut self) {
         for decl in self.program.structs().filter(|decl| decl.is_copy()) {
             for field in &decl.fields {
+                // A slice is refused in any struct, and reported as that.
+                if borrow_held_in(&field.ty).is_some() {
+                    continue;
+                }
                 // A type parameter is judged where the struct is filled in.
                 let copied = self.is_copied(&field.ty.with_params(&decl.type_params, &[]))
                     && !type_contains_borrow(&field.ty);
@@ -1474,6 +1510,30 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+    }
+
+    /// A struct owns what it holds. A slice in one would be a borrow that no
+    /// signature shows, and could outlive what it was taken from.
+    fn refuse_held_slice(&mut self, ty: &Type, place: &str, node: &str) {
+        let Some(slice) = borrow_held_in(ty) else {
+            return;
+        };
+        let owned = match slice {
+            Type::Slice { elem, .. } if is_text(elem) => "a `str`".to_string(),
+            Type::Slice { elem, .. } => format!("a `Vec[{}]`", elem.to_human()),
+            other => format!("a `{}`", other.to_human()),
+        };
+        self.diagnostics.push(
+            Diagnostic::new(
+                "reference_not_a_parameter",
+                node,
+                format!(
+                    "{place} cannot hold `{}`, which is borrowed: hold {owned}, or pass the slice to the functions that read it and hold a position in it",
+                    slice.to_human()
+                ),
+            )
+            .suggest("use_owned_type"),
+        );
     }
 
     fn refuse_stored_reference(&mut self, ty: &Type, place: &str, node: &str) {
@@ -3237,11 +3297,7 @@ impl<'a> Checker<'a> {
                         .iter()
                         .map(|arg| self.infer_expr(arg, locals, node))
                         .collect::<Vec<_>>();
-                    for (index, ty) in found.iter().enumerate() {
-                        if is_borrow_type(ty) {
-                            self.refuse_borrowed_part(index, ty, node);
-                        }
-                    }
+                    self.refuse_borrowed_parts("this tuple", &found, node);
                     return Type::tuple(found);
                 }
                 if let Some(struct_decl) = self.type_env.structs.get(name).copied() {
@@ -3252,6 +3308,7 @@ impl<'a> Checker<'a> {
                             .iter()
                             .map(|arg| self.infer_expr(arg, locals, node))
                             .collect();
+                        self.refuse_borrowed_parts(&format!("this '{name}'"), &inferred, node);
                         self.constructed_type(name, &inferred)
                             .and_then(|ty| self.struct_of(&ty))
                             .map(|decl| decl.fields.clone())
@@ -5208,20 +5265,26 @@ impl<'a> Checker<'a> {
         Type::Unknown
     }
 
-    /// A tuple holds values: a slice in one could outlive what it borrows.
-    fn refuse_borrowed_part(&mut self, index: usize, ty: &Type, node: &str) {
-        self.diagnostics.push(
-            Diagnostic::new(
-                "reference_not_a_parameter",
-                node,
-                format!(
-                    "part {} of this tuple is {}, which is borrowed; a tuple holds values, so give it a copy, as `clone(...)` makes",
-                    index + 1,
-                    ty.to_human()
-                ),
-            )
-            .suggest("use_owned_type"),
-        );
+    /// What is made here holds values: a slice in it could outlive what it
+    /// borrows from.
+    fn refuse_borrowed_parts(&mut self, made: &str, parts: &[Type], node: &str) {
+        for (index, part) in parts.iter().enumerate() {
+            if borrow_held_in(part).is_none() {
+                continue;
+            }
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "reference_not_a_parameter",
+                    node,
+                    format!(
+                        "part {} of {made} is {}, which is borrowed; it holds values, so give it a copy, as `.to_vec()` makes",
+                        index + 1,
+                        part.to_human()
+                    ),
+                )
+                .suggest("use_owned_type"),
+            );
+        }
     }
 
     /// The type of `operand?` from the operand's: the payload of an `Option`
@@ -6004,6 +6067,7 @@ impl<'a> Checker<'a> {
             for field in &decl.fields {
                 let place = format!("'{}.{}'", decl.name, field.name);
                 self.refuse_stored_reference(&field.ty, &place, &decl.id);
+                self.refuse_held_slice(&field.ty, &place, &decl.id);
             }
         }
         for decl in self.program.enums() {
@@ -6011,6 +6075,7 @@ impl<'a> Checker<'a> {
                 if let Some(payload) = &variant.payload {
                     let place = format!("'{}::{}'", decl.name, variant.name);
                     self.refuse_stored_reference(payload, &place, &decl.id);
+                    self.refuse_held_slice(payload, &place, &decl.id);
                 }
             }
         }
@@ -8852,6 +8917,18 @@ fn type_contains_borrow(ty: &Type) -> bool {
         | Type::Pointer { .. }
         | Type::Void
         | Type::Unknown => false,
+    }
+}
+
+/// The borrowed slice a value of this type would hold, if it would hold one. A
+/// function's type names what it takes and gives, and holds none of it.
+fn borrow_held_in(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Slice { .. } => Some(ty),
+        Type::Array { elem, .. } => borrow_held_in(elem),
+        Type::Generic { name, .. } if matches!(name.as_str(), "Fn" | "FnOnce") => None,
+        Type::Generic { args, .. } => args.iter().find_map(borrow_held_in),
+        _ => None,
     }
 }
 

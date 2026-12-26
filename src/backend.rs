@@ -342,9 +342,7 @@ pub(crate) fn generate_ready_backend_ir(input: &Path, backend: &str) -> Result<B
             ));
         }
         let mut project = load_project(input)?;
-        crate::monomorphize::monomorphize_project(&mut project)?;
-        crate::consts::inline_project(&mut project);
-        crate::closure_lower::lower_non_capturing_closures(&mut project);
+        crate::native_shapes::prepare(&mut project)?;
         return generate_ready_backend_ir_from_project(&project, backend);
     }
     let ir = generate_backend_ir(input)?;

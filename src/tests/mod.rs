@@ -84,6 +84,7 @@ mod method_traits;
 mod moonbit_run;
 mod native_build;
 mod native_capsule;
+mod native_shapes;
 mod net_run;
 mod node_run;
 mod notebook_render;

@@ -4301,9 +4301,9 @@ impl ExprParser {
             parse_format_string(&token)?
         } else if token.starts_with(|ch: char| ch.is_ascii_digit()) {
             parse_number(&token)?
-        } else if token.starts_with('$') {
+        } else if token.starts_with('$') && self.peek() != Some("(") {
             Expr::Var(token)
-        } else if is_identifier(&token) {
+        } else if is_identifier(&token) || token.starts_with('$') {
             if token.contains("::") && self.consume("[") {
                 let (trait_name, name) = token.split_once("::").unwrap();
                 Expr::TraitConst {
