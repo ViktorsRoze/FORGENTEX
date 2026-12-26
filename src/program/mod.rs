@@ -32,21 +32,61 @@ mod library;
 mod shapes;
 mod start;
 mod text_case;
+mod world;
 
 use shapes::{c_string, is_text, list_of, number, option_of, plain, text, Kind, Op, Shapes};
 
 pub use compile::{build, write_c};
+pub use world::Allowed;
+use world::{Part, Patterns};
 
 const RUNTIME: &str = include_str!("runtime.c");
 
-/// The C of a checked program, or what in it cannot be built yet.
-pub fn to_c(program: &Program) -> Result<String, Vec<String>> {
+/// Why a program was not built: each a line, with where in it.
+#[derive(Debug, Default)]
+pub struct Refused {
+    /// What a built program does not have yet.
+    pub missing: Vec<String>,
+    /// What it reaches that it was not given any of, by the option to add.
+    pub denied: Vec<String>,
+}
+
+impl Refused {
+    fn missing(what: &str) -> Self {
+        Self {
+            missing: vec![what.to_string()],
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut parts = Vec::new();
+        if !self.missing.is_empty() {
+            parts.push(format!(
+                "this program uses what a built program does not have yet; `fgx run` runs it:\n  - {}",
+                self.missing.join("\n  - ")
+            ));
+        }
+        if !self.denied.is_empty() {
+            parts.push(format!(
+                "this program reaches outside itself, and what it may reach is said when it is built; add:\n  {}",
+                self.denied.join("\n  ")
+            ));
+        }
+        f.write_str(&parts.join("\n"))
+    }
+}
+
+/// The C of a checked program that may reach what is `allowed`.
+pub fn to_c(program: &Program, allowed: &Allowed) -> Result<String, Refused> {
     let mut settled = program.clone();
     let types = crate::settle::program(&mut settled);
     let main = settled
         .find_function("main")
-        .ok_or_else(|| vec!["there is no `main` function to start".to_string()])?;
-    let mut builder = Builder::new(&settled, &types);
+        .ok_or_else(|| Refused::missing("there is no `main` function to start"))?;
+    let mut builder = Builder::new(&settled, &types, allowed);
     let start = builder.start(main);
     while let Some(job) = builder.waiting.pop_front() {
         builder.function(job);
@@ -65,16 +105,26 @@ pub fn to_c(program: &Program) -> Result<String, Vec<String>> {
             String::new()
         }
     };
-    if !builder.missing.is_empty() {
-        let named = |(what, places): (String, BTreeSet<String>)| {
+    if !builder.missing.is_empty() || !builder.denied.is_empty() {
+        let joined = |places: BTreeSet<String>| {
             let places = places.into_iter().collect::<Vec<_>>();
-            format!("{what} (in {})", places.join(", "))
+            places.join(", ")
         };
-        return Err(builder.missing.into_iter().map(named).collect());
+        let (missing, denied) = (builder.missing.into_iter(), builder.denied.into_iter());
+        return Err(Refused {
+            missing: missing
+                .map(|(what, places)| format!("{what} (in {})", joined(places)))
+                .collect(),
+            denied: denied
+                .map(|(option, places)| format!("{option:<24} for {}", joined(places)))
+                .collect(),
+        });
     }
-    let helpers = builder.helpers.into_values().collect::<String>();
+    let parts = builder.parts_code();
+    let helpers = builder.helpers.iter().map(|(_, code)| code.as_str());
+    let helpers = helpers.collect::<String>();
     Ok(format!(
-        "{RUNTIME}\n/* ---- The program's types */\n\n{declarations}\n/* ---- The library it uses */\n\n{helpers}\n/* ---- Its functions */\n\n{}\n{}\n{start}",
+        "{RUNTIME}{parts}\n/* ---- The program's types */\n\n{declarations}\n/* ---- The library it uses */\n\n{helpers}\n/* ---- Its functions */\n\n{}\n{}\n{start}",
         builder.protos, builder.bodies
     ))
 }
@@ -215,15 +265,21 @@ struct Builder<'p> {
     names: BTreeSet<String>,
     protos: String,
     bodies: String,
-    helpers: BTreeMap<String, String>,
+    /// The library's functions this program has, in the order they were first
+    /// needed.
+    helpers: Vec<(String, String)>,
+    parts: BTreeSet<Part>,
+    patterns: Patterns,
+    allowed: &'p Allowed,
     missing: BTreeMap<String, BTreeSet<String>>,
+    denied: BTreeMap<String, BTreeSet<String>>,
     f: Frame<'p>,
 }
 
 type Made<T> = Result<T, String>;
 
 impl<'p> Builder<'p> {
-    fn new(program: &'p Program, types: &'p ExprTypes) -> Self {
+    fn new(program: &'p Program, types: &'p ExprTypes, allowed: &'p Allowed) -> Self {
         Self {
             program,
             types,
@@ -233,8 +289,12 @@ impl<'p> Builder<'p> {
             names: BTreeSet::new(),
             protos: String::new(),
             bodies: String::new(),
-            helpers: BTreeMap::new(),
+            helpers: Vec::new(),
+            parts: BTreeSet::new(),
+            patterns: Patterns::default(),
+            allowed,
             missing: BTreeMap::new(),
+            denied: BTreeMap::new(),
             f: Frame::default(),
         }
     }

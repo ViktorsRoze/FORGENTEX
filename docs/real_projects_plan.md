@@ -53,6 +53,7 @@ happened, newest first.
 | [ ] | The interpreter finds a variable by its place, not by its name: what is left of the gap to Python is spread over every step |
 | [x] | Loops over lists, lent parameters, tuples, and generic structs in native builds |
 | [x] | Lists, maps, and text in native builds: `fgx build app.fgx --exe` |
+| [x] | Built programs reach files, web services, other programs, and the environment, each named when they are built |
 
 ## Step 5: typed AI calls
 
@@ -64,6 +65,14 @@ happened, newest first.
 
 ## Progress
 
+- 2026-12-26: a built program reads and writes files, asks web services, starts
+  other programs, reads JSON into the program's types, and has dates and
+  patterns, so [examples/real/weather](../examples/real/weather) is an
+  executable of 154 KB. What it may reach is said when it is built. Tested
+  against the run on random JSON, patterns, and dates, and with some 1,700 ways
+  to reach past a folder's limit; one, `list_dir("C:")`, did, and is closed. The
+  checker now refuses a function named like a built-in that answers every call,
+  such as `clone`: it could not be reached, and nothing said so.
 - 2026-12-26: `fgx build app.fgx --exe` ([built_programs.md](built_programs.md)):
   a whole program as an executable, with text, lists, maps, closures, traits,
   and everything else but the outside world. It is held to doing exactly what a

@@ -87,7 +87,7 @@ fn around_sigma() -> &'static (Vec<u32>, Vec<u32>) {
     })
 }
 
-fn ranges(codes: &[u32]) -> String {
+pub(super) fn ranges(codes: &[u32]) -> String {
     let mut out = String::new();
     let mut open: Option<(u32, u32)> = None;
     for code in codes {

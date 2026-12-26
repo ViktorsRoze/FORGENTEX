@@ -1,0 +1,33 @@
+# Web services, asked at the address `main` is given.
+import std.http
+
+fn told(result: Result[HttpResponse, str]) -> str effects [alloc]:
+    match result:
+        case Ok(page):
+            return f"{page.status} {page.headers.get_or("x-seen", "-")} {page.body}"
+        case Err(why):
+            return "! " + why
+
+
+fn main(at: str) -> void effects [network.http, io.write, alloc]:
+    let headers: Map[str, str] = {"Authorization": "secret \"quoted\" \\ back", "X-Note": "žē"}
+    println(told(http_get(at + "/plain?q=1&r=[a]")))
+    println(told(http_get(at + "/moved")))
+    println(told(http_get(at + "/away")))
+    println(told(http_get(at + "/loop")))
+    println(told(http_get(at + "/up/down/relative")))
+    println(told(http_get(at + "/gone")))
+    println(told(http_get(at + "/bytes")))
+    println(told(http_get(at + "/empty")))
+    println(told(http_post_json(at + "/post", "{\"a\": \"line\\nbreak \\\"q\\\"\", \"b\": \"žē\\\\\"}")))
+    println(told(http_post_json(at + "/moved", "{}")))
+    println(told(http_post_json(at + "/again", "[1]")))
+    println(told(http_request("PUT", at + "/post", headers.clone(), "tab\tand\nline")))
+    println(told(http_request("GET", at + "/headers", headers.clone(), "")))
+    println(told(http_request("GET", at + "/hop", headers, "")))
+    println(told(http_request("HEAD", at + "/plain", {}, "")))
+    println(told(http_request("get", at + "/plain", {}, "")))
+    println(told(http_request("GET", at + "/plain", {"bad name": "x"}, "")))
+    println(told(http_request("GET", at + "/plain", {"X": "a\nb"}, "")))
+    for url in ["ftp://x/y", "nothing", "http://", "http://user@host/", "http://host:x/", "http://host:99999/", "http://ho st/", "HTTP://127.0.0.1:1/closed"]:
+        println(told(http_get(url)).slice(0, 40))

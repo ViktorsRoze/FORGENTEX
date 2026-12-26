@@ -96,11 +96,8 @@ impl Decoder<'_> {
                     JsonValue::Float(value) => *value,
                     _ => return wrong("a number"),
                 };
-                Ok(Value::Float(if name == "f32" {
-                    f64::from(number as f32)
-                } else {
-                    number
-                }))
+                // An `f32` is computed with as an `f64` everywhere else too.
+                Ok(Value::Float(number))
             }
             Type::Primitive(name) => {
                 let number = match value {

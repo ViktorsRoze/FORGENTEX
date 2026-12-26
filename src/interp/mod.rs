@@ -8862,6 +8862,8 @@ fn quoted_json(value: &str) -> String {
 
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_JSON_VALUES: usize = 1_000_000;
+/// How deep and how large JSON may be, for a built program's reader too.
+pub(crate) const JSON_LIMITS: (usize, usize) = (MAX_JSON_DEPTH, MAX_JSON_VALUES);
 
 pub(crate) fn canonical_json(source: &str) -> Result<String, String> {
     require_serialized_size(source.len(), "core_serialize_json_canonical")?;

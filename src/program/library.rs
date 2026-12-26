@@ -109,10 +109,18 @@ impl<'p> Builder<'p> {
             }
             _ => {}
         }
+        if let (Some(("from_json", ty)), [source]) = (crate::builtins::typed_call(name), args) {
+            return self.read_as(&ty, source);
+        }
         let Some(decl) = header(name) else {
             return Err(format!("the built-in `{name}`"));
         };
-        if !COVERED.contains(&name) {
+        if name.starts_with("str_match") {
+            let ret = plain(&decl.ret);
+            return self.pattern(name, args, &ret);
+        }
+        let is_world = world::needs(name).is_some() || world::FREE.contains(&name);
+        if !COVERED.contains(&name) && !is_world {
             return Err(format!("the built-in `{name}`"));
         }
         let (_, params, ret) = self.bound_to(decl, args, want)?;
@@ -267,12 +275,14 @@ impl<'p> Builder<'p> {
 
     /// A function of this program's own C, put in it once, with `@NAME@`s
     /// filled in.
-    fn helper(&mut self, name: &str, code: &str, with: &[(&str, &str)]) -> String {
+    pub(super) fn helper(&mut self, name: &str, code: &str, with: &[(&str, &str)]) -> String {
         let mut code = code.to_string();
         for (from, to) in with {
             code = code.replace(&format!("@{from}@"), to);
         }
-        self.helpers.entry(name.to_string()).or_insert(code);
+        if !self.helpers.iter().any(|(own, _)| own == name) {
+            self.helpers.push((name.to_string(), code));
+        }
         name.to_string()
     }
 
@@ -287,7 +297,7 @@ impl<'p> Builder<'p> {
 
     /// The C of an `Option` that holds an owned value, and of one that does
     /// not.
-    fn option_codes(&mut self, option: &Type, held: &str) -> Made<(String, String)> {
+    pub(super) fn option_codes(&mut self, option: &Type, held: &str) -> Made<(String, String)> {
         let c = self.shapes.c(option)?;
         Ok((
             format!("({c}){{.tag = 1, .u.at1 = {held}}}"),
@@ -316,6 +326,10 @@ impl<'p> Builder<'p> {
                 format!("{function}({})", codes.join(", ")),
                 ret.clone(),
             ));
+        }
+        let mut vals = vals;
+        if let Some(made) = self.world(name, &mut vals, ret)? {
+            return Ok(made);
         }
         let types = vals.iter().map(|val| val.ty.clone()).collect::<Vec<_>>();
         let first = types.first().cloned().unwrap_or(Type::Void);
@@ -570,7 +584,7 @@ impl<'p> Builder<'p> {
     }
 
     /// A variable just filled in, which the statement now lets go of.
-    fn owned_temp(&mut self, code: String, ty: &Type) -> Made<Val> {
+    pub(super) fn owned_temp(&mut self, code: String, ty: &Type) -> Made<Val> {
         self.owns(&code, ty)?;
         Ok(Val {
             code,
@@ -610,9 +624,10 @@ impl<'p> Builder<'p> {
             "str_pad_right" => fresh(format!("fgx_pad({given}, false)")),
             "str_to_upper" | "str_to_lower" => {
                 let upper = name == "str_to_upper";
-                self.helpers
-                    .entry(name.to_string())
-                    .or_insert_with(|| text_case::code(upper));
+                if !self.helpers.iter().any(|(own, _)| own == name) {
+                    self.helpers
+                        .push((name.to_string(), text_case::code(upper)));
+                }
                 fresh(format!("lib_{name}({a})"))
             }
             "str_find" => {

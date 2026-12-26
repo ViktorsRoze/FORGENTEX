@@ -1,0 +1,100 @@
+# JSON into every kind of type, and what is said when it does not fit.
+struct Point:
+    x: i64
+    y: f64
+
+
+struct User:
+    name: str
+    age: u8
+    tags: Vec[str]
+    home: Option[Point]
+    seen: Map[str, i64]
+
+
+enum Shape:
+    Dot
+    Circle(f64)
+    Line(Point, Point)
+    Group(Vec[Shape])
+
+
+struct Page[T]:
+    items: Vec[T]
+    next: Option[u64]
+
+
+struct Odd:
+    pair: (i64, str)
+    done: bool
+    result: Result[i64, str]
+    deep: Option[Vec[Option[bool]]]
+
+
+fn user(text: str) -> str effects [alloc]:
+    match from_json[User](text):
+        case Ok(user):
+            return user.to_json()
+        case Err(why):
+            return why
+
+
+fn shapes(text: str) -> str effects [alloc]:
+    match from_json[Vec[Shape]](text):
+        case Ok(shapes):
+            return f"{shapes.len} {shapes.to_json()}"
+        case Err(why):
+            return why
+
+
+fn whole(text: str) -> str:
+    match from_json[i8](text):
+        case Ok(n):
+            return f"{n}"
+        case Err(why):
+            return why
+
+
+fn page(text: str) -> str effects [alloc]:
+    match from_json[Page[(str, f64)]](text):
+        case Ok(page):
+            return page.to_json()
+        case Err(why):
+            return why
+
+
+fn main() -> Result[void, str] effects [io.write, io.read, alloc]:
+    for text in ["{\"name\": \"Ada\", \"age\": 36, \"tags\": [\"a\", \"b\"], \"home\": {\"x\": 1, \"y\": 2}, \"seen\": {\"z\": 1, \"a\": 2}, \"more\": [1, {}]}", "{\"name\": \"B\", \"age\": 1, \"tags\": [], \"seen\": {}}", "{\"name\": \"B\", \"age\": 300, \"tags\": [], \"seen\": {}}", "{\"name\": 5}", "{\"name\": \"B\", \"age\": 1, \"tags\": [\"x\", null], \"seen\": {}}", "{\"name\": \"B\", \"age\": 1.5}", "{\"name\": \"B\"}", "{\"name\": \"B\", \"age\": 1, \"tags\": [], \"home\": {\"x\": 1}, \"seen\": {}}", "{\"name\": \"B\", \"age\": 1, \"tags\": [], \"seen\": {\"k \\\"q\\\"\": \"no\"}}", "[]", "null", "\"a text that is longer than twenty-four letters, žē\""]:
+        println(user(text))
+    for text in ["[\"Dot\", {\"Circle\": 2}, {\"Line\": [{\"x\": 1, \"y\": 1}, {\"x\": 2, \"y\": 2.5}]}, {\"Group\": [\"Dot\", {\"Group\": []}]}]", "[\"Square\"]", "[{\"Circle\": \"x\"}]", "[{\"Dot\": 1}]", "[{\"Circle\": 1, \"Dot\": 2}]", "[{\"Group\": [\"Dot\", {\"Circle\": null}]}]", "[7]"]:
+        println(shapes(text))
+    for text in ["127", "-128", "128", "-0", "1.0", "1e2", "18446744073709551615", "18446744073709551616", "-9223372036854775809", "true", "\"1\"", "", " ", "1 2", "01", "-", "1.", "1e", "nul", "{", "[1,]", "{\"a\":1,}", "{\"a\":1,\"a\":2}", "{\"a\" 1}", "[1 2]", "\"\\x\"", "\"\\ud800\"", "\"\\udc00\"", "\"\\u12g4\"", "\"open", "\"tab\there\"", "\n\n  žē ?"]:
+        println(whole(text))
+    println(page("{\"items\": [[\"a\", 1], [\"b\", 2.5]], \"next\": 18446744073709551615}"))
+    println(page("{\"items\": [[\"a\", 1, 2]]}"))
+    println(page("{\"items\": [[\"a\"]], \"next\": -1}"))
+    println(page("{\"items\": [], \"next\": -1}"))
+    let odd: Odd = from_json[Odd]("{\"pair\": [1, \"\\u00e9\\ud83e\\udd8a\\n\"], \"done\": true, \"result\": {\"err\": \"why\"}, \"deep\": [true, null]}")?
+    println(odd.to_json())
+    match from_json[Odd]("{\"pair\": [1, \"x\"], \"done\": true, \"result\": {\"no\": 1}}"):
+        case Ok(odd):
+            println("fits")
+        case Err(why):
+            println(why)
+    let text: str = "{\"user\": {\"roles\": [\"admin\", {\"id\": 7, \"w\": [1.50, null, true]}], \"na.me\": \"q\"}, \"\": 5}"
+    for path in ["", "user.roles[0]", "user.roles[1].id", "user.roles[1]", "user.roles[1].w[0]", "user.roles[9]", "user[\"na.me\"]", "user.nope", ".", "user.roles[x]", "user.roles[", "[0]", "user.roles[+1].w[1]"]:
+        println(f"{path}: {json_get(text, path).unwrap_or("nothing")}")
+    println(json_get("not json", "a").is_none())
+    let many: str = "[" + ",".join_many(5000) + "]"
+    println(from_json[Vec[i64]](many)?.sum())
+    println(from_json[Map[str, i64]](numbered(300))?.to_json().len)
+    println(from_json[str]("[".repeat(200)).to_json())
+    return from_json[void]("0")
+
+
+fn join_many(separator: str, count: i64) -> str effects [alloc]:
+    return range(0, count).map(|n: i64| f"{n}").join(separator)
+
+
+fn numbered(count: i64) -> str effects [alloc]:
+    return "{" + range(0, count).map(|n: i64| f"\"k{n * 7919 % 1000}\": {n}").join(", ") + "}"

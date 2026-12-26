@@ -51,17 +51,17 @@ fn executable(folder: &Path, name: &str) -> PathBuf {
 
 /// Build a program with the runtime's memory check in it.
 fn checked(source: &Path, folder: &Path, compiler: &str) -> PathBuf {
+    allowed(source, folder, compiler, &[])
+}
+
+/// The same, given what `--allow` names.
+fn allowed(source: &Path, folder: &Path, compiler: &str, allow: &[&str]) -> PathBuf {
     let name = source.file_stem().unwrap().to_str().unwrap();
     let program = executable(folder, name);
-    let wrote = fgx(&[
-        "build",
-        source.to_str().unwrap(),
-        "--exe",
-        "--emit",
-        "c",
-        "--out",
-        program.to_str().unwrap(),
-    ]);
+    let mut args = vec!["build", source.to_str().unwrap(), "--exe", "--emit", "c"];
+    args.extend(["--out", program.to_str().unwrap()]);
+    args.extend(allow.iter().flat_map(|word| ["--allow", word]));
+    let wrote = fgx(&args);
     assert!(wrote.status.success(), "{name}: {}", said(&wrote).1);
     let mut command = Command::new(compiler);
     command
@@ -115,7 +115,7 @@ fn a_built_program_prints_what_a_run_prints() {
     let mut sources = std::fs::read_dir("tests/built")
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.file_stem().is_some_and(|name| name != "stops"))
+        .filter(|path| path.extension().is_some() && !path.ends_with("stops.fgx"))
         .collect::<Vec<_>>();
     sources.push("examples/programs/leaderboard.fgx".into());
     sources.push("examples/programs/stock_report.fgx".into());
@@ -229,7 +229,7 @@ fn what_cannot_be_built_is_refused_by_name() {
     let source = folder.join("reads.fgx");
     std::fs::write(
         &source,
-        "struct User:\n    name: str\n\n\nfn load(path: str) -> Result[User, str] effects [fs.read]:\n    return from_json[User](read_file(path)?)\n\n\nfn main() -> Result[void, str] effects [fs.read, io.write]:\n    println(load(\"a.json\")?.name)\n    println(\"Ab\".matches(\"[a-z]\"))\n    return Ok()\n",
+        "struct Fixed:\n    at: [f64; 3]\n\n\nfn load(path: str, pattern: str) -> Result[Fixed, str] effects [fs.read, io.write]:\n    let text: str = read_file(path)?\n    println(text.matches(pattern))\n    return from_json[Fixed](text)\n\n\nfn main() -> Result[void, str] effects [fs.read, network.http, env.read, io.write, alloc]:\n    println(load(\"a.json\", \"[a-z]\")?.at.len)\n    println(http_exchange(\"GET\", \"http://x/\", {}, \"\")?.len)\n    println(env_get(\"HOME\").is_none())\n    return Ok()\n",
     )
     .unwrap();
     let out = folder.join("reads");
@@ -244,8 +244,12 @@ fn what_cannot_be_built_is_refused_by_name() {
     assert_eq!(refused.2, Some(1));
     for line in [
         "`fgx run` runs it",
-        "the built-in `from_json[User]` (in load)",
-        "the built-in `str_matches` (in main)",
+        "the built-in `from_json[Fixed]`, which reads a list of a fixed length (in load)",
+        "the built-in `str_matches` with a pattern that is not written in the call or a const (in load)",
+        "what it may reach is said when it is built",
+        "--allow fs.read:FOLDER   for `read_file` in load",
+        "--allow net:HOST         for `http_exchange` in main",
+        "--allow env:NAME         for `env_get` in main",
     ] {
         assert!(refused.1.contains(line), "{line}: {}", refused.1);
     }
@@ -270,5 +274,285 @@ fn what_cannot_be_built_is_refused_by_name() {
         refused.1
     );
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "int mine;\n");
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Run a program both ways, each in an empty folder of its own, and compare.
+/// Gives what was printed.
+fn compare_in(
+    folder: &Path,
+    source: &Path,
+    program: &Path,
+    allow: &[&str],
+    args: &[&str],
+) -> String {
+    let name = source.file_stem().unwrap().to_str().unwrap();
+    let source = std::fs::canonicalize(source).unwrap();
+    let mut all = vec!["run", source.to_str().unwrap()];
+    all.extend(allow.iter().flat_map(|word| ["--allow", word]));
+    all.push("--");
+    all.extend(args);
+    let in_own = |way: &str, command: &mut Command| {
+        let place = folder.join(format!("{name}_{way}"));
+        let _ = std::fs::remove_dir_all(&place);
+        std::fs::create_dir_all(&place).unwrap();
+        let done = command.current_dir(place).env("FGX_TEST_WORD", "žē word");
+        said(&done.output().expect("it starts"))
+    };
+    let run = in_own("run", Command::new(env!("CARGO_BIN_EXE_fgx")).args(&all));
+    let mut built = in_own("built", Command::new(program).args(args));
+    let (before, left) = built.1.rsplit_once("memory: ").expect("a memory check");
+    // Each says what would have allowed it.
+    let before = before.replace(
+        "this program was built with; build it with",
+        "this run was given; add",
+    );
+    if !run.1.contains("trap: ") {
+        assert_eq!(left.trim(), "0 left", "{name}");
+    }
+    built.1 = before;
+    assert_eq!(built, run, "{name}");
+    run.0
+}
+
+#[test]
+fn a_built_program_reaches_what_a_run_does() {
+    let Some(compiler) = compiler() else { return };
+    let folder = folder("world");
+    let world = Path::new("tests/built/world");
+    std::thread::scope(|scope| {
+        for (name, allow) in [
+            ("json", &[][..]),
+            ("dates", &[][..]),
+            ("patterns", &[][..]),
+            ("files", &["fs.read:.", "fs.write:work"][..]),
+        ] {
+            let folder = &folder;
+            scope.spawn(move || {
+                let source = world.join(name).with_extension("fgx");
+                let program = allowed(&source, folder, compiler, allow);
+                let printed = compare_in(folder, &source, &program, allow, &[]);
+                assert!(printed.lines().count() > 20, "{name}: {printed}");
+            });
+        }
+        scope.spawn(|| {
+            let child = checked(&world.join("child.fgx"), &folder, compiler);
+            let child = child.to_str().unwrap();
+            let start = format!("run:{child}");
+            let allow = [
+                start.as_str(),
+                "run:no-such-program-here,env:FGX_TEST_WORD,env:FGX_TEST_NONE",
+            ];
+            let source = world.join("programs.fgx");
+            let program = allowed(&source, &folder, compiler, &allow);
+            let printed = compare_in(&folder, &source, &program, &allow, &[child]);
+            assert!(printed.contains("0123") || printed.contains("1100000 100000"));
+            assert!(printed.contains("žē word"), "{printed}");
+        });
+    });
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A server that answers by the path it is asked for, on a port of its own.
+fn serve() -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut asked = Vec::new();
+            let mut bytes = [0; 4096];
+            let (head, body) = loop {
+                let got = stream.read(&mut bytes).unwrap_or(0);
+                asked.extend_from_slice(&bytes[..got]);
+                let text = String::from_utf8_lossy(&asked).into_owned();
+                let whole = text.split_once("\r\n\r\n").and_then(|(head, body)| {
+                    let length = head.lines().find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|length| length.parse::<usize>().ok())
+                    });
+                    (body.len() >= length.unwrap_or(0))
+                        .then(|| (head.to_string(), body.to_string()))
+                });
+                match whole {
+                    Some(whole) => break whole,
+                    None if got == 0 => break (text, String::new()),
+                    None => {}
+                }
+            };
+            let first = head.lines().next().unwrap_or_default().to_string();
+            let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+            let moved = |code: u16, to: String| (code, format!("Location: {to}\r\n"), Vec::new());
+            let other = format!("http://localhost:{port}/headers");
+            let (code, more, answer) = match path.as_str() {
+                "/moved" => moved(302, "/plain?moved".to_string()),
+                "/away" => moved(301, other),
+                "/hop" => moved(307, other),
+                "/loop" => moved(302, "/loop".to_string()),
+                "/again" => moved(308, "/post".to_string()),
+                "/up/down/relative" => moved(303, "other?x#y".to_string()),
+                "/gone" => (404, String::new(), b"not here".to_vec()),
+                "/bytes" => (200, String::new(), vec![0xff, 0xfe, 0]),
+                "/empty" => (204, String::new(), Vec::new()),
+                _ => {
+                    // The headers that matter here, whatever order they come in.
+                    let mut seen = head
+                        .lines()
+                        .filter(|line| {
+                            let line = line.to_ascii_lowercase();
+                            ["authorization", "content-type", "x-note", "user-agent"]
+                                .iter()
+                                .any(|name| line.starts_with(name))
+                        })
+                        .collect::<Vec<_>>();
+                    seen.sort_unstable();
+                    let answer = format!("{first} {} [{body}]", seen.join(" "));
+                    (200, "X-Seen:  padded \r\n".to_string(), answer.into_bytes())
+                }
+            };
+            let answer = if first.starts_with("HEAD") {
+                Vec::new()
+            } else {
+                answer
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} Said\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            );
+            let _ = stream.write_all(&answer);
+        }
+    });
+    port
+}
+
+#[test]
+fn a_built_program_asks_the_web_as_a_run_does() {
+    let Some(compiler) = compiler() else { return };
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("no curl: the web is not tested here");
+        return;
+    }
+    let folder = folder("web");
+    let source = Path::new("tests/built/world/web.fgx");
+    let allow = ["net:127.0.0.1", "net:localhost", "net:host"];
+    let program = allowed(source, &folder, compiler, &allow);
+    let at = format!("http://127.0.0.1:{}", serve());
+    let printed = compare_in(&folder, source, &program, &allow, &[&at]);
+    assert!(
+        printed.contains("200 padded GET /plain?q=1&r=[a]"),
+        "{printed}"
+    );
+    assert!(printed.contains("more than 5 redirects"), "{printed}");
+    // The secret went to the first host, and not on to the other.
+    assert_eq!(printed.matches("secret").count(), 2, "{printed}");
+    // A host it was not built to reach stops it.
+    let program = allowed(source, &folder, compiler, &["net:example.com"]);
+    let stopped = said(&Command::new(program).arg(&at).output().unwrap());
+    assert!(
+        stopped.1.contains("net_denied: this program was not built to reach 127.0.0.1; build it with `--allow net:127.0.0.1`"),
+        "{}",
+        stopped.1
+    );
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
+fn a_built_program_stays_in_its_folders() {
+    let Some(compiler) = compiler() else { return };
+    let folder = folder("limits");
+    let source = folder.join("tries.fgx");
+    std::fs::write(
+        &source,
+        "fn main(what: str, path: str) -> void effects [fs.read, fs.write, io.write, alloc]:\n    match what:\n        case \"read\":\n            println(read_file(path).to_json())\n        case \"list\":\n            println(list_dir(path).to_json())\n        case \"write\":\n            println(write_file(path, \"new\").to_json())\n        case _:\n            println(remove_file(path).to_json())\n",
+    )
+    .unwrap();
+    let allow = ["fs.read:in/data", "fs.write:in/data/sub"];
+    let program = allowed(&source, &folder, compiler, &allow);
+    for name in ["in/data/sub", "in/data2", "secret"] {
+        std::fs::create_dir_all(folder.join(name)).unwrap();
+    }
+    for name in [
+        "in/data/a.txt",
+        "in/data2/b.txt",
+        "secret/s.txt",
+        "in/data/sub/c.txt",
+    ] {
+        std::fs::write(folder.join(name), name).unwrap();
+    }
+    let outside = folder.join("secret").join("s.txt");
+    let outside = outside.to_str().unwrap();
+    let inside = std::fs::canonicalize(folder.join("in/data/a.txt")).unwrap();
+    let mut tries = vec![
+        ("read", "in/data/a.txt", true),
+        ("read", "in/data/sub/../a.txt", true),
+        ("read", inside.to_str().unwrap(), true),
+        ("read", "in/data/missing", true),
+        ("list", "in/data", true),
+        ("write", "in/data/sub/d.txt", true),
+        ("remove", "in/data/sub/d.txt", true),
+        ("read", "secret/s.txt", false),
+        ("read", outside, false),
+        ("read", "in/data/../../secret/s.txt", false),
+        ("read", "in/data2/b.txt", false),
+        ("list", ".", false),
+        ("list", "in/data/..", false),
+        ("write", "in/data/a.txt", false),
+        ("write", "in/data/sub/../x", false),
+        ("write", "in/data/sub2", false),
+        ("remove", "in/data/a.txt", false),
+        ("read", "", false),
+    ];
+    if cfg!(windows) {
+        // The folder this runs in, on that disk; and never the disk's own.
+        tries.extend([("list", "C:", false), ("read", "C:secret/s.txt", false)]);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(folder.join("secret"), folder.join("in/data/out")).unwrap();
+        tries.extend([
+            ("read", "in/data/out/s.txt", false),
+            ("list", "in/data/out", false),
+        ]);
+    }
+    for (what, path, may) in tries {
+        let done = Command::new(&program)
+            .args([what, path])
+            .current_dir(&folder)
+            .output();
+        let done = said(&done.unwrap());
+        assert_eq!(
+            done.1.contains("trap: io_denied"),
+            !may,
+            "{what} {path}: {done:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// Windows starts a `.bat` by its shell, where an argument can be a command.
+#[cfg(windows)]
+#[test]
+fn a_built_program_starts_no_shell_script() {
+    let Some(compiler) = compiler() else { return };
+    let folder = folder("script");
+    let script = folder.join("greet.bat");
+    std::fs::write(&script, "@echo started\r\n").unwrap();
+    let source = folder.join("starts.fgx");
+    std::fs::write(
+        &source,
+        "import std.process\n\nfn main(program: str) -> void effects [process.run, io.write, alloc]:\n    match run_program(program, [\"\\\" & echo and more\"]):\n        case Ok(done):\n            println(done.out)\n        case Err(why):\n            println(\"! \" + why)\n",
+    )
+    .unwrap();
+    for name in ["greet.bat", "greet.BAT", "greet.bat."] {
+        let path = folder.join(name);
+        let path = path.to_str().unwrap();
+        let program = allowed(&source, &folder, compiler, &[&format!("run:{path}")]);
+        let done = said(&Command::new(program).arg(path).output().unwrap());
+        assert!(done.0.starts_with("! "), "{name}: {done:?}");
+        assert!(!done.0.contains("started"), "{name}: {done:?}");
+    }
     let _ = std::fs::remove_dir_all(folder);
 }

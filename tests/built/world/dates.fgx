@@ -1,0 +1,16 @@
+# Instants written and read by every field.
+fn main() -> void effects [io.write, alloc]:
+    let all: str = "%Y-%m-%d %H:%M:%S.%L|%a|%A|%b|%B|%j|%s|%%|ž"
+    for ms in [0, 1, -1, 86399999, 951782400000, 951868800000, 1766700000123, -62135596800000, 253402300799999, -2208988800000, 4102444800000, 1709164800000, -99999999999999]:
+        println(time_format(ms, all))
+    for at: i64 in 0 .. 60:
+        let ms: i64 = (at - 20) * 987654321987
+        let day: str = time_format(ms, "%Y-%m-%d %H:%M:%S")
+        println(f"{day} {time_parse(day, "%Y-%m-%d %H:%M:%S").unwrap_or(-1)}")
+    for text in ["2026-12-26", "2026-1-2", "2024-02-29", "2023-02-29", "2023-13-01", "2023-00-01", "2023-04-31", "", "2026-12-26 ", "abcd-ef-gh", "0000-01-01", "2026-12-0"]:
+        println(f"{text}: {time_parse(text, "%Y-%m-%d").unwrap_or(-1)}")
+    println(time_parse("Sat 05 DEC 2026 07:08:09.5", "%a %d %b %Y %H:%M:%S.%L").unwrap_or(-1))
+    println(time_parse("saturday, december 5", "%A, %B %d").unwrap_or(-1))
+    println(time_parse("1700000000.250", "%s.%L").unwrap_or(-1))
+    println(time_parse("100%", "%s%%").unwrap_or(-1))
+    println(time_parse("24:00", "%H:%M").is_none())

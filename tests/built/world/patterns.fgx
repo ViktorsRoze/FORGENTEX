@@ -1,0 +1,21 @@
+# Patterns, made into tables when the program is built.
+const WORD: str = "\\b\\w+\\b"
+
+
+fn main() -> void effects [io.write, alloc]:
+    for text in ["tel 67-123, 5-9", "", "no digits", "žēna_1 Ķīpsala x", "aaa\nbab\nab", "a.b.c", "2026-12-26", "Straße STRASSE", "((nested) (groups))", "   ", "\t\n", "🦊 fox 🦊"]:
+        println(f"[{text.match_first("\\d+-\\d+").unwrap_or("-")}] {text.match_all(WORD).to_json()} {text.matches("^a+$")} {text.matches("(?m)^a+$")}")
+        println(text.match_replace("(\\d+)-(\\d+)", "$2/$1/$0/$$/$9"))
+        println(text.match_replace("", "."))
+        println(text.match_all("a*").to_json())
+        println(text.match_groups("(a)|(b)|([^\\s\\w])").to_json())
+        println(text.match_all("(?i)straße|[k-m]|É").to_json())
+        println(text.match_all("[^a-z\\d\\s]{1,2}?").to_json())
+        println(text.match_all("(?:ab|a|b){2,3}").to_json())
+        println(text.match_all("\\W+").to_json())
+        println(text.match_all("\\B.").len)
+        println(text.match_first("(\\w)(\\w*?)(\\w)$").unwrap_or("none"))
+        println(text.match_replace("(?m)$", "<"))
+    println("2026-12-26".match_groups("(\\d{4})-(\\d\\d)-(\\d\\d)(x)?").to_json())
+    println("a".repeat(3000).match_all("(a*)*b").len)
+    println("x".repeat(2000).matches("(x+x+)+y"))

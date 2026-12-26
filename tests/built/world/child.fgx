@@ -1,0 +1,6 @@
+# Started by programs.fgx: tells what it was given.
+fn main(words: Vec[str]) -> i64 effects [io.read, io.write, alloc]:
+    let input: str = read_input()
+    println(f"{words.to_json()} {input.len} {input.lines().len}")
+    eprintln("a word aside, žē")
+    return i64(words.len)

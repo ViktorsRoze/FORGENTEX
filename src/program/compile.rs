@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Allowed;
 use crate::ast::Program;
 use crate::native_build::{detect_toolchain, run_with_path};
 
@@ -13,15 +14,8 @@ pub struct Built {
 
 /// Write the C of a checked program beside where the program goes, `out`, as
 /// one file any C compiler with GNU's extensions builds.
-pub fn write_c(program: &Program, out: &Path) -> Result<PathBuf, String> {
-    let code = super::to_c(program).map_err(|missing| {
-        let mut lines = vec![
-            "this program uses what a built program does not have yet; `fgx run` runs it:"
-                .to_string(),
-        ];
-        lines.extend(missing.into_iter().map(|what| format!("  - {what}")));
-        lines.join("\n")
-    })?;
+pub fn write_c(program: &Program, allowed: &Allowed, out: &Path) -> Result<PathBuf, String> {
+    let code = super::to_c(program, allowed).map_err(|refused| refused.to_string())?;
     if let Some(folder) = out.parent().filter(|folder| !folder.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder)
             .map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
@@ -38,10 +32,11 @@ pub fn write_c(program: &Program, out: &Path) -> Result<PathBuf, String> {
     Ok(source)
 }
 
-/// Build a checked program as an executable at `out`.
-pub fn build(program: &Program, out: &Path) -> Result<Built, String> {
+/// Build a checked program as an executable at `out`, to reach what is
+/// `allowed`.
+pub fn build(program: &Program, allowed: &Allowed, out: &Path) -> Result<Built, String> {
     let (command, compiler) = compiler()?;
-    let source = write_c(program, out)?;
+    let source = write_c(program, allowed, out)?;
     let mut argv = command;
     argv.extend(FLAGS.iter().map(|flag| flag.to_string()));
     argv.extend([

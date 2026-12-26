@@ -309,6 +309,12 @@ _Noreturn FGX void fgx_trap_text(const char *code, fgx_str text) {
 }
 
 #define FGX_TEXT(literal) ((fgx_str){NULL, literal, sizeof(literal) - 1})
+#define FGX_CONST_TEXT(literal) {NULL, literal, sizeof(literal) - 1}
+#define FGX_WORD_(x) #x
+#define FGX_WORD(x) FGX_WORD_(x)
+
+/* Something the program was built to reach; a list of them ends with none. */
+typedef struct { const char *at; size_t len; } fgx_grant;
 
 FGX_FAST fgx_str keep_str(fgx_str text) {
     if (text.own) text.own->owners++;
@@ -622,6 +628,32 @@ FGX bool fgx_is_utf8(const uint8_t *at, size_t len) {
         i += more + 1;
     }
     return true;
+}
+
+/* Bytes from outside as text, with U+FFFD for what is not UTF-8. */
+FGX fgx_str fgx_whole_text(const char *from, size_t len) {
+    fgx_buffer out = {0};
+    if (!len || fgx_is_utf8((const uint8_t *)from, len)) return fgx_copy_text(from, len);
+    for (size_t at = 0; at < len;) {
+        const uint8_t *next = (const uint8_t *)from + at;
+        uint8_t first = next[0];
+        size_t most = first < 0x80 ? 1 : first >= 0xc2 && first < 0xe0 ? 2 : (first & 0xf0) == 0xe0 ? 3 : first >= 0xf0 && first < 0xf5 ? 4 : 0, have = 1;
+        /* As much as could start a character is one mistake. */
+        for (; have < most && at + have < len; have++) {
+            uint8_t low = 0x80, high = 0xbf;
+            if (have == 1) {
+                if (first == 0xe0) low = 0xa0;
+                if (first == 0xed) high = 0x9f;
+                if (first == 0xf0) low = 0x90;
+                if (first == 0xf4) high = 0x8f;
+            }
+            if (next[have] < low || next[have] > high) break;
+        }
+        if (have == most) fgx_put(&out, from + at, have);
+        else fgx_put(&out, "\xef\xbf\xbd", 3);
+        at += have;
+    }
+    return fgx_finish(&out);
 }
 
 /* ---- Showing values */

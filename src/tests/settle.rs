@@ -197,3 +197,18 @@ fn what_is_put_into_a_list_or_a_map_is_what_it_holds() {
         "13"
     );
 }
+
+#[test]
+fn a_function_cannot_have_a_name_that_never_reaches_it() {
+    let source = "fn clone(a: i64) -> i64:\n    return a * 2\n\nfn sum(a: i64) -> i64:\n    return a\n\nfn main() -> i64:\n    return clone(4) + sum(1)\n";
+    let found = crate::typecheck::check(&parse_human(source).unwrap());
+    let lines = found
+        .iter()
+        .map(crate::diag::diagnostic_line)
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("function_name_taken") && lines[0].contains("'clone' is a built-in"),
+        "{lines:?}"
+    );
+}

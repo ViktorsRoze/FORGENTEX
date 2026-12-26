@@ -38,11 +38,11 @@ enum Node {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Class {
-    negated: bool,
-    ranges: Vec<(char, char)>,
+pub(crate) struct Class {
+    pub(crate) negated: bool,
+    pub(crate) ranges: Vec<(char, char)>,
     /// `\d`, `\w`, `\s` and their opposites, inside the brackets or alone.
-    kinds: Vec<(char, bool)>,
+    pub(crate) kinds: Vec<(char, bool)>,
 }
 
 impl Class {
@@ -82,7 +82,7 @@ fn upper(ch: char) -> char {
 }
 
 #[derive(Clone, Debug)]
-enum Step {
+pub(crate) enum Step {
     Char(char),
     Any,
     Class(Class),
@@ -135,6 +135,21 @@ impl Regex {
         regex.push(Step::Save(1))?;
         regex.push(Step::Done)?;
         Ok(regex)
+    }
+
+    /// The program a pattern became, for one built into another program.
+    pub(crate) fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// How many groups there are, the whole match included.
+    pub(crate) fn groups(&self) -> usize {
+        self.groups
+    }
+
+    /// Whether case is ignored, and whether `^` and `$` are a line's ends.
+    pub(crate) fn flags(&self) -> (bool, bool) {
+        (self.fold, self.lines)
     }
 
     fn push(&mut self, step: Step) -> Result<usize, String> {

@@ -26,7 +26,9 @@ a clock that counts from 0. `--allow` names what a run is given:
 | `ai:claude`, `ai:codex/MODEL` | asking that AI, as [asking an AI](asking_ai.md) describes |
 
 Separate several with commas, or repeat the option. `--allow` also gives the
-run the real clock. It works for `fgx run` and `fgx notebook run`.
+run the real clock. It works for `fgx run` and `fgx notebook run`, and
+`fgx build --exe` makes it part of the program
+([built_programs.md](built_programs.md#what-it-may-reach)).
 
 Two kinds of trouble are kept apart:
 

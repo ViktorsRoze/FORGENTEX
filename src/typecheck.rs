@@ -810,6 +810,7 @@ impl<'a> Checker<'a> {
     fn check_program(&mut self) {
         self.check_consts();
         self.validate_builtin_type_names();
+        self.check_function_names();
         self.validate_copy_structs();
         self.check_struct_type_args();
         self.validate_traits();
@@ -821,6 +822,28 @@ impl<'a> Checker<'a> {
         }
         self.check_effects();
         self.check_declared_lending();
+    }
+
+    /// The built-ins in `builtins.rs` give their names up to a program that
+    /// declares its own. The ones typed by hand answer every call by their
+    /// name, so a function that has one could never be reached.
+    fn check_function_names(&mut self) {
+        for function in self.program.functions() {
+            let name = function.name.as_str();
+            if !crate::builtins::HAND_TYPED.contains(&name) {
+                continue;
+            }
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "function_name_taken",
+                    &function.id,
+                    format!(
+                        "'{name}' is a built-in, and a call of `{name}(...)` always reaches it; give this function another name"
+                    ),
+                )
+                .suggest("rename_function"),
+            );
+        }
     }
 
     /// A const has a written scalar or text type and a value known before the

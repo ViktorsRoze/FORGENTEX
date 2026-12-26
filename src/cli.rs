@@ -1431,6 +1431,33 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a program is built to reach, by the `--allow` words a run is given.
+fn allowed_to_reach(args: &[String]) -> Result<crate::program::Allowed, String> {
+    let mut allowed = crate::program::Allowed::default();
+    let Some(grants) = live_grants(args)? else {
+        return Ok(allowed);
+    };
+    let asks = |word: &&String| word.starts_with("ai:") || *word == "ai" || *word == "capsules";
+    let given = args.windows(2).filter(|pair| pair[0] == "--allow");
+    if let Some(word) = given.flat_map(|pair| &pair[1..]).find(asks) {
+        return Err(format!(
+            "a built program cannot use `--allow {word}` yet; `fgx run` can"
+        ));
+    }
+    for grant in grants.fs {
+        let (word, folder) = grant.split_once(':').unwrap_or((&grant, ""));
+        let given = match word {
+            "fs.read" => &mut allowed.read,
+            _ => &mut allowed.write,
+        };
+        given.push(folder.to_string());
+    }
+    allowed.ask = grants.net;
+    allowed.see = grants.env;
+    allowed.run = grants.run;
+    Ok(allowed)
+}
+
 /// `fgx build app.fgx --exe`: the program as an executable of its own.
 fn cmd_build_program(file: &str, args: &[String]) -> Result<(), String> {
     if Path::new(file).is_dir() {
@@ -1457,10 +1484,11 @@ fn cmd_build_program(file: &str, args: &[String]) -> Result<(), String> {
         true => out.with_extension("exe"),
         false => out,
     };
+    let allowed = allowed_to_reach(args)?;
     match option_value(args, "--emit") {
         None => {}
         Some("c") => {
-            let source = crate::program::write_c(&linked.program, &out)?;
+            let source = crate::program::write_c(&linked.program, &allowed, &out)?;
             println!("wrote {}", source.display());
             return Ok(());
         }
@@ -1470,13 +1498,17 @@ fn cmd_build_program(file: &str, args: &[String]) -> Result<(), String> {
             ));
         }
     }
-    let built = crate::program::build(&linked.program, &out)?;
+    let built = crate::program::build(&linked.program, &allowed, &out)?;
     println!(
         "built {} ({} KB) with {}",
         out.display(),
         built.bytes.div_ceil(1024),
         built.compiler
     );
+    let reach = allowed.words();
+    if !reach.is_empty() {
+        println!("it may reach {}, and nothing else", reach.join(", "));
+    }
     Ok(())
 }
 
@@ -3858,7 +3890,7 @@ Commands:\n\
   fgx compress <file> [--emit] [--json]\n\
   fgx codebook build|check|measure|stats|encode|decode [project|input] [--codebook <file>] [--previous <file>] [--out <file>] [--budget <n>] [--cryptic] [--force-codebook] [--json]\n\
   fgx token-report <file> [--json]\n\
-  fgx build <file> --exe [--out <path>] [--emit c]\n\
+  fgx build <file> --exe [--out <path>] [--allow fs.read:DIR,fs.write:DIR,net:HOST,run:PROGRAM,env:NAME] [--emit c]\n\
   fgx build <project> --native [--emit obj|shared] [--out <dir>] [--json]\n\
   fgx edit-bench <file> [--edits <n>] [--json]\n\
   fgx capsule-tokens <file> [--json]\n\

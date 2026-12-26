@@ -1,0 +1,52 @@
+# Files, in the folder the program is started in; it was given that one only.
+fn told(what: str, result: Result[void, str]) -> void effects [io.write]:
+    match result:
+        case Ok(done):
+            println(what + ": done")
+        case Err(why):
+            println(f"{what}: {why}")
+
+
+fn text_of(path: str) -> str effects [fs.read]:
+    match read_file(path):
+        case Ok(text):
+            return text
+        case Err(why):
+            return "! " + why
+
+
+fn main() -> Result[void, str] effects [fs.read, fs.write, io.write, alloc]:
+    told("make", make_dir("work/deep/er"))
+    told("make again", make_dir("work/deep/er/"))
+    told("write", write_file("work/a.txt", "one\nžē 🦊\n"))
+    told("append", append_file("work/a.txt", "two"))
+    told("append new", append_file("work/b ž.txt", "new"))
+    told("bytes", write_bytes("work/raw.bin", [0, 255, 10, 13, 200]))
+    told("empty", write_file("work/none", ""))
+    print(text_of("work/a.txt"))
+    println("")
+    println(text_of("work/b ž.txt") + "|" + text_of("work/none") + "|")
+    println(text_of("work/raw.bin"))
+    println(text_of("work/missing.txt"))
+    println(text_of("work/missing/x.txt"))
+    println(read_bytes("work/raw.bin")?.to_json())
+    println(read_bytes("work/none")?.len)
+    println(list_dir("work")?.join(","))
+    println(list_dir("work/")?.len)
+    println(list_dir("work/deep/er")?.len)
+    println(list_dir("work/no").to_json())
+    println(f"{file_exists("work/a.txt")} {file_exists("work")} {dir_exists("work")} {dir_exists("work/a.txt")} {file_exists("work/x")}")
+    println(text_of("work/deep/../a.txt").len)
+    println(text_of("./work/./a.txt").len)
+    told("remove", remove_file("work/a.txt"))
+    told("remove again", remove_file("work/a.txt"))
+    told("over", write_file("work/none", "now something"))
+    told("shorter", write_file("work/none", "less"))
+    println(text_of("work/none"))
+    told("make over a file", make_dir("work/none"))
+    let long: str = "0123456789".repeat(20000)
+    write_file("work/long", long)?
+    println(read_file("work/long")? == long)
+    told("in no folder", write_file("work/no/x", "a"))
+    println(text_of("../outside.txt"))
+    return Ok()

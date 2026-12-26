@@ -28,6 +28,9 @@ pub enum Op {
     Json,
     /// `say_X(out, v)`: the value as an error message shows it.
     Say,
+    /// `read_X(json, &v, way, &why)`: the value a JSON one is, into zeroed
+    /// memory, or false and why it is none.
+    Read,
     /// `sort_X(&list)`: a list from smallest to largest.
     Sort,
     /// `sort_by_X(&list, before)`.
@@ -936,6 +939,12 @@ impl<'p> Shapes<'p> {
                 format!("void {name}(fgx_buffer *out, {c} it)"),
                 self.say_body(ty, shape.as_ref())?,
             ),
+            Op::Read => (
+                format!(
+                    "bool {name}(const fgx_json *from, {c} *to, const fgx_way *way, fgx_str *why)"
+                ),
+                self.read_body(ty, &c, shape.as_ref())?,
+            ),
             Op::Sort | Op::SortBy => {
                 let Some(Kind::List(item)) = shape.map(|shape| shape.kind) else {
                     return Err(format!("sorting a {}", ty.to_human()));
@@ -1055,6 +1064,165 @@ impl<'p> Shapes<'p> {
         })
     }
 
+    /// What a JSON value is as this type. What is read before a mistake stays
+    /// in `to`, for the caller to let go of.
+    fn read_body(&mut self, ty: &Type, c: &str, shape: Option<&Shape>) -> Result<String, String> {
+        let unlike =
+            |wanted: &str| format!("return fgx_unlike(way, {}, from, why);", c_string(wanted));
+        // One part, into a variable of its own first.
+        let part = |read: String, c: String, from: String, way: &str| {
+            format!("{c} part; memset(&part, 0, sizeof part); bool good = {read}({from}, &part, {way}, why);")
+        };
+        Ok(match shape.map(|shape| (&shape.kind, &shape.name)) {
+            None => match ty {
+                Type::Bool => format!(
+                    "if (from->kind != FGX_TRUTH) {} *to = from->u.yes; return true;",
+                    unlike("true or false")
+                ),
+                Type::Void => format!(
+                    "if (from->kind != FGX_NULL) {} *to = 0; return true;",
+                    unlike("null")
+                ),
+                ty if is_text(ty) => format!(
+                    "if (from->kind != FGX_WORDS) {} *to = keep_str(from->u.text); return true;",
+                    unlike("text")
+                ),
+                ty if *ty == number("f64") => {
+                    "return fgx_json_fraction(from, to, way, why);".to_string()
+                }
+                Type::Primitive(name) => {
+                    let bits = name.trim_start_matches(['i', 'u']).replace("size", "64");
+                    let (low, high) = match name.starts_with('u') {
+                        true => ("0".to_string(), format!("UINT{bits}_MAX")),
+                        false => (format!("INT{bits}_MIN"), format!("INT{bits}_MAX")),
+                    };
+                    format!("fgx_wide whole; if (!fgx_json_whole(from, {low}, {high}, \"{name}\", &whole, way, why)) return false; *to = ({c})whole; return true;")
+                }
+                ty => return Err(format!("reading a {} from JSON", ty.to_human())),
+            },
+            Some((Kind::List(item), name)) => {
+                let one = part(
+                    self.op(Op::Read, item)?,
+                    self.c(item)?,
+                    "&from->u.items[at]".to_string(),
+                    "&here",
+                );
+                format!(
+                    "if (from->kind != FGX_LIST) {} for (size_t at = 0; at < from->count; at++) {{ fgx_way here = {{way, NULL, NULL, at}}; {one} push_{name}(to, part); if (!good) return false; }} return true;",
+                    unlike("a list")
+                )
+            }
+            Some((Kind::Map(key, value), name)) => {
+                if !is_text(key) {
+                    return Err(format!("a map whose keys are {} from JSON", key.to_human()));
+                }
+                let one = part(
+                    self.op(Op::Read, value)?,
+                    self.c(value)?,
+                    "&from->u.members[at].value".to_string(),
+                    "&here",
+                );
+                format!(
+                    "if (from->kind != FGX_OBJECT) {} for (size_t at = 0; at < from->count; at++) {{ const fgx_str *key = &from->u.members[at].key; fgx_way here = {{way, NULL, key, 0}}; {one} set_{name}(to, keep_str(*key), part); if (!good) return false; }} return true;",
+                    unlike("an object")
+                )
+            }
+            Some((Kind::Record(fields), _)) if ty.tuple_parts().is_some() => {
+                let mut body = format!(
+                    "if (from->kind != FGX_LIST) {} if (from->count != {count}) return fgx_uncounted(way, {count}, from->count, why); fgx_way here = {{way, NULL, NULL, 0}};",
+                    unlike("a list"),
+                    count = fields.len()
+                );
+                for (at, (field, _, ty)) in fields.iter().enumerate() {
+                    let read = self.op(Op::Read, ty)?;
+                    body.push_str(&format!(" here.index = {at}; if (!{read}(&from->u.items[{at}], &to->{field}, &here, why)) return false;"));
+                }
+                body + " return true;"
+            }
+            Some((Kind::Record(fields), _)) => {
+                let own = match ty {
+                    Type::Named(name) | Type::Generic { name, .. } => name.as_str(),
+                    _ => "",
+                };
+                let mut body = format!(
+                    "if (from->kind != FGX_OBJECT) {} const fgx_json *found; fgx_way here = {{way, NULL, NULL, 0}}; (void)found;",
+                    unlike(&format!("an object ({own})"))
+                );
+                for (field, own, ty) in fields {
+                    let read = self.op(Op::Read, ty)?;
+                    let named = c_string(own);
+                    // Nothing there is a `None`, which zeroed memory is.
+                    let optional = matches!(ty, Type::Generic { name, .. } if name == "Option");
+                    let absent = match optional {
+                        true => String::new(),
+                        false => " else return fgx_absent(&here, why);".to_string(),
+                    };
+                    body.push_str(&format!(" here.field = {named}; found = fgx_member_of(from, {named}, {}); if (found) {{ if (!{read}(found, &to->{field}, &here, why)) return false; }}{absent}", own.len()));
+                }
+                body + " return true;"
+            }
+            Some((Kind::Union(variants), _)) => {
+                let of = match ty {
+                    Type::Generic { name, .. } => name.as_str(),
+                    _ => "",
+                };
+                let variants = variants.clone();
+                let hold = |shapes: &mut Self, at: usize, from: &str| -> Result<String, String> {
+                    let held = variants[at].held.as_ref().expect("asked where one is held");
+                    let read = shapes.op(Op::Read, held)?;
+                    let one = part(read, shapes.c(held)?, from.to_string(), "way");
+                    let tag = shapes.tag(held)?;
+                    let value = match variants[at].boxed {
+                        true => format!("hold_{tag}(part)"),
+                        false => "part".to_string(),
+                    };
+                    Ok(format!(
+                        "{{ {one} to->tag = {at}; to->u.at{at} = {value}; return good; }}"
+                    ))
+                };
+                match of {
+                    "Option" => {
+                        let some = hold(self, 1, "from")?;
+                        format!("if (from->kind == FGX_NULL) return true; {some}")
+                    }
+                    "Result" => {
+                        let member = "&from->u.members[0].value";
+                        let (good, bad) = (hold(self, 0, member)?, hold(self, 1, member)?);
+                        let named = |name: &str| {
+                            format!("eq_str(from->u.members[0].key, FGX_TEXT(\"{name}\"))")
+                        };
+                        format!(
+                            "if (from->kind == FGX_OBJECT && from->count == 1) {{ if ({}) {good} if ({}) {bad} }} {}",
+                            named("ok"),
+                            named("err"),
+                            unlike("{\"ok\": …} or {\"err\": …}")
+                        )
+                    }
+                    _ => {
+                        let (mut plain, mut held, mut choices) =
+                            (String::new(), String::new(), Vec::new());
+                        for (at, variant) in variants.iter().enumerate() {
+                            let name = c_string(&variant.name);
+                            let quoted = crate::json::string(&variant.name);
+                            if variant.held.is_some() {
+                                let one = hold(self, at, "&from->u.members[0].value")?;
+                                held.push_str(&format!(
+                                    " if (eq_str(from->u.members[0].key, FGX_TEXT({name}))) {one}"
+                                ));
+                                choices.push(format!("{{{quoted}: …}}"));
+                            } else {
+                                plain.push_str(&format!(" if (eq_str(from->u.text, FGX_TEXT({name}))) {{ to->tag = {at}; return true; }}"));
+                                choices.push(quoted);
+                            }
+                        }
+                        format!("if (from->kind == FGX_WORDS) {{{plain} }} if (from->kind == FGX_OBJECT && from->count == 1) {{{held} }} {}", unlike(&choices.join(" or ")))
+                    }
+                }
+            }
+            Some((Kind::Function(..), _)) => return Err("a function from JSON".to_string()),
+        })
+    }
+
     /// As the interpreter shows a value in a message, `Point { x: 1, y: 2 }`.
     fn say_body(&mut self, ty: &Type, shape: Option<&Shape>) -> Result<String, String> {
         let put = |text: &str| format!("fgx_put(out, {}, {});", c_string(text), text.len());
@@ -1136,6 +1304,7 @@ impl Op {
             Op::Hash => "hash",
             Op::Json => "json",
             Op::Say => "say",
+            Op::Read => "read",
             Op::Sort => "sort",
             Op::SortBy => "sort_by",
         }

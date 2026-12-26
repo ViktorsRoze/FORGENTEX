@@ -1,0 +1,20 @@
+# Other programs and the environment. `main` is given the path of child.fgx,
+# built.
+import std.process
+
+fn told(result: Result[ProgramOutput, str]) -> str:
+    match result:
+        case Ok(done):
+            return f"{done.status} {done.out.trim_end()} / {done.err.trim_end()}"
+        case Err(why):
+            return "! " + why
+
+
+fn main(child: str) -> void effects [process.run, env.read, io.write, alloc]:
+    println(told(run_program(child, [])))
+    println(told(run_program(child, ["a b", "", "\"q\"", "end\\", "a\\\\\"b c\\", "%PATH%", "*;&|<>^$HOME", "žē 🦊", "tab\there"])))
+    println(told(run_program_with(child, ["in"], "one\ntwo\nthree")))
+    println(told(run_program_with(child, ["much"], "0123456789\n".repeat(100000))))
+    println(told(run_program("no-such-program-here", ["x"])))
+    println(env_get("FGX_TEST_WORD").unwrap_or("unset"))
+    println(env_get("FGX_TEST_NONE").is_none())

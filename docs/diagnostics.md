@@ -169,6 +169,7 @@ so this index cannot quietly fall behind the checker.
 | `import_not_read` | An imported module's file cannot be read or parsed. |
 | `imported_module_invalid` | An imported module has problems of its own; the first is named, and checking that file lists them all. |
 | `import_cycle` | Modules import each other in a cycle. |
+| `function_name_taken` | A function has the name of a built-in that answers every call by it, so the function could not be reached. |
 | `reserved_type_name` | A declaration reuses a built-in runtime type name. |
 | `reserved_trait_name` | A declaration reuses a built-in trait name (`Eq`). |
 | `reserved_prelude_alias` | A function takes the name of a prelude alias. |

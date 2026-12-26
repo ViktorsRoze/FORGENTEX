@@ -18,6 +18,7 @@ ends with the same status.
 | Option | Meaning |
 | --- | --- |
 | `--out <path>` | Where the program goes; `build/<name>` if it is not given. |
+| `--allow <what>` | What it may reach: `fs.read:data`, `fs.write:out`, `net:HOST`, `run:PROGRAM`, `env:NAME`; several with commas. |
 | `--emit c` | Write the C it would be built from, one file, and stop there. |
 
 Building needs a C compiler: the one in `CC`, or `cc`, `clang`, `gcc`, or
@@ -35,26 +36,51 @@ programs are small, so the numbers are rough.
 The whole language, but for capsules, assembly, and tasks: numbers, text,
 lists, maps, structs, tuples, enums, generic functions and structs, traits,
 closures, `Option` and `Result` with `?`, lending, and imported modules. Of the
-built-ins, the console, the clock, random numbers, and those on numbers, text,
-lists, maps, `Option`, and `Result`, with `to_json`.
+built-ins, nearly all: the console, files, web services, other programs, the
+environment, JSON, dates, patterns, the clock, random numbers, and those on
+numbers, text, lists, maps, `Option`, and `Result`.
 
-What it cannot use yet is refused by name, and nothing is built:
+What it cannot use yet is refused by name, and nothing is built: `ask`, what a
+notebook shows, a pattern that is not written in the call or a const, and
+`from_json` of a list with a fixed length, `[f64; 3]`.
+
+## What it may reach
+
+Whoever starts a program cannot be asked what it may do, so that is said when
+it is built, in the words `fgx run` takes ([outside_world.md](outside_world.md)):
 
 ```text
-this program uses what a built program does not have yet; `fgx run` runs it:
-  - the built-in `from_json[User]` (in load)
-  - the built-in `read_file` (in load)
+$ fgx build main.fgx --exe --out weather --allow fs.read:.,fs.write:out,net:api.open-meteo.com
+built weather.exe (154 KB) with gcc.exe (GCC) 15.2.0
+it may reach fs.read:., fs.write:out, net:api.open-meteo.com, and nothing else
 ```
 
-Those are files, the web, other programs, the environment, `from_json`, `ask`,
-text patterns, dates, and what a notebook shows. `fgx run` reaches files and
-the web only as far as `--allow` says; a built program has nobody to ask, so
-how it is given that is still to be decided.
+A program that uses something it is given none of is not built, and the message
+names the option and the functions that need it:
+
+```text
+this program reaches outside itself, and what it may reach is said when it is built; add:
+  --allow fs.read:FOLDER   for `read_file` in load_config
+  --allow net:HOST         for `http_exchange` in http_request
+```
+
+- **A folder is from where the program is started**, as every path it opens is.
+  Give the whole path for one that is always the same place.
+- **Links and `..` are followed before a path is compared**, and reaching past
+  the limit stops the program: `config.json is outside the fs.read this program
+  was built with`.
+- **The limit holds the program to what it was built for.** It is no wall
+  around a program somebody else built: whoever builds one says what it may do,
+  so run only those you trust, as with any executable.
+
+Web services are asked with the system's `curl`, which has to be there.
 
 ## Where it differs from a run
 
 - **The clock is the real one.** A plain `fgx run` counts from 0 so that it
   repeats. Random numbers start at seed 0 in both, and are the same.
+- **A program is looked for** in the system's folders and on the `PATH`, and
+  not beside the program that starts it. A `.bat` or `.cmd` file is not started.
 - **`while` may go on.** A run stops a `while` after ten million turns.
 - **The last digit** of `sin`, `log`, and others like them is the C library's,
   which may be another one than the run's.
@@ -79,7 +105,8 @@ reaches, once for each set of types it is called with.
 
 Three kinds of test hold it to that. `tests/built/` has a program for each part
 of the language, and `stops.fgx`, which stops in more than fifty ways;
-`tests/built_programs.rs` runs each both ways and compares. The same tests
+`tests/built_programs.rs` runs each both ways and compares, the ones in
+`tests/built/world/` with files, other programs, and a server of its own. The same tests
 build the runtime with its memory check, which overwrites what is let go of,
 stops at a second letting go, and counts what is left. And
 `tools/fuzz/programs.py` writes random programs and compares those.
