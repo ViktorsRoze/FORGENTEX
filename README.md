@@ -729,6 +729,7 @@ Argument notation used below:
 
 | Command | Purpose |
 |---|---|
+| `fgx build <file> --exe [--out <path>] [--emit c]` | Build a program with a `main` into an executable that stands alone; see [docs/built_programs.md](docs/built_programs.md). |
 | `fgx build <project> --native [--emit obj\|shared] [--out <dir>] [--json]` | Build the supported native subset, optionally emitting an object or shared library. |
 | `fgx build <project> --backend c\|zig [--out <dir>]` | Lower a project through the C or Zig source backend. |
 | `fgx build <project> --backend c\|zig --target <triple>\|--all-targets [--profile dev] [--json]` | Build for one supported target or every configured target. |

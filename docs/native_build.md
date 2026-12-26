@@ -1,5 +1,8 @@
 # Native Build Core (v2.12)
 
+This is about libraries that other programs call. To build a program with a
+`main` into an executable, see [built_programs.md](built_programs.md).
+
 The first real backend. Forgentex's own pure/numeric core becomes a real
 native artifact — not interpreted, not transpiled-and-left-as-source, but a
 genuine object file produced by a real compiler.

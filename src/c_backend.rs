@@ -218,6 +218,34 @@ fn emit_checked_integer_arithmetic() -> String {
         };
         let unsigned_ct = if *signed { unsigned_ct } else { ct.to_string() };
 
+        // A conversion, by what is converted. A double holds the bounds of a
+        // 64-bit type only rounded up, so the limit is the first value past
+        // them, `half` doubled; one that is not a number passes no comparison.
+        let half = format!("(double)((uint64_t)({max}) / 2 + 1)");
+        let (from_signed, float_low) = if *signed {
+            let past = format!("-(double)((uint64_t)({max})) - 2.0");
+            let wide = width == "64" || width.starts_with('(');
+            (
+                format!("v < 0 ? v >= (int64_t)({min}) : (uint64_t)v <= (uint64_t)({max})"),
+                if wide {
+                    format!("v >= -2.0 * {half}")
+                } else {
+                    format!("v > {past}")
+                },
+            )
+        } else {
+            (
+                format!("v >= 0 && (uint64_t)v <= (uint64_t)({max})"),
+                "v > -1.0".to_string(),
+            )
+        };
+        out.push_str(&format!(
+            "static inline {ct} fgx_to_{name}_i(int64_t v) {{ if (!({from_signed})) fgx_trap(\"integer_overflow\"); return ({ct})v; }}
+static inline {ct} fgx_to_{name}_u(uint64_t v) {{ if (v > (uint64_t)({max})) fgx_trap(\"integer_overflow\"); return ({ct})v; }}
+static inline {ct} fgx_to_{name}_f(double v) {{ if (!({float_low} && v < 2.0 * {half})) fgx_trap(\"integer_overflow\"); return ({ct})v; }}
+#define fgx_to_{name}(v) _Generic((v), float: fgx_to_{name}_f, double: fgx_to_{name}_f, unsigned int: fgx_to_{name}_u, unsigned long: fgx_to_{name}_u, unsigned long long: fgx_to_{name}_u, default: fgx_to_{name}_i)(v)
+"
+        ));
         if *signed {
             out.push_str(&format!(
                 "static inline {ct} fgx_checked_{name}_add({ct} a, {ct} b) {{ if ((b > 0 && a > {max} - b) || (b < 0 && a < {min} - b)) fgx_trap(\"integer_overflow\"); return ({ct})(a + b); }}
@@ -1494,6 +1522,15 @@ fn emit_expr(
                 return Ok(format!("(({}){{ {fields} }})", ident(name)));
             }
             Ok(format!("{}({})", ident(name), values.join(", ")))
+        }
+        // A conversion that does not fit stops the program, as it does
+        // everywhere else; the checker has judged a literal already.
+        Expr::Cast { ty, expr } if ty.is_integer() && !matches!(**expr, Expr::Int(_)) => {
+            Ok(format!(
+                "fgx_to_{}({})",
+                ty.to_agent(),
+                emit_expr(expr, env, structs)?
+            ))
         }
         Expr::Cast { ty, expr } => Ok(format!(
             "(({})({}))",

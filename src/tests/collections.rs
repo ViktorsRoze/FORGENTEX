@@ -2296,7 +2296,7 @@ fn str_len_and_dot_len_agree() {
     expect_str("dot_len", "{ \"name\": \"hello\" }", "5");
 }
 
-const STR_OPS: &str = "fn head(s: str) -> str:\n    return str_slice(s, 0, 3)\n\nfn locate(s: str) -> i32:\n    return unwrap_or(str_find(s, \"lo\"), -1)\n\nfn has(s: str) -> bool:\n    return str_contains(s, \"ell\")\n\nfn parts(s: str) -> usize:\n    let pieces: Vec[str] = str_split(s, \",\")\n    return pieces.len\n\nfn second(s: str) -> str:\n    let pieces: Vec[str] = str_split(s, \",\")\n    return pieces[1]\n";
+const STR_OPS: &str = "fn head(s: str) -> str:\n    return str_slice(s, 0, 3)\n\nfn locate(s: str) -> usize:\n    return unwrap_or(str_find(s, \"lo\"), s.len)\n\nfn has(s: str) -> bool:\n    return str_contains(s, \"ell\")\n\nfn parts(s: str) -> usize:\n    let pieces: Vec[str] = str_split(s, \",\")\n    return pieces.len\n\nfn second(s: str) -> str:\n    let pieces: Vec[str] = str_split(s, \",\")\n    return pieces[1]\n";
 
 #[test]
 fn str_slice_find_contains_split() {

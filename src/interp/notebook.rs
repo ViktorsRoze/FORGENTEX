@@ -107,14 +107,17 @@ pub fn run_notebook_live(
             CellBody::Code { body, .. } => {
                 interpreter.displays.borrow_mut().clear();
                 interpreter.console.start_cell();
-                // Integer arithmetic traps at the declared width, as in any
-                // function; the session's bindings are this cell's inputs.
+                // Settled as a function's body is; the session's bindings are
+                // this cell's parameters.
+                let mut settled = crate::notebook::cell_function(cell, &[], body, &session);
+                let widths = crate::settle::function(program, &mut settled);
                 let prepared = std::rc::Rc::new(Prepared {
-                    body: Vec::new(),
-                    widths: crate::int_width::annotate(body, &session, &Type::Unknown),
+                    body: settled.body,
+                    widths,
                 });
-                let outcome = interpreter.with_int_widths(prepared, || {
-                    interpreter.run_body(body, &mut env, &format!("{}.stmt", cell.id))
+                let outcome = interpreter.with_int_widths(prepared.clone(), || {
+                    let node = format!("{}.stmt", cell.id);
+                    interpreter.run_body(&prepared.body, &mut env, &node)
                 });
                 run.outputs = std::mem::take(&mut *interpreter.displays.borrow_mut());
                 match outcome {

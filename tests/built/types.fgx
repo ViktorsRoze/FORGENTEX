@@ -1,0 +1,125 @@
+# Structs, tuples, enums, generic structs, and types that hold themselves.
+@copy
+struct Point:
+    x: f64
+    y: f64
+
+
+struct Order:
+    id: i64
+    lines: Vec[(str, i64)]
+    note: Option[str]
+    at: Point
+
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+
+enum Shape:
+    Circle(f64)
+    Rect(f64, f64)
+    Named(str, Point)
+    Empty
+
+
+enum Tree:
+    Leaf
+    Node(i64, Vec[Tree])
+
+
+enum Expr:
+    Number(i64)
+    Add(Vec[Expr])
+    Not(Option[bool])
+
+
+fn area(shape: Shape) -> f64:
+    match shape:
+        case Shape::Circle(r):
+            return 3 * r * r
+        case Shape::Rect(w, h):
+            return w * h
+        case Shape::Named(name, at):
+            return f64(name.len) + at.x
+        case Shape::Empty:
+            return 0
+
+
+fn total(tree: &Tree) -> i64:
+    match tree:
+        case Tree::Leaf:
+            return 0
+        case Tree::Node(value, below):
+            let sum: i64 = value
+            for child in below:
+                sum += total(child)
+            return sum
+
+
+fn build(depth: i64) -> Tree effects [alloc]:
+    if depth == 0:
+        return Tree::Leaf
+    return Tree::Node(depth, [build(depth - 1), build(depth - 1)])
+
+
+fn eval(e: &Expr) -> i64:
+    match e:
+        case Expr::Number(n):
+            return n
+        case Expr::Add(parts):
+            return parts.map(|p: Expr| eval(p)).sum()
+        case Expr::Not(b):
+            return 0 if b.unwrap_or(false) else 1
+
+
+fn swap[A, B](pair: Pair[A, B]) -> Pair[B, A]:
+    return Pair(pair.second, pair.first)
+
+
+fn bump(order: &mut Order) -> void effects [alloc]:
+    order.id += 1
+    order.lines.push(("extra", order.id))
+    order.lines[0].1 += 100
+    order.at.x = -1
+    order.note = Some("bumped")
+
+
+fn describe(order: &Order) -> str:
+    let note: str = order.note.unwrap_or("none")
+    return f"#{order.id} {order.lines.len} {note} {order.at.x}"
+
+
+fn main() -> void effects [io.write, alloc]:
+    let shapes: Vec[Shape] = [Shape::Circle(2), Shape::Rect(3, 4), Shape::Named("abc", Point(1, 2)), Shape::Empty]
+    for shape in shapes:
+        println(area(shape))
+    println(shapes.to_json())
+    println(f"{shapes[0] == Shape::Circle(2)} {shapes[1] == shapes[0]} {shapes.contains(Shape::Empty)}")
+    println(total(build(6)))
+    println(eval(Expr::Add([Expr::Number(4), Expr::Add([Expr::Number(5)]), Expr::Not(None), Expr::Not(Some(true))])))
+    let order: Order = Order(7, [("tea", 2), ("milk", 1)], None, Point(0.5, 1))
+    let before: Order = order.clone()
+    println(describe(order))
+    bump(order)
+    println(describe(order))
+    println(describe(before))
+    println(order.to_json())
+    let pair: Pair[str, Vec[i64]] = Pair("a", [1, 2])
+    let turned: Pair[Vec[i64], str] = swap(pair)
+    turned.first.push(3)
+    println(turned.to_json())
+    let halves: Pair[f64, f64] = Pair(1, 3)
+    println(halves.first / 2 + halves.second)
+    let (name, ends): (str, (i64, i64)) = ("range", (1, 9))
+    println(f"{name} {ends.0} {ends.1}")
+    let tuple: (i64, str, bool) = (1, "x", true)
+    tuple.0 += 5
+    println(f"{tuple.0} {tuple.1} {tuple.2} {tuple == (6, "x", true)} {tuple.to_json()}")
+    let nested: Option[Option[i64]] = Some(None)
+    println(f"{nested.is_some()} {nested.unwrap().is_none()} {nested.to_json()}")
+    let corners: [Point; 2] = [Point(0, 0), Point(1, 1)]
+    let far: Point = corners[1]
+    far.x = 9
+    println(f"{corners[1].x} {corners[1].y} {far.x} {far == corners[1]}")

@@ -117,6 +117,7 @@ mod sandbox_tests;
 mod section;
 mod section_edit;
 mod security;
+mod settle;
 mod share;
 mod shared_values;
 mod shell;

@@ -1,0 +1,59 @@
+# Every built-in on text, with letters of one to four bytes.
+fn shout(text: str) -> str:
+    return text.to_upper() + "!"
+
+
+fn main() -> void effects [io.write, alloc]:
+    let plain: str = "  the quick brown fox  "
+    let wide: str = "Ķīļš ßpät ΑΣ Οδυσσεύς ﬁn İ 🦊"
+    println(f"[{plain.trim()}] [{plain.trim_start()}] [{plain.trim_end()}]")
+    println(wide.to_upper())
+    println(wide.to_lower())
+    println("ΟΔΟΣ ΟΔΟΣ. ΣΑΣ Σ aΣ' aΣ'b".to_lower())
+    println(f"{wide.len} {wide.char_count()} {"".len} {"".is_empty()} {wide.is_empty()}")
+    println(wide.reverse())
+    println(wide.chars().map(|c: str| f"<{c}>").join(""))
+    println("a,b,,c,".split(",").join("|"))
+    println("one\r\ntwo\n\nfour\n".lines().join("|"))
+    println("no end\r".lines().len)
+    println("".lines().len)
+    println("".split(",").len)
+    println("banana".replace("an", "AN") + " " + "banana".replace("x", "y"))
+    println(f"{"banana".count("an")} {"banana".contains("nan")} {"banana".starts_with("ban")} {"banana".ends_with("ban")}")
+    println("ab".repeat(3) + "-".repeat(0) + ".")
+    println(f"[{"7".pad_left(3, "0")}] [{"ž".pad_right(4, "·")}] [{"long".pad_left(2, " ")}]")
+    println("fox jumps".slice(4, 9))
+    match "key=value".find("="):
+        case Some(at):
+            println(at)
+        case None:
+            println("none")
+    println("key".find("=").is_none())
+    println(f"{"42".to_int().unwrap_or(0)} {"-42".to_int().unwrap()} {"+7".to_int().unwrap()} {"4x".to_int().unwrap_or(-1)} {"".to_int().is_some()}")
+    println(f"{"99999999999999999999".to_int().is_none()} {"2.5e3".to_float().unwrap()} {".5".to_float().unwrap()} {"inf".to_float().is_none()} {"1e999".to_float().is_none()}")
+    println(f"{"🦊".code_point().unwrap()} {str_from_code_point(382).unwrap()} {str_from_code_point(55296).is_none()}")
+    println("héllo".bytes().map(|b: u8| int_to_str(i64(b))).join(" "))
+    println(str_from_bytes([104, 105]).unwrap())
+    println(str_from_bytes([255, 105]).is_none())
+    println(f"{"apple" < "banana"} {"a" == "a"} {"a" != "b"} {"Z" < "a"} {"ab" > "a"}")
+    println(f"[{"left":<8}] [{"right":>8}] [{"mid":^8}] [{"ž":*^5}] [{true:>6}]")
+    println(shout("done"))
+    let grown: str = ""
+    for i in 0 .. 5:
+        grown += f"{i},"
+        let kept: str = grown
+        grown += ";"
+        println(kept)
+    grown = grown + grown
+    println(grown)
+    let twice: str = "ab"
+    twice += twice
+    println(twice)
+    let block: str = """
+        A block of text
+          keeps its shape
+        to the end
+        """
+    println(block)
+    println("tab\tquote\"slash\\ ?? \u{1F600}")
+    println(max("pear", "apple") + min("pear", "apple"))

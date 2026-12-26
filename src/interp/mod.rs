@@ -1495,7 +1495,7 @@ fn invoke_capsule_live_args_inner(
 /// the addresses of its nodes.
 struct Prepared {
     body: Vec<Stmt>,
-    widths: crate::int_width::Widths,
+    widths: crate::settle::Widths,
 }
 
 /// What the program declares by one name.
@@ -1528,7 +1528,7 @@ struct Interpreter<'a> {
     ///
     /// Integer arithmetic traps at the **declared** width rather than at 64
     /// bits, so `i32 + i32` overflowing an `i32` is an error even though the sum
-    /// fits an `i64`. The evaluator has no type environment, so `int_width`
+    /// fits an `i64`. The evaluator has no type environment, so `settle`
     /// supplies one per frame.
     ///
     /// A frame rather than the whole program, because the FIR path rebuilds a
@@ -4362,10 +4362,10 @@ impl<'a> Interpreter<'a> {
     /// only from literals: those have no width until a context supplies one,
     /// and are checked at the boundary they flow into instead.
     fn integer_width(&self, expr: &Expr) -> Option<&'static str> {
-        if !matches!(expr, Expr::Binary { op, .. } if matches!(
-            op.as_str(),
-            "+" | "-" | "*" | "/" | "%" | "<<" | ">>"
-        )) {
+        let (Expr::Binary { op, .. } | Expr::Unary { op, .. }) = expr else {
+            return None;
+        };
+        if !matches!(op.as_str(), "+" | "-" | "*" | "/" | "%" | "<<" | ">>") {
             return None;
         }
         self.int_widths
@@ -4383,20 +4383,20 @@ impl<'a> Interpreter<'a> {
         if let Some(prepared) = self.known.bodies.borrow().get(&key) {
             return Ok(prepared.clone());
         }
-        let body = if self.fir.is_some() {
+        let mut settled = function.clone();
+        if self.fir.is_some() {
             let ir_function = self.ir_function(function).ok_or_else(|| {
                 trap(
                     "fir_missing_function",
                     format!("FIR function missing for '{}'", function.name),
                 )
             })?;
-            ir_function_body(ir_function)?
-        } else {
-            function.body.clone()
-        };
-        // The map holds addresses of nodes, which stay put as the body moves:
-        // its statements are on the heap.
-        let widths = crate::int_width::annotate(&body, &function.params, &function.ret);
+            settled.body = ir_function_body(ir_function)?;
+        }
+        // The widths are by the addresses of nodes, which stay put as the body
+        // moves: its statements are on the heap.
+        let widths = crate::settle::function(self.program, &mut settled);
+        let body = settled.body;
         let prepared = std::rc::Rc::new(Prepared { body, widths });
         // A function made for one call, as a notebook makes of a cell, may
         // leave its address to another; the program's own stay where they are.
@@ -5293,6 +5293,11 @@ impl<'a> Interpreter<'a> {
                 "/" | "%" => check_division(op, &left, &right, width)?,
                 _ => {}
             }
+            if matches!(width, "u64" | "usize") {
+                if let Some(value) = full_width(op, &left, &right, width)? {
+                    return Ok(value);
+                }
+            }
         }
         let value = eval_binary(op, left, right)?;
         match width {
@@ -5329,7 +5334,22 @@ impl<'a> Interpreter<'a> {
                             .iter()
                             .find(|constant| constant.name == *name)
                     })
-                    .map(|constant| constant.value.clone())
+                    .map(|constant| {
+                        let value = constant.value.clone();
+                        let declared = self.program.traits().find(|decl| decl.name == *trait_name);
+                        let declared = declared
+                            .and_then(|decl| {
+                                decl.constants.iter().find(|known| known.name == *name)
+                            })
+                            .filter(|known| known.ty.is_integer() || known.ty.is_float());
+                        match declared {
+                            Some(known) => Expr::Cast {
+                                ty: known.ty.clone(),
+                                expr: Box::new(value),
+                            },
+                            None => value,
+                        }
+                    })
                     .ok_or_else(|| {
                         trap(
                             "trait_const_impl_missing",
@@ -5395,11 +5415,19 @@ impl<'a> Interpreter<'a> {
                     captured,
                 })
             }
-            Expr::Unary { op, expr } => {
-                let value = self.eval_expr(expr, env)?;
+            Expr::Unary { op, expr: inner } => {
+                let value = self.eval_expr(inner, env)?;
                 match op.as_str() {
                     "-" => match value {
-                        Value::Int(value) => Ok(Value::Int(-value)),
+                        Value::Int(value) => {
+                            let value = value.checked_neg().ok_or_else(|| {
+                                trap("integer_overflow", "checked integer arithmetic failed")
+                            })?;
+                            match self.integer_width(expr) {
+                                Some(width) => narrow_to_width("-", Value::Int(value), width),
+                                None => Ok(Value::Int(value)),
+                            }
+                        }
                         Value::Float(value) => Ok(Value::Float(-value)),
                         _ => Err(trap("type_error", "unary minus requires numeric value")),
                     },
@@ -5673,8 +5701,9 @@ impl<'a> Interpreter<'a> {
                 value: payload,
             });
         }
-        // What is lent to be changed is a place: found once, read for the
-        // call, and written when it returns.
+        // What is lent to be changed is a place: found once, in the order of
+        // the arguments, read when the call starts, since a later argument may
+        // change it too, and written when it returns.
         let own = self.own(name);
         let callee = own.function.filter(|_| !local_takes(env));
         let mut lent = Vec::new();
@@ -5683,18 +5712,20 @@ impl<'a> Interpreter<'a> {
             let param = callee.and_then(|function| function.params.get(index));
             match param.filter(|param| param.lent == Lent::Change) {
                 Some(param) => {
-                    let place = self.place(arg, env)?;
-                    values.push(place.get_mut(env)?.clone());
-                    lent.push((param, place));
+                    lent.push((index, param, self.place(arg, env)?));
+                    values.push(Value::Void);
                 }
                 None => values.push(self.eval_expr(arg, env)?),
             }
+        }
+        for (index, _, place) in &lent {
+            values[*index] = place.get_mut(env)?.clone();
         }
         // For the call, only the callee holds what it may change, so changing
         // it copies nothing; it is put back below. A debugger, which shows
         // the callers' variables too, sees them as they were instead.
         if let (Some(function), None) = (callee, &self.tracer) {
-            for (_, place) in &lent {
+            for (_, _, place) in &lent {
                 *place.get_mut(env)? = Value::Void;
             }
             for (param, arg) in function.params.iter().zip(args) {
@@ -5777,7 +5808,7 @@ impl<'a> Interpreter<'a> {
         };
         let (value, mut callee_env) = self.execute_function(function, values)?;
         propagate_mutable_args(function, args, &callee_env, env);
-        for (param, place) in lent {
+        for (_, param, place) in lent {
             if let Some(changed) = callee_env.remove(&param.name) {
                 *place.get_mut(env)? = changed;
             }
@@ -6495,7 +6526,9 @@ fn collect_var_names(expr: &Expr, out: &mut std::collections::BTreeSet<String>) 
                 collect_var_names(item, out);
             }
         }
-        Expr::Call { args, .. } => {
+        // A captured function is called by its name.
+        Expr::Call { name, args, .. } => {
+            out.insert(name.clone());
             for arg in args {
                 collect_var_names(arg, out);
             }
@@ -6697,6 +6730,41 @@ fn check_shift_amount(amount: &Value, width: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Arithmetic at 64 bits without a sign, whose upper half is past what an
+/// `i64` holds. `None` leaves an operation, and a division by zero, to
+/// `eval_binary`.
+fn full_width(op: &str, left: &Value, right: &Value, width: &str) -> Result<Option<Value>, String> {
+    let whole = |value: &Value| match value {
+        Value::Int(value) => u64::try_from(*value).ok(),
+        Value::UInt(value) => Some(*value),
+        _ => None,
+    };
+    let (Some(a), Some(b)) = (whole(left), whole(right)) else {
+        return Ok(None);
+    };
+    let result = match op {
+        "+" => a.checked_add(b),
+        "*" => a.checked_mul(b),
+        "-" if a < b && b - a <= i64::MAX as u64 => {
+            return Err(trap(
+                "integer_overflow",
+                format!("- result -{} does not fit {width}", b - a),
+            ));
+        }
+        "-" => a.checked_sub(b),
+        "/" if b != 0 => Some(a / b),
+        "%" if b != 0 => Some(a % b),
+        "<<" if b < 64 => Some(a << b),
+        ">>" if b < 64 => Some(a >> b),
+        _ => return Ok(None),
+    };
+    let result =
+        result.ok_or_else(|| trap("integer_overflow", "checked integer arithmetic failed"))?;
+    Ok(Some(
+        i64::try_from(result).map_or(Value::UInt(result), Value::Int),
+    ))
 }
 
 fn width_bits(width: &str) -> u32 {
@@ -6947,12 +7015,30 @@ fn cast_value(ty: &Type, value: Value) -> Result<Value, String> {
             Ok(Value::Float(value.as_f64()?))
         }
         Type::Primitive(name) if name == "str" => Ok(Value::String(value.as_str_value()?)),
-        Type::Primitive(name) if name == "u64" || name == "usize" => match value {
-            Value::UInt(value) => Ok(Value::UInt(value)),
-            other => Ok(Value::Int(other.as_i64()?)),
+        Type::Primitive(name) => match integer_range(name) {
+            Some(range) => cast_to_integer(name, range, value),
+            None => Ok(Value::Int(value.as_i64()?)),
         },
-        Type::Primitive(_) => Ok(Value::Int(value.as_i64()?)),
         _ => Ok(value),
+    }
+}
+
+/// A number as an integer type, which must be able to hold it: `u8(300)` stops
+/// the program rather than become another number. A float loses its fraction.
+fn cast_to_integer(name: &str, (low, high): (i128, i128), value: Value) -> Result<Value, String> {
+    let whole = match &value {
+        Value::Int(value) => Some(i128::from(*value)),
+        Value::UInt(value) => Some(i128::from(*value)),
+        // Past what an i128 holds, `as` gives its largest, which fits no type.
+        Value::Float(value) => (!value.is_nan()).then_some(value.trunc() as i128),
+        other => Some(i128::from(other.as_i64()?)),
+    };
+    match whole.filter(|whole| (low..=high).contains(whole)) {
+        Some(whole) => Ok(i64::try_from(whole).map_or(Value::UInt(whole as u64), Value::Int)),
+        None => Err(trap(
+            "integer_overflow",
+            format!("{} does not fit {name}", value_to_text(&value)),
+        )),
     }
 }
 

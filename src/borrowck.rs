@@ -31,7 +31,19 @@ pub fn check_program(program: &Program) -> Vec<Diagnostic> {
     let context = ProgramContext::new(program);
     let mut diagnostics = Vec::new();
     for function in program.functions() {
-        diagnostics.extend(check_function_with_context(function, &context));
+        // Variables are known by name here, so a name an inner block uses
+        // again is given its own first.
+        let Some(own) = crate::settle::with_own_names(program, function) else {
+            diagnostics.extend(check_function_with_context(function, &context));
+            continue;
+        };
+        let written = crate::settle::as_written;
+        let found = check_function_with_context(&own, &context);
+        diagnostics.extend(found.into_iter().map(|found| Diagnostic {
+            node: written(&found.node),
+            message: written(&found.message),
+            ..found
+        }));
     }
     diagnostics
 }
@@ -1085,7 +1097,11 @@ fn infer_expr_type(
             }),
             _ => None,
         },
-        Expr::Call { name, .. } => context.callee(name).map(|callee| callee.ret.clone()),
+        // A type parameter of the callee's is not a type here: it is unknown,
+        // and not a struct by its name.
+        Expr::Call { name, .. } => context
+            .callee(name)
+            .map(|callee| callee.ret.with_params(&callee.type_params, &[])),
         _ => None,
     }
 }

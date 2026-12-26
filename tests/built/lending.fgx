@@ -1,0 +1,77 @@
+# What is lent, read and changed where it is, however deep.
+struct Item:
+    name: str
+    tags: Vec[str]
+    size: (i64, i64)
+
+
+struct Box:
+    items: Vec[Item]
+    index: Map[str, usize]
+    label: str
+
+
+fn add(box: &mut Box, name: str) -> usize effects [alloc]:
+    let at: usize = box.items.len
+    box.items.push(Item(name, [], (0, i64(at))))
+    box.index.set(name, at)
+    return at
+
+
+fn tag(item: &mut Item, tag: str) -> void effects [alloc]:
+    item.tags.push(tag)
+    item.size.0 += 1
+    item.name += f"/{item.size.0}"
+
+
+fn tag_all(items: &mut Vec[Item], with: str) -> void effects [alloc]:
+    for i in 0 .. items.len:
+        tag(items[i], with)
+
+
+fn weight(item: &Item) -> i64:
+    return i64(item.name.len) + i64(item.tags.len) * 10
+
+
+fn heaviest(box: &Box) -> str:
+    let best: i64 = -1
+    let name: str = ""
+    for item in box.items:
+        if weight(item) > best:
+            best = weight(item)
+            name = item.name
+    return name
+
+
+fn bump(n: &mut i64, by: i64) -> i64:
+    n += by
+    return n * 2
+
+
+fn rename(box: &mut Box, to: str) -> void:
+    box.label = to
+
+
+fn main() -> void effects [io.write, alloc]:
+    let box: Box = Box([], {}, "new")
+    add(box, "cup")
+    let second: usize = add(box, "saucer")
+    println(second)
+    let before: Box = box.clone()
+    tag(box.items[0], "red")
+    tag(box.items[box.index.get("saucer").unwrap()], "blue")
+    tag(box.items[1], "wide")
+    println(box.to_json())
+    println(before.to_json())
+    tag_all(box.items, "all")
+    println(box.items.map(|i: Item| i.tags.join("+")).join(" "))
+    println(heaviest(box))
+    rename(box, "renamed")
+    println(box.label + before.label)
+    let counts: Vec[i64] = [1, 2, 3]
+    println(bump(counts[1], 40) + counts[1])
+    println(counts.to_json())
+    box.items[0].size.1 -= 5
+    box.items[0].tags[0] += "dish"
+    box.items[1].tags.clear()
+    println(box.items.to_json())

@@ -1,0 +1,94 @@
+# Loops, breaks, and names in blocks, with values to let go of on every way
+# out.
+fn find(rows: &[str], want: str) -> str effects [alloc]:
+    for row in rows:
+        let parts: Vec[str] = row.split("=")
+        for part in parts:
+            let clean: str = part.trim() + ""
+            if clean == want:
+                return f"{clean} in {row}"
+            if clean == "skip":
+                break
+            if clean.is_empty():
+                continue
+        if parts.len > 2:
+            break
+    return "nowhere"
+
+
+fn noisy(name: str, answer: bool) -> bool effects [io.write]:
+    print(name + " ")
+    return answer
+
+
+fn order(a: i64, b: i64, c: i64) -> i64:
+    return a * 100 + b * 10 + c
+
+
+fn next(n: &mut i64) -> i64:
+    n += 1
+    return n
+
+
+fn main() -> void effects [io.write, alloc]:
+    let rows: Vec[str] = ["a = b", "skip = c", " = d", "x=y=z", "e = f"]
+    for want in ["b", "c", "d", "z", "f"]:
+        println(find(rows, want))
+    println(noisy("a", false) && noisy("b", true))
+    println(noisy("c", true) || noisy("d", true))
+    println(noisy("e", true) && (noisy("f", false) || noisy("g", true)))
+    let n: i64 = 0
+    println(order(next(n), next(n), next(n)))
+    println(order(n, next(n), n))
+    let xs: Vec[i64] = [next(n), n * 2, next(n)]
+    println(xs.to_json())
+    let x: str = "outer"
+    if x.len > 2:
+        let x: i64 = 5
+        println(x + 1)
+        for x in ["in", "ner"]:
+            print(x)
+        println(f" {x}")
+    println(x)
+    let i: i64 = 0
+    while i < 10 && f"{i}".len < 2:
+        i += 1
+        if i == 3:
+            continue
+        if i == 7:
+            break
+        let word: str = f"w{i}"
+        print(word + " ")
+    println(f"{i}")
+    let label: str = "many" if i > 5 else f"{i}"
+    println(label + ("!" if label.len == 4 else "?"))
+    match i:
+        case 1:
+            println("one")
+        case 7:
+            println("seven")
+        case _:
+            println("other")
+    match label:
+        case "few":
+            println("few")
+        case "many":
+            println("lots")
+        case _:
+            println("?")
+    for a in 0 .. 3:
+        for b in 0 .. 3:
+            if b == a:
+                continue
+            if a == 2:
+                break
+            print(f"{a}{b} ")
+    println("")
+    let queue: Vec[i64] = [3]
+    let done: i64 = 0
+    while queue.len > 0:
+        let job: i64 = queue.pop().unwrap()
+        done += 1
+        for smaller: i64 in 0 .. job:
+            queue.push(smaller)
+    println(done)

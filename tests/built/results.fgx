@@ -1,0 +1,89 @@
+# `Option` and `Result`: `?`, the ways to change one into another, and early
+# returns from the middle of things that hold memory.
+enum Fault:
+    Missing(str)
+    Bad(str, i64)
+
+
+fn number(text: str) -> Result[i64, Fault]:
+    if text.is_empty():
+        return Err(Fault::Missing("text"))
+    match text.to_int():
+        case Some(n):
+            return Ok(n)
+        case None:
+            return Err(Fault::Bad(text, i64(text.len)))
+
+
+fn add_all(texts: &[str]) -> Result[i64, Fault] effects [alloc]:
+    let sum: i64 = 0
+    let seen: Vec[str] = []
+    for text in texts:
+        seen.push(text + "!")
+        sum += number(text)?
+    return Ok(sum + i64(seen.len))
+
+
+fn reason(fault: Fault) -> str:
+    match fault:
+        case Fault::Missing(what):
+            return "missing " + what
+        case Fault::Bad(text, size):
+            return f"bad {text} of {size}"
+
+
+fn initial(name: str) -> Option[str] effects [alloc]:
+    let first: str = name.split(" ").first()?
+    return Some(first.chars().first()?.to_upper())
+
+
+fn check(n: i64) -> Result[void, str]:
+    if n < 0:
+        return Err(f"{n} is below zero")
+    return Ok()
+
+
+fn both(a: i64, b: i64) -> Result[str, str]:
+    check(a)?
+    check(b)?
+    return Ok(f"{a}{b}")
+
+
+fn first_even(xs: &[i64]) -> Option[i64]:
+    for x in xs:
+        let label: str = f"{x}"
+        if x % 2 == 0:
+            return Some(x)
+        if label.len > 3:
+            return None
+    return None
+
+
+fn main() -> Result[void, str] effects [io.write, alloc]:
+    for texts in [["1", "2"], ["1", "", "x"], ["7", "x9"]]:
+        match add_all(texts):
+            case Ok(sum):
+                println(sum)
+            case Err(fault):
+                println(reason(fault))
+    println(f"{initial("ada lovelace").unwrap_or("?")} {initial("").unwrap_or("?")}")
+    println(both(1, 2).unwrap())
+    println(both(1, -2).map_err(|e: str| e + "!").to_json())
+    println(both(3, 4).map(|s: str| s.len).to_json())
+    println(both(3, -4).ok().is_none())
+    println(Some(4).map(|x: i64| f"{x}").to_json())
+    println("5".to_int().ok_or("no").to_json())
+    println("z".to_int().ok_or("no").to_json())
+    println(f"{first_even([1, 3, 6]).unwrap()} {first_even([1, 30001, 6]).is_none()} {first_even([]).is_none()}")
+    let kept: Option[Vec[str]] = Some(["a"])
+    if let Some(list) = kept:
+        println(list.len)
+    if let Some(n) = "12".to_int():
+        println(n + 1)
+    else:
+        println("none")
+    println(f"{both(1, 1).is_ok()} {both(-1, 1).is_err()} {both(1, 1).expect("fine")}")
+    check(5)?
+    check(-5)?
+    println("not reached")
+    return Ok()

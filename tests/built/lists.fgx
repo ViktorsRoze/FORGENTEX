@@ -1,0 +1,98 @@
+# Lists: every built-in on them, sharing until changed, and lists in lists.
+struct Row:
+    name: str
+    marks: Vec[i64]
+
+
+fn grow(list: Vec[str], more: str) -> Vec[str] effects [alloc]:
+    list.push(more)
+    return list
+
+
+fn double_all(list: &mut Vec[i64]) -> void:
+    for i in 0 .. list.len:
+        list[i] = list[i] * 2
+
+
+fn total(list: &[i64]) -> i64:
+    let sum: i64 = 0
+    for x in list:
+        sum += x
+    return sum
+
+
+fn show_all(label: str, list: &[str]) -> void effects [io.write]:
+    println(f"{label}: {list.join(" ")} ({list.len})")
+
+
+fn main() -> void effects [io.write, alloc]:
+    let xs: Vec[i64] = [5, 3, 9, 1, 3]
+    let same: Vec[i64] = xs.clone()
+    xs.push(7)
+    xs[0] = 50
+    println(f"{xs.to_json()} {same.to_json()}")
+    xs.sort()
+    println(xs.to_json())
+    xs.reverse()
+    println(xs.to_json())
+    println(f"{xs.pop().unwrap()} {xs.len} {xs.remove(1)} {xs.to_json()}")
+    xs.insert(0, 8)
+    xs.insert(xs.len, 4)
+    xs.swap(0, 1)
+    xs.extend([1, 2])
+    xs.extend(same)
+    println(xs.to_json())
+    println(f"{xs.first().unwrap()} {xs.last().unwrap()} {xs.get(2).unwrap()} {xs.get(99).is_none()} {xs.sum()} {xs.min().unwrap()} {xs.max().unwrap()}")
+    println(f"{xs.contains(9)} {xs.contains(77)} {xs.index_of(3).unwrap()} {xs.index_of(77).is_none()} {xs.is_empty()}")
+    println(xs.map(|x: i64| f"#{x}").join(""))
+    println(xs.filter(|x: i64| x % 2 == 1).to_json())
+    println(f"{xs.any(|x: i64| x > 40)} {xs.all(|x: i64| x > 0)} {xs.find(|x: i64| x > 5).unwrap()} {xs.count(|x: i64| x == 3)}")
+    println(xs.fold(0, |acc: i64, x: i64| acc * 3 + x))
+    println(xs.fold("", |acc: str, x: i64| acc + int_to_str(x)))
+    println(f"{total(xs)} {total(xs[1 .. 4])} {total([])} {xs[2 ..].len} {xs[.. 2].to_json()}")
+    double_all(xs)
+    println(xs.to_json())
+    println(f"{xs.sorted().to_json()} {xs.reversed().to_json()} {xs.concat(same).len}")
+    println(["b", "a", "c"].zip([1, 2, 3]).to_json())
+    println(range(3, 8).to_json() + vec_of("z", 3).to_json() + range(5, 5).to_json())
+    let words: Vec[str] = ["pear", "fig", "apple", "kiwi", "date"]
+    words.sort_by(|a: str, b: str| a.len < b.len)
+    show_all("by length", words)
+    words.sort()
+    show_all("by name", words)
+    words = grow(words, "lime")
+    words = grow(words, "plum")
+    show_all("grown", words)
+    let copy: Vec[str] = grow(words.clone(), "extra")
+    show_all("copy", copy)
+    show_all("words", words)
+    let grid: Vec[Vec[i64]] = [[1, 2], [3], []]
+    let before: Vec[Vec[i64]] = grid.clone()
+    grid[1].push(4)
+    grid[2].push(5)
+    grid[0][1] += 40
+    grid.push([6, 7])
+    println(f"{grid.to_json()} {before.to_json()}")
+    for i, row in grid:
+        for x in row:
+            print(f"{i}:{x} ")
+    println("")
+    let rows: Vec[Row] = [Row("a", [1]), Row("b", [2, 3])]
+    rows[1].marks.push(9)
+    rows[0].name += "!"
+    rows.push(rows[1].clone())
+    rows[2].marks[0] = 100
+    println(rows.to_json())
+    let fixed: [f64; 3] = [1, 2.5, 3]
+    println(f"{fixed.len} {fixed[1]} {fixed.to_vec().sum()}")
+    for x in xs:
+        if x > 10:
+            xs.push(x)
+        if xs.len > 14:
+            break
+    println(xs.len)
+    let halves: Vec[f64] = vec_of(1, 3)
+    println(halves.map(|x: f64| x / 2).to_json())
+    xs.clear()
+    println(f"{xs.len} {xs.pop().is_none()} {xs.first().is_none()} {xs.min().is_none()} {xs.to_json()}")
+    println([1, 2] == [1, 2] && [1, 2] != [2, 1])

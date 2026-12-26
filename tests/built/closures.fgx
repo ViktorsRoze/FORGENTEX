@@ -1,0 +1,84 @@
+# Functions as values: captured by value, returned, kept in lists and structs.
+struct Rule:
+    name: str
+    test: Fn[i64, bool]
+
+
+fn adder(step: i64) -> Fn[i64, i64]:
+    return |x: i64| x + step
+
+
+fn compose(f: Fn[i64, i64], g: Fn[i64, i64]) -> Fn[i64, i64]:
+    return |x: i64| g(f(x))
+
+
+fn apply[T, U](x: T, f: Fn[T, U]) -> U:
+    return f(x)
+
+
+fn square(x: i64) -> i64:
+    return x * x
+
+
+fn tag(name: str) -> Fn[str, str]:
+    return |body: str| f"<{name}>{body}</{name}>"
+
+
+fn largest[T: Ord](xs: &[T]) -> Option[T] effects [alloc]:
+    let best: Option[T] = None
+    for x in xs:
+        match best:
+            case None:
+                best = Some(x)
+            case Some(b):
+                if x > b:
+                    best = Some(x)
+    return best
+
+
+fn each[T](xs: &[T], f: Fn[T, str]) -> str effects [alloc]:
+    return xs.map(f).join(",")
+
+
+fn bracket[T: Show](x: T) -> str:
+    return f"[{x}]"
+
+
+fn main() -> void effects [io.write, alloc]:
+    let add3: Fn[i64, i64] = adder(3)
+    let both: Fn[i64, i64] = compose(add3, square)
+    println(f"{add3(4)} {both(2)} {apply(5, adder(10))}")
+    let step: i64 = 10
+    let held: Fn[i64, i64] = |x: i64| x + step
+    step = 99
+    println(f"{held(1)} {step}")
+    let steps: Vec[Fn[i64, i64]] = [add3, square, |x: i64| -x, held]
+    let value: i64 = 2
+    for f in steps:
+        value = f(value)
+    println(value)
+    println(steps.map(|f: Fn[i64, i64]| f(3)).to_json())
+    println(apply("abc", tag("b")))
+    println(apply(2.5, |x: f64| x * 2))
+    let three: Vec[i64] = [1, 2, 3]
+    println(apply(three.clone(), |xs: Vec[i64]| xs.sum()))
+    let limit: i64 = 5
+    let rules: Vec[Rule] = [Rule("big", |n: i64| n > limit), Rule("even", |n: i64| n % 2 == 0)]
+    for n in [3, 8]:
+        let hits: Vec[str] = []
+        for rule in rules:
+            let test: Fn[i64, bool] = rule.test
+            if test(n):
+                hits.push(rule.name)
+        println(f"{n}: {hits.join("+")}")
+    println(f"{largest([3, 9, 4]).unwrap()} {largest(["b", "z", "a"]).unwrap()} {largest([1.5, 0.5]).unwrap()}")
+    println(each(three, |x: i64| bracket(x)) + each(["p"], tag("q")) + bracket(true))
+    println(["1", "2"].map(tag("i")).join(""))
+    println([4.0, 9.0].map(sqrt).to_json())
+    println([1.5, 4.0].map(float_to_str).join("/"))
+    let names: Vec[str] = ["x", "yy", "zzz"]
+    let sizes: Map[str, i64] = {"x": 3, "yy": 1, "zzz": 2}
+    names.sort_by(|a: str, b: str| sizes.get_or(a, 0) < sizes.get_or(b, 0))
+    println(names.join(" "))
+    let lists: Fn[i64, Vec[i64], effects[alloc]] = |n: i64| range(0, n)
+    println(lists(4).to_json())

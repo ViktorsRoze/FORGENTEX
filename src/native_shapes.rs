@@ -24,11 +24,24 @@ use crate::project::Project;
 
 /// Everything done to a project before it is lowered to native code.
 pub(crate) fn prepare(project: &mut Project) -> Result<(), String> {
+    settle(project);
     crate::monomorphize::monomorphize_project(project)?;
     crate::consts::inline_project(project);
     lower_shapes(project);
     crate::closure_lower::lower_non_capturing_closures(project);
     Ok(())
+}
+
+/// Make literals what their places say, and names in inner blocks their own.
+fn settle(project: &mut Project) {
+    let program = crate::application::combined_program(project);
+    for module in &mut project.modules {
+        for item in &mut module.program.items {
+            if let Item::Function(function) = item {
+                crate::settle::function_for_backend(&program, function);
+            }
+        }
+    }
 }
 
 #[derive(Default)]

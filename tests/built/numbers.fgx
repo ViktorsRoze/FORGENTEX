@@ -1,0 +1,72 @@
+# Whole numbers at every width, fractions, and how both are shown.
+const RATE: f64 = 3
+const LIMIT: u8 = 200
+
+
+fn collatz(start: i64) -> i64:
+    let n: i64 = start
+    let steps: i64 = 0
+    while n != 1:
+        n = n / 2 if n % 2 == 0 else 3 * n + 1
+        steps += 1
+    return steps
+
+
+fn half(x: f64) -> f64:
+    return x / 2
+
+
+fn gcd(a: u64, b: u64) -> u64:
+    if b == 0:
+        return a
+    return gcd(b, a % b)
+
+
+fn main() -> void effects [io.write, alloc, random]:
+    let a: i8 = 100
+    let b: u16 = 65535
+    let c: i32 = -2147483648
+    let d: u32 = 4294967295
+    let e: i64 = 9223372036854775807
+    let f: u64 = 9223372036854775807
+    println(f"{a} {b} {c} {d} {e} {f}")
+    println(f + 5)
+    println(-7 / 2)
+    println(-7 % 3)
+    println(a - 1)
+    println(LIMIT + 55)
+    println(half(7) + RATE)
+    println(i64(d) * 2)
+    println(u8(250) - u8(b % 7))
+    println(1 << 10)
+    println(-256 >> 3)
+    let bits: u8 = 0b1010
+    println(f"{bits | 5} {bits & 6} {bits ^ 255} {bits << 6}")
+    println(f"{d:x} {b:X} {a:b} {bits:o} {-255:x}")
+    println(f"[{42:6}] [{42:<6}] [{42:^6}] [{42:06}] [{-42:06}] [{7:*^5}]")
+    println(f"{3.14159:.2} {2.5:.0} {3.5:.0} {1234.5:e} {0.00012:.3e} [{1.5:8.3}] [{-1.5:08.2}]")
+    println(f"{1.0} {0.1 + 0.2} {1.0 / 3.0} {100000000000000000000.0} {0.000001} {-0.0}")
+    println(f"{sqrt(2.0)} {pow(2.0, 0.5)} {floor(-2.5)} {ceil(-2.5)} {round(2.5)} {round(-2.5)} {trunc(-2.9)}")
+    println(f"{int_pow(3, 20)} {abs(-5)} {abs(-2.5)} {min(3, 9)} {max(3.5, 9.25)} {clamp(15, 0, 10)}")
+    println(f"{to_degrees(pi())} {to_radians(180.0)} {hypot(3.0, 4.0)} {log2(8.0)} {log10(1000.0)} {cbrt(27.0)}")
+    println(f"{i64(3.99)} {i32(-3.99)} {u8(255.9)} {f64(7) / 2}")
+    println(collatz(27))
+    println(gcd(1071, 462))
+    println(f"{1 < 2} {2.5 >= 2.5} {3 == 4} {!(1 > 2)} {1 < 2 && 3 < 2} {1 > 2 || 3 > 2}")
+    let total: i64 = 0
+    for i: i64 in -5 .. 6:
+        total += i * i
+    println(total)
+    let sum: f64 = 0
+    for i in 0 .. 10:
+        sum += f64(i) / 4
+    println(sum)
+    random_seed(7)
+    println(f"{random_int(0, 100)} {random_int(-50, 50)} {random_int(0, 1000000)} {random_float()}")
+    let whole: i64 = 5
+    whole -= 7
+    whole *= -3
+    whole /= 2
+    whole %= 2
+    println(whole)
+    println(f"{(3).to_str()}{(2.5).to_str()}{true.to_str()}")

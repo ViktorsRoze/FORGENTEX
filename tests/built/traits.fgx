@@ -1,0 +1,60 @@
+# Traits: methods found by type while the program is built.
+trait Speaker:
+    requires speak(self: Self) -> str
+    requires loud(self: Self, times: i64) -> str
+
+
+struct Dog:
+    name: str
+
+
+@copy
+struct Robot:
+    id: i64
+
+
+impl Speaker for Dog:
+    speak = dog_speak
+    loud = dog_loud
+
+
+impl Speaker for Robot:
+    speak = robot_speak
+    loud = robot_loud
+
+
+fn dog_speak(self: Dog) -> str:
+    return self.name + " says woof"
+
+
+fn dog_loud(self: Dog, times: i64) -> str:
+    return "woof ".repeat(usize(times)) + self.name
+
+
+fn robot_speak(self: Robot) -> str:
+    return f"unit {self.id}"
+
+
+fn robot_loud(self: Robot, times: i64) -> str:
+    return f"{self.id * times}"
+
+
+fn twice[T: Speaker](who: T) -> str:
+    let copy: T = who.clone()
+    return who.speak() + ", " + copy.loud(2)
+
+
+fn biggest[T: Num](a: T, b: T) -> T:
+    return a + b if a > b else a * b
+
+
+fn same[T: Eq](a: T, b: T) -> bool:
+    return a == b
+
+
+fn main() -> void effects [io.write, alloc]:
+    println(twice(Dog("Rex")))
+    println(twice(Robot(21)))
+    println(Speaker::speak(Robot(1)))
+    println(f"{biggest(2, 5)} {biggest(2.5, 1.5)}")
+    println(f"{same("a", "a")} {same(1, 2)}")

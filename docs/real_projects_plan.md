@@ -52,7 +52,7 @@ happened, newest first.
 | [x] | The interpreter repeats no work: a call, a read, and a change cost the same whatever the size of the data |
 | [ ] | The interpreter finds a variable by its place, not by its name: what is left of the gap to Python is spread over every step |
 | [x] | Loops over lists, lent parameters, tuples, and generic structs in native builds |
-| [ ] | Lists, maps, and text in native builds |
+| [x] | Lists, maps, and text in native builds: `fgx build app.fgx --exe` |
 
 ## Step 5: typed AI calls
 
@@ -64,6 +64,16 @@ happened, newest first.
 
 ## Progress
 
+- 2026-12-26: `fgx build app.fgx --exe` ([built_programs.md](built_programs.md)):
+  a whole program as an executable, with text, lists, maps, closures, traits,
+  and everything else but the outside world. It is held to doing exactly what a
+  run does, which found more in the run than in the build. A whole number given
+  to a float stayed whole, so `half(7)` was 3; an inner `let x` changed the `x`
+  outside it; `p.x + 1` did not overflow at the width of `x`; sums past `i64`
+  stopped in a `u64`; a closure could not call a function it had captured; and
+  in `touch(r, touch(r, 1))` the inner change was lost. All are fixed, in
+  `src/settle.rs` for the most part. The checker let `push(xs, "a")` into a
+  `Vec[i64]`, and took a name used again in a block for the one outside it.
 - 2026-12-26: native builds take loops over lists, `&T` and `&mut T`, tuples,
   generic structs, and variants with several values (`src/native_shapes.rs`).
   A test builds one program that uses them all in C and in Zig, runs both, and

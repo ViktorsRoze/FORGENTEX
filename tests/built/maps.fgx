@@ -1,0 +1,64 @@
+# Maps: order of first setting, many keys, keys of several types, and maps
+# that hold lists and maps.
+@copy
+struct Spot:
+    x: i64
+    y: i64
+
+
+fn count(words: &[str]) -> Map[str, i64] effects [alloc]:
+    let counts: Map[str, i64] = {}
+    for word in words:
+        counts.set(word, counts.get_or(word, 0) + 1)
+    return counts
+
+
+fn main() -> void effects [io.write, alloc]:
+    let counts: Map[str, i64] = count("a b c a b a z".split(" "))
+    println(counts.to_json())
+    println(f"{counts.len} {counts.get("a").unwrap()} {counts.get("q").is_none()} {counts.has("z")} {counts.has("q")} {counts.is_empty()}")
+    println(f"{counts.keys().join("")} {counts.values().to_json()} {counts.entries().to_json()}")
+    println(f"{counts.remove("b").unwrap()} {counts.remove("b").is_none()} {counts.to_json()}")
+    counts.set("b", 7)
+    counts.set("a", 9)
+    for word, n in counts:
+        print(f"{word}={n} ")
+    println("")
+    let squares: Map[i64, i64] = {}
+    for i: i64 in 0 .. 1000:
+        squares.set(i * 7919 % 10007, i * i)
+    let hits: i64 = 0
+    for i: i64 in 0 .. 10007:
+        hits += squares.get_or(i, 0) % 10
+    println(f"{squares.len} {hits} {squares.get(7919).unwrap()}")
+    for i: i64 in 0 .. 1000:
+        if i % 3 != 0:
+            squares.remove(i * 7919 % 10007)
+    println(f"{squares.len} {squares.keys().sum()} {squares.has(7919)} {squares.has(3 * 7919 % 10007)}")
+    let spots: Map[Spot, str] = {}
+    spots.set(Spot(1, 2), "here")
+    spots.set(Spot(2, 1), "there")
+    spots.set(Spot(1, 2), "again")
+    println(f"{spots.len} {spots.get(Spot(1, 2)).unwrap()} {spots.has(Spot(5, 5))}")
+    let pairs: Map[(i64, str), f64] = {(1, "a"): 0.5, (2, "b"): 2}
+    println(f"{pairs.get((2, "b")).unwrap()} {pairs.get((2, "a")).is_none()}")
+    let groups: Map[str, Vec[str]] = {}
+    for word in ["ant", "bee", "ape", "bat", "cow"]:
+        let key: str = word.slice(0, 1)
+        let group: Vec[str] = groups.get_or(key, [])
+        group.push(word)
+        groups.set(key, group)
+    println(groups.to_json())
+    let copy: Map[str, Vec[str]] = groups.clone()
+    copy.set("d", ["dog"])
+    copy.remove("a")
+    println(f"{groups.len} {copy.len} {copy.to_json()}")
+    let nested: Map[str, Map[str, bool]] = {"x": {"on": true}, "y": {}}
+    println(nested.to_json())
+    println({"a": 1} == {"a": 1})
+    for key, group in groups:
+        groups.set(key, [])
+        print(f"{key}{group.len} ")
+    println(groups.to_json())
+    groups.clear()
+    println(groups.len)

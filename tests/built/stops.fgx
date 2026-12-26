@@ -1,0 +1,167 @@
+# One way to stop for each number: the built program must stop as the run does,
+# with the same words. It ends with 9 when there are no more.
+struct Why:
+    zeta: f64
+    alpha: Vec[str]
+    m: Map[str, (i64, bool)]
+
+
+fn main(which: i64) -> i64 effects [io.write, alloc, random]:
+    println(f"way {which}")
+    match which:
+        case 0:
+            let a: i8 = 127
+            println(a + 1)
+        case 1:
+            let a: u8 = 3
+            let b: u8 = 5
+            println(a - b)
+        case 2:
+            let a: i32 = 65536
+            println(a * a)
+        case 3:
+            let a: i64 = 9223372036854775807
+            println(a + 1)
+        case 4:
+            let a: u64 = 9223372036854775807
+            println(a + a)
+            println(a * a)
+        case 5:
+            let xs: Vec[i64] = []
+            println(xs.len - 1)
+        case 6:
+            let a: i8 = -128
+            println(-a)
+        case 7:
+            let a: i64 = 0
+            println(5 / a)
+        case 8:
+            let a: u8 = 0
+            println(5 % a)
+        case 9:
+            let a: f64 = 0
+            println(5.0 / a)
+        case 10:
+            let a: i32 = -2147483648
+            let b: i32 = -1
+            println(a / b)
+        case 11:
+            let a: i32 = -2147483648
+            let b: i32 = -1
+            println(a % b)
+        case 12:
+            let a: i32 = 1
+            let b: i32 = 32
+            println(a << b)
+        case 13:
+            let a: i64 = 1
+            let b: i64 = -1
+            println(a >> b)
+        case 14:
+            let a: i64 = 300
+            println(u8(a))
+        case 15:
+            let a: i64 = -1
+            println(usize(a))
+        case 16:
+            let a: f64 = 1e300
+            println(i64(a))
+        case 17:
+            let a: f64 = 300.7
+            println(u8(a))
+        case 18:
+            let a: i64 = -9223372036854775807 - 1
+            println(abs(a))
+        case 19:
+            let xs: Vec[i64] = [1, 2]
+            let i: usize = 2
+            println(xs[i])
+        case 20:
+            let xs: Vec[i64] = [1, 2]
+            let i: usize = 7
+            xs[i] = 1
+        case 21:
+            let xs: Vec[Vec[i64]] = [[1], [2]]
+            let i: usize = 1
+            xs[i][i] += 1
+        case 22:
+            let xs: Vec[i64] = [1, 2]
+            let i: usize = 3
+            println(xs[1 .. i].len)
+        case 23:
+            println("héllo".slice(0, 2))
+        case 24:
+            let n: i64 = -2
+            for i: i64 in 0 .. n:
+                println(i)
+        case 25:
+            let o: Option[i64] = None
+            println(o.unwrap())
+        case 26:
+            let o: Result[i64, str] = Err("bad")
+            println(o.unwrap())
+        case 27:
+            let o: Option[i64] = None
+            println(o.expect("needed it"))
+        case 28:
+            assert(1 > 2, "one is not more")
+        case 29:
+            panic("on purpose")
+        case 30:
+            println(sqrt(-4.0))
+        case 31:
+            println(log(0.0))
+        case 32:
+            println(asin(1.5))
+        case 33:
+            println(pow(-8.0, 0.5))
+        case 34:
+            println(int_pow(10, 30))
+        case 35:
+            println(int_pow(10, -1))
+        case 36:
+            println(clamp(1, 5, 2))
+        case 37:
+            println([1, 2].zip(["a"]).len)
+        case 38:
+            let xs: Vec[i64] = [1]
+            println(xs.remove(1))
+        case 39:
+            let xs: Vec[i64] = [1]
+            xs.insert(3, 9)
+        case 40:
+            let xs: Vec[i64] = [1]
+            xs.swap(0, 4)
+        case 41:
+            println("a".split("").len)
+        case 42:
+            println("a".replace("", "b"))
+        case 43:
+            println("a".count(""))
+        case 44:
+            println("a".pad_left(5, "ab"))
+        case 45:
+            println(vec_of(0, 99999999).len)
+        case 46:
+            println(random_int(5, 5))
+        case 47:
+            let big: f64 = 1e308 * 10.0
+            let n: f64 = big - big
+            println(n < 1.0)
+        case 48:
+            let big: f64 = 1e308 * 10.0
+            println(to_json(big))
+        case 49:
+            let a: i64 = 3
+            require a > 5
+        case 50:
+            let xs: Vec[i64] = [1]
+            let i: usize = 4
+            println(f"{1 / 1}")
+            println(xs[i] / 0)
+        case 51:
+            let o: Result[i64, Why] = Err(Why(2, ["a"], {"k": (1, true)}))
+            println(o.unwrap())
+        case _:
+            return 9
+    return 0

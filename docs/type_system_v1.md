@@ -72,6 +72,14 @@ destination accepts the value.
 Floating literals start as `$float` and may flow only into `f32` or `f64`
 destinations without an explicit cast.
 
+A literal has the type of its place, and so has arithmetic on nothing but
+literals. `let half: f64 = 1 / 2` is `0.5`, `area(3)` gives a float parameter
+`3.0`, and in `[1, 2.5]` and `max(3, 2.5)` the whole number is a float too.
+
+A `let` in an inner block that uses a name from outside it makes a variable of
+its own. The outer one, which may have another type, is as it was when the
+block ends.
+
 Integer literals are range checked for:
 
 ```text
@@ -88,6 +96,12 @@ Numeric casts are explicit expressions such as `u8(value)` or `f32(sample)`.
 Arithmetic between two concrete numeric types requires matching types. Mixed
 concrete arithmetic such as `i16 + i32` is rejected until one side is explicitly
 cast.
+
+A conversion to an integer keeps the number or stops the program: `u8(n)` with
+300 in `n` is `trap: integer_overflow: 300 does not fit u8`, in the interpreter
+and in native code. A float loses its fraction first, so `i64(2.9)` is 2, and
+one that is not a number fits nothing. To keep only the low bits, say so:
+`u8(n & 0xFF)`.
 
 Literals are still flexible:
 

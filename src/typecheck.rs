@@ -63,6 +63,35 @@ pub fn let_initializer_types(program: &Program) -> HashMap<usize, Type> {
     checker.let_initializers
 }
 
+/// What the checker works out about each expression of some functions, by the
+/// expression's address: what a program is run and built with, so that nothing
+/// has to work it out again. In a generic function a type names the function's
+/// parameters, and an untyped literal is `$int` or `$float`.
+#[derive(Debug, Default)]
+pub(crate) struct ExprTypes {
+    pub found: HashMap<usize, Type>,
+    /// The type its place gives an expression, where the place has one: a
+    /// parameter's, a field's, a `let`'s.
+    pub wanted: HashMap<usize, Type>,
+}
+
+pub(crate) fn expression_types<'f>(
+    program: &Program,
+    functions: impl IntoIterator<Item = &'f FunctionDecl>,
+) -> ExprTypes {
+    let mut checker = Checker::new(program);
+    checker.expr_types = Some(ExprTypes::default());
+    for function in functions {
+        checker.check_function(function);
+    }
+    checker.expr_types.unwrap_or_default()
+}
+
+/// An expression's address, which names it for as long as its body stays put.
+pub(crate) fn address(expr: &Expr) -> usize {
+    expr as *const Expr as usize
+}
+
 pub fn check(program: &Program) -> Vec<Diagnostic> {
     // A notebook's code cells are checked as functions over the session
     // before them; everything below then sees ordinary functions.
@@ -577,6 +606,8 @@ struct Checker<'a> {
     /// The type each `let`'s initializer has, by the statement's address, for
     /// `elide.rs` to put back a `let` type a file left out.
     let_initializers: HashMap<usize, Type>,
+    /// What is learnt of each expression, when it is asked for.
+    expr_types: Option<ExprTypes>,
 }
 
 impl<'a> Checker<'a> {
@@ -589,6 +620,7 @@ impl<'a> Checker<'a> {
             lambda_depth: 0,
             text_operators: BTreeSet::new(),
             let_initializers: HashMap::new(),
+            expr_types: None,
             copy_structs: program
                 .structs()
                 .filter(|decl| decl.is_copy())
@@ -2276,6 +2308,14 @@ impl<'a> Checker<'a> {
     }
 
     fn infer_expr(&mut self, expr: &Expr, locals: &LocalTypeEnv, node: &str) -> Type {
+        let found = self.infer_expr_kind(expr, locals, node);
+        if let Some(types) = &mut self.expr_types {
+            types.found.insert(address(expr), found.clone());
+        }
+        found
+    }
+
+    fn infer_expr_kind(&mut self, expr: &Expr, locals: &LocalTypeEnv, node: &str) -> Type {
         match expr {
             Expr::Int(_) => Type::Primitive("$int".to_string()),
             Expr::Float(_) => Type::Primitive("$float".to_string()),
@@ -2676,925 +2716,7 @@ impl<'a> Checker<'a> {
                 args,
                 method,
                 labels,
-            } => {
-                self.check_argument_labels(name, *method, labels, locals, node);
-                if let Some(ty) = self.infer_option_result_constructor(name, args, locals, node) {
-                    return ty;
-                }
-                // The built-ins typed by hand that change their first argument.
-                if matches!(name.as_str(), "push" | "pop" | "map_set") {
-                    if let Some(first) = args.first() {
-                        self.check_changed_argument(name, first, locals, node);
-                    }
-                }
-                if name == "pop" {
-                    if args.len() != 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new("call_arity", node, "builtin 'pop' expects 1 argument")
-                                .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let found = args.first().map(|arg| self.infer_expr(arg, locals, node));
-                    for arg in args.iter().skip(1) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return Type::Generic {
-                        name: "Option".to_string(),
-                        args: vec![generic_element_type(
-                            found.as_ref(),
-                            "Vec",
-                            "pop",
-                            node,
-                            &mut self.diagnostics,
-                        )],
-                    };
-                }
-                if matches!(name.as_str(), "is_some" | "is_none") {
-                    if args.len() != 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                format!("builtin '{name}' expects 1 argument"),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    if let Some(arg) = args.first() {
-                        let found = self.infer_expr(arg, locals, node);
-                        if found != Type::Unknown {
-                            expect_generic_value(
-                                Some(&found),
-                                "Option",
-                                name,
-                                node,
-                                &mut self.diagnostics,
-                            );
-                        }
-                    }
-                    for arg in args.iter().skip(1) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return Type::Bool;
-                }
-                if name == "unwrap_or" {
-                    if args.len() != 2 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                "builtin 'unwrap_or' expects 2 arguments",
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let option = args.first().map(|arg| self.infer_expr(arg, locals, node));
-                    let fallback = args
-                        .get(1)
-                        .map(|expr| (expr, self.infer_expr(expr, locals, node)));
-                    let element = match option.as_ref() {
-                        Some(Type::Generic { name, args })
-                            if matches!(name.as_str(), "Option" | "Result") =>
-                        {
-                            args.first().cloned().unwrap_or(Type::Unknown)
-                        }
-                        Some(Type::Unknown) | None => fallback
-                            .as_ref()
-                            .map(|(_, ty)| ty.clone())
-                            .unwrap_or(Type::Unknown),
-                        _ => generic_element_type(
-                            option.as_ref(),
-                            "Option",
-                            "unwrap_or",
-                            node,
-                            &mut self.diagnostics,
-                        ),
-                    };
-                    // A payload that is an untyped literal, or unknown, takes
-                    // the fallback's type, as two list elements agree on one:
-                    // `unwrap_or(Some(7), fallback)` is whatever `fallback` is.
-                    let element = match &fallback {
-                        Some((_, found)) => unify_list_element(&element, found).unwrap_or(element),
-                        None => element,
-                    };
-                    if let Some((fallback, found)) = fallback {
-                        self.check_expr_assignable(
-                            &element,
-                            fallback,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "argument_type_mismatch",
-                                "unwrap_or fallback must match the successful value type",
-                                &["replace_call_argument", "insert_explicit_cast"],
-                            ),
-                        );
-                    }
-                    for arg in args.iter().skip(2) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return element;
-                }
-                if let Some(ty) = self.infer_chart(name, args, locals, node) {
-                    return ty;
-                }
-                if let Some(ty) = self.infer_typed_call(name, args, locals, node) {
-                    return ty;
-                }
-                self.check_written_layout(name, args, node);
-                if name == "show" {
-                    if args.len() != 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                "builtin 'show' expects 1 argument",
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    for arg in args {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return Type::Void;
-                }
-                // `value.clone()`: a copy of an owned value, of the same type. The
-                // original is only read, so it stays usable.
-                if name == "clone" {
-                    if args.len() != 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                "builtin 'clone' expects 1 argument",
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let mut types = args.iter().map(|arg| self.infer_expr(arg, locals, node));
-                    let cloned = types.next().unwrap_or(Type::Unknown);
-                    types.for_each(drop);
-                    return cloned;
-                }
-                // `option.ok_or(error)`: a `Some`'s payload as `Ok`, or the error
-                // as `Err` — how a missing value becomes a reason `?` returns.
-                if name == "ok_or" {
-                    if args.len() != 2 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                "builtin 'ok_or' expects 2 arguments",
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let option = args.first().map(|arg| self.infer_expr(arg, locals, node));
-                    let error = args
-                        .get(1)
-                        .map(|arg| self.infer_expr(arg, locals, node))
-                        .unwrap_or(Type::Unknown);
-                    let payload = match option {
-                        Some(Type::Generic { name, args })
-                            if name == "Option" && args.len() == 1 =>
-                        {
-                            args[0].clone()
-                        }
-                        Some(Type::Unknown) | None => Type::Unknown,
-                        Some(other) => {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "argument_type_mismatch",
-                                    node,
-                                    format!("ok_or needs an Option, not {}", other.to_human()),
-                                )
-                                .suggest("replace_call_argument"),
-                            );
-                            Type::Unknown
-                        }
-                    };
-                    for arg in args.iter().skip(2) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return Type::Generic {
-                        name: "Result".to_string(),
-                        args: vec![payload, error],
-                    };
-                }
-                if let Some(ty) = self.infer_concurrency_call(name, args, locals, node) {
-                    return ty;
-                }
-                if let Some(ty) = self.infer_trait_method_call(name, args, locals, node) {
-                    return ty;
-                }
-                if is_simd_intrinsic(name) {
-                    let arg_types = args
-                        .iter()
-                        .map(|arg| self.infer_expr(arg, locals, node))
-                        .collect::<Vec<_>>();
-                    let (ty, diagnostics) = check_intrinsic_call(name, &arg_types, node);
-                    self.diagnostics.extend(diagnostics);
-                    return ty;
-                }
-                // Reading a payload the file itself carries. The argument is a
-                // node id, and it must be a literal: an id computed at runtime
-                // could name a section that is not there, which is a failure
-                // the checker can prevent entirely.
-                if matches!(name.as_str(), "section_text" | "section_bytes") {
-                    if args.len() != 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                format!("builtin '{name}' expects 1 argument"),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    if let Some(Expr::String(id)) = args.first() {
-                        let known = self
-                            .program
-                            .items
-                            .iter()
-                            .any(|item| crate::ast::item_node_id(item) == id.as_str());
-                        if !known {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "section_ref_unknown",
-                                    node,
-                                    format!("'{id}' is not a section carried in this file"),
-                                )
-                                .suggest("point it at a data or blob section that exists"),
-                            );
-                        } else if !self.program.items.iter().any(|item| {
-                            crate::ast::item_node_id(item) == id.as_str()
-                                && matches!(
-                                    item,
-                                    crate::ast::Item::Data(_) | crate::ast::Item::Blob(_)
-                                )
-                        }) {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "section_ref_not_a_payload",
-                                    node,
-                                    format!("'{id}' has no payload to read"),
-                                )
-                                .suggest("read a data or blob section; a note has no payload"),
-                            );
-                        }
-                    } else if args.len() == 1 {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "section_ref_not_literal",
-                                node,
-                                format!(
-                                    "builtin '{name}' needs a literal node id, for example \"@data.sales\""
-                                ),
-                            )
-                            .suggest("write the id as a string literal"),
-                        );
-                    }
-                    return if name == "section_text" {
-                        Type::Primitive("str".to_string())
-                    } else {
-                        Type::Generic {
-                            name: "Vec".to_string(),
-                            args: vec![Type::Primitive("u8".to_string())],
-                        }
-                    };
-                }
-                if matches!(name.as_str(), "str_len" | "str_contains") {
-                    let expected = if name == "str_len" { 1 } else { 2 };
-                    if args.len() != expected {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                format!("builtin '{name}' expects {expected} argument(s)"),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let str_type = Type::Primitive("str".to_string());
-                    for arg in args {
-                        let found = self.infer_expr(arg, locals, node);
-                        self.check_expr_assignable(
-                            &str_type,
-                            arg,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "argument_type_mismatch",
-                                format!("argument to builtin '{name}' must be str"),
-                                &["replace_call_argument"],
-                            ),
-                        );
-                    }
-                    return if name == "str_len" {
-                        Type::Primitive("usize".to_string())
-                    } else {
-                        Type::Bool
-                    };
-                }
-                if let Some(expected_types) = standard_builtin_arg_types(name) {
-                    if expected_types.len() != args.len() {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                format!(
-                                    "builtin '{name}' expects {} argument(s)",
-                                    expected_types.len()
-                                ),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    for (expected, arg) in expected_types.iter().zip(args.iter()) {
-                        let found = self.infer_expr(arg, locals, node);
-                        self.check_expr_assignable(
-                            expected,
-                            arg,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "argument_type_mismatch",
-                                format!("argument to builtin '{name}' has wrong type"),
-                                &["replace_call_argument"],
-                            ),
-                        );
-                    }
-                    for arg in args.iter().skip(expected_types.len()) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return builtin_call_type(name).unwrap_or(Type::Unknown);
-                }
-                if let Some(ty) = self.infer_list_function(name, args, locals, node) {
-                    return ty;
-                }
-                if let Some((params, ret)) = string_builtin_signature(name) {
-                    if params.len() != args.len() {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "call_arity",
-                                node,
-                                format!("built-in '{name}' expects {} argument(s)", params.len()),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    for (param, arg) in params.iter().zip(args) {
-                        let found = self.infer_expr(arg, locals, node);
-                        self.check_expr_assignable(
-                            param,
-                            arg,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "argument_type_mismatch",
-                                format!("built-in '{name}' argument has wrong type"),
-                                &["insert_explicit_cast", "replace_call_argument"],
-                            ),
-                        );
-                    }
-                    for arg in args.iter().skip(params.len()) {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return ret;
-                }
-                if let Some(ty) = builtin_call_type(name) {
-                    for arg in args {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return ty;
-                }
-                // An indirect call through a local (lang.4): `f(x)` where `f`
-                // is a function value. Locals shadow constructors/capsules/
-                // functions, matching the interpreter's dispatch order. In
-                // method form only a local that holds a function takes the call:
-                // after `let first: Option[i64] = xs.first()`, `ys.first()` is
-                // still the method.
-                let local = locals
-                    .get(name)
-                    .filter(|ty| !*method || ty.function_parts().is_some())
-                    .cloned();
-                if let Some(local_ty) = local {
-                    let Some((params, ret, _effects)) = local_ty.function_parts() else {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "not_callable",
-                                node,
-                                format!("'{name}' is not a function value"),
-                            )
-                            .with_types(&Type::Named("Fn".to_string()), &local_ty)
-                            .suggest("bind_a_function_value"),
-                        );
-                        for arg in args {
-                            self.infer_expr(arg, locals, node);
-                        }
-                        return Type::Unknown;
-                    };
-                    if args.len() != params.len() {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "fn_value_arity",
-                                node,
-                                format!("'{name}' expects {} argument(s)", params.len()),
-                            )
-                            .suggest("fix_call_arguments"),
-                        );
-                    }
-                    let binders = local_ty.function_binders().unwrap_or_default();
-                    let type_params = binders
-                        .iter()
-                        .map(|(param, _)| param.clone())
-                        .collect::<Vec<_>>();
-                    let found_types = args
-                        .iter()
-                        .map(|arg| self.infer_expr(arg, locals, node))
-                        .collect::<Vec<_>>();
-                    let mut bindings = HashMap::new();
-                    for (param_ty, found) in params.iter().zip(&found_types) {
-                        unify_type_params(param_ty, found, &type_params, &mut bindings);
-                    }
-                    for (param, bounds) in &binders {
-                        let Some(found) = bindings.get(param) else {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "unresolved_fn_binder",
-                                    node,
-                                    format!(
-                                        "cannot infer function-value binder '{param}' for call to '{name}'"
-                                    ),
-                                )
-                                .suggest("pass_typed_function_argument"),
-                            );
-                            continue;
-                        };
-                        for bound in bounds {
-                            if is_known_trait(self.program, bound)
-                                && !type_satisfies_trait(
-                                    found,
-                                    bound,
-                                    locals,
-                                    self.program,
-                                    &mut BTreeSet::new(),
-                                )
-                            {
-                                self.diagnostics.push(
-                                    Diagnostic::new(
-                                        "trait_bound_not_satisfied",
-                                        node,
-                                        format!(
-                                            "type '{}' does not satisfy {bound} required by function value '{name}'",
-                                            found.to_human()
-                                        ),
-                                    )
-                                    .with_types(&Type::Named(bound.clone()), found)
-                                    .suggest("pass_value_satisfying_bound"),
-                                );
-                            }
-                        }
-                    }
-                    for ((param_ty, arg), found) in params.iter().zip(args.iter()).zip(&found_types)
-                    {
-                        let expected = substitute_type_params(param_ty, &type_params, &bindings);
-                        self.check_expr_assignable(
-                            &expected,
-                            arg,
-                            found,
-                            node,
-                            TypeDiagnostic::new(
-                                "fn_value_arg_type",
-                                format!("argument to function value '{name}' has wrong type"),
-                                &["insert_explicit_cast", "replace_call_argument"],
-                            ),
-                        );
-                    }
-                    return substitute_type_params(ret, &type_params, &bindings);
-                }
-                // A payload-carrying enum variant constructor, `Shape::Circle(r)`.
-                if let Some((enum_name, variant_name)) = name.split_once("::") {
-                    let Some(decl) = self.program.enums().find(|e| e.name == enum_name) else {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "unknown_enum",
-                                node,
-                                format!("unknown enum '{enum_name}'"),
-                            )
-                            .suggest("declare_the_enum"),
-                        );
-                        for arg in args {
-                            self.infer_expr(arg, locals, node);
-                        }
-                        return Type::Unknown;
-                    };
-                    let Some(variant) = decl.variants.iter().find(|v| v.name == variant_name)
-                    else {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "unknown_enum_variant",
-                                node,
-                                format!("enum '{enum_name}' has no variant '{variant_name}'"),
-                            )
-                            .suggest("choose_a_declared_variant"),
-                        );
-                        for arg in args {
-                            self.infer_expr(arg, locals, node);
-                        }
-                        return Type::Unknown;
-                    };
-                    match &variant.payload {
-                        // `Shape::Rect(w, h)`: one value for each part held.
-                        Some(payload_ty)
-                            if args.len() != 1 && payload_ty.tuple_parts().is_some() =>
-                        {
-                            let parts = payload_ty.tuple_parts().unwrap_or_default();
-                            if args.len() != parts.len() {
-                                self.diagnostics.push(
-                                    Diagnostic::new(
-                                        "variant_arity",
-                                        node,
-                                        format!(
-                                            "variant '{variant_name}' holds {} values, {}, not {}",
-                                            parts.len(),
-                                            payload_ty.to_human(),
-                                            args.len()
-                                        ),
-                                    )
-                                    .suggest("fix_variant_arguments"),
-                                );
-                            }
-                            for (index, arg) in args.iter().enumerate() {
-                                let found = self.infer_expr(arg, locals, node);
-                                let Some(part) = parts.get(index) else {
-                                    continue;
-                                };
-                                self.check_expr_assignable(
-                                    part,
-                                    arg,
-                                    &found,
-                                    node,
-                                    TypeDiagnostic::new(
-                                        "variant_payload_type",
-                                        format!(
-                                            "variant '{variant_name}' value {} has wrong type",
-                                            index + 1
-                                        ),
-                                        &["insert_explicit_cast", "replace_variant_argument"],
-                                    ),
-                                );
-                            }
-                        }
-                        Some(payload_ty) => {
-                            if args.len() != 1 {
-                                self.diagnostics.push(
-                                    Diagnostic::new(
-                                        "variant_arity",
-                                        node,
-                                        format!(
-                                            "variant '{variant_name}' takes one payload argument"
-                                        ),
-                                    )
-                                    .suggest("fix_variant_arguments"),
-                                );
-                            }
-                            if let Some(arg) = args.first() {
-                                let found = self.infer_expr(arg, locals, node);
-                                self.check_expr_assignable(
-                                    payload_ty,
-                                    arg,
-                                    &found,
-                                    node,
-                                    TypeDiagnostic::new(
-                                        "variant_payload_type",
-                                        format!("variant '{variant_name}' payload has wrong type"),
-                                        &["insert_explicit_cast", "replace_variant_argument"],
-                                    ),
-                                );
-                            }
-                        }
-                        None => {
-                            if !args.is_empty() {
-                                self.diagnostics.push(
-                                    Diagnostic::new(
-                                        "variant_arity",
-                                        node,
-                                        format!("variant '{variant_name}' takes no payload"),
-                                    )
-                                    .suggest("remove_variant_arguments"),
-                                );
-                                for arg in args {
-                                    self.infer_expr(arg, locals, node);
-                                }
-                            }
-                        }
-                    }
-                    return Type::Named(enum_name.to_string());
-                }
-                if name == crate::ast::TUPLE {
-                    let found = args
-                        .iter()
-                        .map(|arg| self.infer_expr(arg, locals, node))
-                        .collect::<Vec<_>>();
-                    self.refuse_borrowed_parts("this tuple", &found, node);
-                    return Type::tuple(found);
-                }
-                if let Some(struct_decl) = self.type_env.structs.get(name).copied() {
-                    let generic = !struct_decl.type_params.is_empty();
-                    let mut inferred = Vec::new();
-                    let fields = if generic {
-                        inferred = args
-                            .iter()
-                            .map(|arg| self.infer_expr(arg, locals, node))
-                            .collect();
-                        self.refuse_borrowed_parts(&format!("this '{name}'"), &inferred, node);
-                        self.constructed_type(name, &inferred)
-                            .and_then(|ty| self.struct_of(&ty))
-                            .map(|decl| decl.fields.clone())
-                            .unwrap_or_default()
-                    } else {
-                        struct_decl.fields.clone()
-                    };
-                    if fields.len() != args.len() {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "constructor_arity",
-                                node,
-                                format!("constructor '{name}' expects {} arguments", fields.len()),
-                            )
-                            .suggest("fix_constructor_arguments"),
-                        );
-                    }
-                    for (index, (field, arg)) in fields.iter().zip(args.iter()).enumerate() {
-                        let found = match inferred.get(index) {
-                            Some(found) => found.clone(),
-                            None => self.infer_expr(arg, locals, node),
-                        };
-                        self.check_expr_assignable(
-                            &field.ty,
-                            arg,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "constructor_type_mismatch",
-                                format!("constructor field '{}' has wrong type", field.name),
-                                &["insert_explicit_cast", "replace_constructor_argument"],
-                            ),
-                        );
-                    }
-                    if generic {
-                        return self
-                            .constructed_type(name, &inferred)
-                            .unwrap_or(Type::Unknown);
-                    }
-                    return Type::Named(name.clone());
-                }
-                // A capsule invocation, `to_fahrenheit(c)`: check the arguments
-                // against the capsule's typed inputs and yield its output type.
-                if let Some(capsule) = self.program.capsules().find(|c| c.name == *name) {
-                    if args.len() != capsule.inputs.len() {
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "capsule_call_arity",
-                                node,
-                                format!(
-                                    "capsule '{name}' expects {} argument(s)",
-                                    capsule.inputs.len()
-                                ),
-                            )
-                            .suggest("fix_capsule_arguments"),
-                        );
-                    }
-                    for (input, arg) in capsule.inputs.iter().zip(args.iter()) {
-                        let found = self.infer_expr(arg, locals, node);
-                        self.check_expr_assignable(
-                            &input.ty,
-                            arg,
-                            &found,
-                            node,
-                            TypeDiagnostic::new(
-                                "capsule_arg_type",
-                                format!("capsule '{name}' input '{}' has wrong type", input.name),
-                                &["insert_explicit_cast", "replace_capsule_argument"],
-                            ),
-                        );
-                    }
-                    // A single typed output is the call's type; otherwise it is
-                    // opaque at the boundary for now.
-                    return match capsule.outputs.as_slice() {
-                        [single] => single.ty.clone(),
-                        _ => Type::Unknown,
-                    };
-                }
-                if *method && !self.declares_function(name) {
-                    if let Some(ty) = self.infer_builtin_method(name, args, labels, locals, node) {
-                        return ty;
-                    }
-                    if let Some(ty) = self.infer_trait_method_form(name, args, locals, node) {
-                        return ty;
-                    }
-                }
-                // A method call whose name is both a function and a trait's
-                // method would mean one thing for one receiver and another for
-                // the next; the call says which instead.
-                if *method && self.declares_function(name) {
-                    let traits = self.program.traits_requiring(name);
-                    if !traits.is_empty() {
-                        let qualified = traits
-                            .iter()
-                            .map(|trait_name| format!("{trait_name}::{name}(...)"))
-                            .collect::<Vec<_>>()
-                            .join(" or ");
-                        self.diagnostics.push(
-                            Diagnostic::new(
-                                "ambiguous_method",
-                                node,
-                                format!(
-                                    "'{name}' is both a function and a method of {}; call {name}(...) or {qualified} to choose",
-                                    traits.join(" and ")
-                                ),
-                            )
-                            .suggest("qualify_trait_method"),
-                        );
-                        // Checking it as either call would report the other's
-                        // mismatches as if they were the mistake.
-                        for arg in args {
-                            self.infer_expr(arg, locals, node);
-                        }
-                        return Type::Unknown;
-                    }
-                }
-                let Some(function) = self.type_env.functions.get(name) else {
-                    // In method form the receiver's type is known first, so a
-                    // `.len()` meant as `.len` can be named for what it is.
-                    let (message, rest) = match args.split_first() {
-                        Some((receiver, rest)) if *method => {
-                            let receiver_ty = self.infer_expr(receiver, locals, node);
-                            let receiver_ty =
-                                self.normalize_associated_type_projections(&receiver_ty, locals);
-                            let message = if self.has_property(&receiver_ty, name) {
-                                format!(
-                                    "unknown function '{name}': `.{name}` is a property of {}, read without parentheses",
-                                    receiver_ty.to_human()
-                                )
-                            } else {
-                                format!(
-                                    "unknown function '{name}', called as a method{}",
-                                    self.did_you_mean(name, Some(&receiver_ty))
-                                )
-                            };
-                            (message, rest)
-                        }
-                        _ => (
-                            format!("unknown function '{name}'{}", self.did_you_mean(name, None)),
-                            args.as_slice(),
-                        ),
-                    };
-                    self.diagnostics.push(
-                        Diagnostic::new("unknown_function", node, message)
-                            .suggest("add_function_declaration"),
-                    );
-                    for arg in rest {
-                        self.infer_expr(arg, locals, node);
-                    }
-                    return Type::Unknown;
-                };
-                let params = function.params.clone();
-                let ret = function.ret.clone();
-                let type_params = function.type_params.clone();
-                let type_bounds = function.type_bounds.clone();
-                // A built-in is named as its caller wrote it: `sort`, not
-                // `vec_sort`, for `xs.sort()`.
-                let builtin = self.table_builtin(name);
-                let spoken = if *method { method_spelling(name) } else { name.as_str() };
-                if params.len() != args.len() {
-                    let message = match builtin {
-                        Some(_) if *method => format!(
-                            "'{spoken}' takes {} argument(s) after its receiver, not {}",
-                            params.len().saturating_sub(1),
-                            args.len().saturating_sub(1)
-                        ),
-                        Some(_) => format!(
-                            "'{spoken}' takes {} argument(s), not {}",
-                            params.len(),
-                            args.len()
-                        ),
-                        None => format!("function '{name}' expects {} arguments", params.len()),
-                    };
-                    self.diagnostics.push(
-                        Diagnostic::new("call_arity", node, message).suggest("fix_call_arguments"),
-                    );
-                }
-                // Infer all argument types once, then — for a generic callee
-                // (lang.4) — bind its type parameters by structural unification
-                // and check against the substituted signature. For monomorphic
-                // callees the substitution is the identity.
-                let found_types: Vec<Type> = args
-                    .iter()
-                    .map(|arg| self.infer_expr(arg, locals, node))
-                    .collect();
-                let mut bindings: HashMap<String, Type> = HashMap::new();
-                if !type_params.is_empty() {
-                    for (param, found) in params.iter().zip(found_types.iter()) {
-                        unify_type_params(&param.ty, found, &type_params, &mut bindings);
-                    }
-                }
-                // An argument of unknown type has been reported already, or
-                // cannot be judged; either way it is not a second mistake.
-                let argument_unknown = found_types.contains(&Type::Unknown);
-                for bound in &type_bounds {
-                    let Some(found) = bindings.get(&bound.type_param) else {
-                        if !argument_unknown {
-                            self.diagnostics.push(
-                                Diagnostic::new(
-                                    "unresolved_trait_bound",
-                                    node,
-                                    format!(
-                                        "cannot infer bounded type parameter '{}' for function '{spoken}'",
-                                        bound.type_param
-                                    ),
-                                )
-                                .suggest("add_typed_argument"),
-                            );
-                        }
-                        continue;
-                    };
-                    for trait_name in &bound.traits {
-                        if is_known_trait(self.program, trait_name)
-                            && !type_satisfies_trait(
-                                found,
-                                trait_name,
-                                locals,
-                                self.program,
-                                &mut BTreeSet::new(),
-                            )
-                        {
-                            let message = match crate::builtins::bound_admits(trait_name) {
-                                Some(admits) => format!(
-                                    "'{spoken}' takes {admits}, not {}",
-                                    describe_value_type(found)
-                                ),
-                                None => format!(
-                                    "type '{}' does not satisfy {} required by function '{name}'",
-                                    found.to_human(),
-                                    trait_name
-                                ),
-                            };
-                            self.diagnostics.push(
-                                Diagnostic::new("trait_bound_not_satisfied", node, message)
-                                    .with_types(&Type::Named(trait_name.clone()), found)
-                                    .suggest("pass_eq_value"),
-                            );
-                        }
-                    }
-                }
-                let mut first_reported = false;
-                if let (Some(builtin), Some(first)) = (builtin, args.first()) {
-                    if builtin.mutates {
-                        first_reported = self.check_changed_argument(spoken, first, locals, node);
-                    }
-                }
-                for (index, ((param, arg), found)) in params
-                    .iter()
-                    .zip(args.iter())
-                    .zip(found_types.iter())
-                    .enumerate()
-                {
-                    if first_reported && index == 0 {
-                        continue;
-                    }
-                    if param.lent == Lent::Change
-                        && self.check_changed_argument(spoken, arg, locals, node)
-                    {
-                        continue;
-                    }
-                    let expected = substitute_type_params(&param.ty, &type_params, &bindings);
-                    // A built-in is lent a list in whatever form the caller
-                    // holds it: a fixed array where it reads a slice, and an
-                    // owned list or array where it changes one in place.
-                    let expected = match builtin {
-                        Some(builtin) => lent_form(expected, found, builtin.mutates && index == 0),
-                        None => expected,
-                    };
-                    self.check_expr_assignable(
-                        &expected,
-                        arg,
-                        found,
-                        node,
-                        TypeDiagnostic::new(
-                            "argument_type_mismatch",
-                            match builtin {
-                                Some(_) => format!("'{spoken}' argument '{}' has wrong type", param.name),
-                                None => format!("argument '{}' has wrong type", param.name),
-                            },
-                            &["insert_explicit_cast", "replace_call_argument"],
-                        ),
-                    );
-                }
-                let substituted = substitute_type_params(&ret, &type_params, &bindings);
-                self.normalize_associated_type_projections(&substituted, locals)
-            }
+            } => self.infer_call(name, args, *method, labels, locals, node),
             Expr::Cast { ty, expr } => {
                 self.validate_associated_type_projections(ty, locals, node);
                 let found = self.infer_expr(expr, locals, node);
@@ -3793,6 +2915,905 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// The type of a call, whose arguments are the program's own nodes, so
+    /// that what is learnt of each is kept under it.
+    fn infer_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        method: bool,
+        labels: &[Option<String>],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) -> Type {
+        self.check_argument_labels(name, method, labels, locals, node);
+        if let Some(ty) = self.infer_option_result_constructor(name, args, locals, node) {
+            return ty;
+        }
+        // The built-ins typed by hand that change their first argument.
+        if matches!(name, "push" | "pop" | "map_set") {
+            if let Some(first) = args.first() {
+                self.check_changed_argument(name, first, locals, node);
+            }
+        }
+        if matches!(name, "push" | "map_set") {
+            self.check_container_change(name, args, locals, node);
+            return Type::Void;
+        }
+        if name == "pop" {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::new("call_arity", node, "builtin 'pop' expects 1 argument")
+                        .suggest("fix_call_arguments"),
+                );
+            }
+            let found = args.first().map(|arg| self.infer_expr(arg, locals, node));
+            for arg in args.iter().skip(1) {
+                self.infer_expr(arg, locals, node);
+            }
+            return Type::Generic {
+                name: "Option".to_string(),
+                args: vec![generic_element_type(
+                    found.as_ref(),
+                    "Vec",
+                    "pop",
+                    node,
+                    &mut self.diagnostics,
+                )],
+            };
+        }
+        if matches!(name, "is_some" | "is_none") {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        format!("builtin '{name}' expects 1 argument"),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            if let Some(arg) = args.first() {
+                let found = self.infer_expr(arg, locals, node);
+                if found != Type::Unknown {
+                    expect_generic_value(Some(&found), "Option", name, node, &mut self.diagnostics);
+                }
+            }
+            for arg in args.iter().skip(1) {
+                self.infer_expr(arg, locals, node);
+            }
+            return Type::Bool;
+        }
+        if name == "unwrap_or" {
+            if args.len() != 2 {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        "builtin 'unwrap_or' expects 2 arguments",
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            let option = args.first().map(|arg| self.infer_expr(arg, locals, node));
+            let fallback = args
+                .get(1)
+                .map(|expr| (expr, self.infer_expr(expr, locals, node)));
+            let element = match option.as_ref() {
+                Some(Type::Generic { name, args })
+                    if matches!(name.as_str(), "Option" | "Result") =>
+                {
+                    args.first().cloned().unwrap_or(Type::Unknown)
+                }
+                Some(Type::Unknown) | None => fallback
+                    .as_ref()
+                    .map(|(_, ty)| ty.clone())
+                    .unwrap_or(Type::Unknown),
+                _ => generic_element_type(
+                    option.as_ref(),
+                    "Option",
+                    "unwrap_or",
+                    node,
+                    &mut self.diagnostics,
+                ),
+            };
+            // A payload that is an untyped literal, or unknown, takes
+            // the fallback's type, as two list elements agree on one:
+            // `unwrap_or(Some(7), fallback)` is whatever `fallback` is.
+            let element = match &fallback {
+                Some((_, found)) => unify_list_element(&element, found).unwrap_or(element),
+                None => element,
+            };
+            if let Some((fallback, found)) = fallback {
+                self.check_expr_assignable(
+                    &element,
+                    fallback,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "argument_type_mismatch",
+                        "unwrap_or fallback must match the successful value type",
+                        &["replace_call_argument", "insert_explicit_cast"],
+                    ),
+                );
+            }
+            for arg in args.iter().skip(2) {
+                self.infer_expr(arg, locals, node);
+            }
+            return element;
+        }
+        if let Some(ty) = self.infer_chart(name, args, locals, node) {
+            return ty;
+        }
+        if let Some(ty) = self.infer_typed_call(name, args, locals, node) {
+            return ty;
+        }
+        self.check_written_layout(name, args, node);
+        if name == "show" {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::new("call_arity", node, "builtin 'show' expects 1 argument")
+                        .suggest("fix_call_arguments"),
+                );
+            }
+            for arg in args {
+                self.infer_expr(arg, locals, node);
+            }
+            return Type::Void;
+        }
+        // `value.clone()`: a copy of an owned value, of the same type. The
+        // original is only read, so it stays usable.
+        if name == "clone" {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::new("call_arity", node, "builtin 'clone' expects 1 argument")
+                        .suggest("fix_call_arguments"),
+                );
+            }
+            let mut types = args.iter().map(|arg| self.infer_expr(arg, locals, node));
+            let cloned = types.next().unwrap_or(Type::Unknown);
+            types.for_each(drop);
+            return cloned;
+        }
+        // `option.ok_or(error)`: a `Some`'s payload as `Ok`, or the error
+        // as `Err` — how a missing value becomes a reason `?` returns.
+        if name == "ok_or" {
+            if args.len() != 2 {
+                self.diagnostics.push(
+                    Diagnostic::new("call_arity", node, "builtin 'ok_or' expects 2 arguments")
+                        .suggest("fix_call_arguments"),
+                );
+            }
+            let option = args.first().map(|arg| self.infer_expr(arg, locals, node));
+            let error = args
+                .get(1)
+                .map(|arg| self.infer_expr(arg, locals, node))
+                .unwrap_or(Type::Unknown);
+            let payload = match option {
+                Some(Type::Generic { name, args }) if name == "Option" && args.len() == 1 => {
+                    args[0].clone()
+                }
+                Some(Type::Unknown) | None => Type::Unknown,
+                Some(other) => {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "argument_type_mismatch",
+                            node,
+                            format!("ok_or needs an Option, not {}", other.to_human()),
+                        )
+                        .suggest("replace_call_argument"),
+                    );
+                    Type::Unknown
+                }
+            };
+            for arg in args.iter().skip(2) {
+                self.infer_expr(arg, locals, node);
+            }
+            return Type::Generic {
+                name: "Result".to_string(),
+                args: vec![payload, error],
+            };
+        }
+        if let Some(ty) = self.infer_concurrency_call(name, args, locals, node) {
+            return ty;
+        }
+        if let Some(ty) = self.infer_trait_method_call(name, args, locals, node) {
+            return ty;
+        }
+        if is_simd_intrinsic(name) {
+            let arg_types = args
+                .iter()
+                .map(|arg| self.infer_expr(arg, locals, node))
+                .collect::<Vec<_>>();
+            let (ty, diagnostics) = check_intrinsic_call(name, &arg_types, node);
+            self.diagnostics.extend(diagnostics);
+            return ty;
+        }
+        // Reading a payload the file itself carries. The argument is a
+        // node id, and it must be a literal: an id computed at runtime
+        // could name a section that is not there, which is a failure
+        // the checker can prevent entirely.
+        if matches!(name, "section_text" | "section_bytes") {
+            if args.len() != 1 {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        format!("builtin '{name}' expects 1 argument"),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            if let Some(Expr::String(id)) = args.first() {
+                let known = self
+                    .program
+                    .items
+                    .iter()
+                    .any(|item| crate::ast::item_node_id(item) == id.as_str());
+                if !known {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "section_ref_unknown",
+                            node,
+                            format!("'{id}' is not a section carried in this file"),
+                        )
+                        .suggest("point it at a data or blob section that exists"),
+                    );
+                } else if !self.program.items.iter().any(|item| {
+                    crate::ast::item_node_id(item) == id.as_str()
+                        && matches!(item, crate::ast::Item::Data(_) | crate::ast::Item::Blob(_))
+                }) {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "section_ref_not_a_payload",
+                            node,
+                            format!("'{id}' has no payload to read"),
+                        )
+                        .suggest("read a data or blob section; a note has no payload"),
+                    );
+                }
+            } else if args.len() == 1 {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "section_ref_not_literal",
+                        node,
+                        format!(
+                            "builtin '{name}' needs a literal node id, for example \"@data.sales\""
+                        ),
+                    )
+                    .suggest("write the id as a string literal"),
+                );
+            }
+            return if name == "section_text" {
+                Type::Primitive("str".to_string())
+            } else {
+                Type::Generic {
+                    name: "Vec".to_string(),
+                    args: vec![Type::Primitive("u8".to_string())],
+                }
+            };
+        }
+        if matches!(name, "str_len" | "str_contains") {
+            let expected = if name == "str_len" { 1 } else { 2 };
+            if args.len() != expected {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        format!("builtin '{name}' expects {expected} argument(s)"),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            let str_type = Type::Primitive("str".to_string());
+            for arg in args {
+                let found = self.infer_expr(arg, locals, node);
+                self.check_expr_assignable(
+                    &str_type,
+                    arg,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "argument_type_mismatch",
+                        format!("argument to builtin '{name}' must be str"),
+                        &["replace_call_argument"],
+                    ),
+                );
+            }
+            return if name == "str_len" {
+                Type::Primitive("usize".to_string())
+            } else {
+                Type::Bool
+            };
+        }
+        if let Some(expected_types) = standard_builtin_arg_types(name) {
+            if expected_types.len() != args.len() {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        format!(
+                            "builtin '{name}' expects {} argument(s)",
+                            expected_types.len()
+                        ),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            for (expected, arg) in expected_types.iter().zip(args.iter()) {
+                let found = self.infer_expr(arg, locals, node);
+                self.check_expr_assignable(
+                    expected,
+                    arg,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "argument_type_mismatch",
+                        format!("argument to builtin '{name}' has wrong type"),
+                        &["replace_call_argument"],
+                    ),
+                );
+            }
+            for arg in args.iter().skip(expected_types.len()) {
+                self.infer_expr(arg, locals, node);
+            }
+            return builtin_call_type(name).unwrap_or(Type::Unknown);
+        }
+        if let Some(ty) = self.infer_list_function(name, args, locals, node) {
+            return ty;
+        }
+        if let Some((params, ret)) = string_builtin_signature(name) {
+            if params.len() != args.len() {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "call_arity",
+                        node,
+                        format!("built-in '{name}' expects {} argument(s)", params.len()),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            for (param, arg) in params.iter().zip(args) {
+                let found = self.infer_expr(arg, locals, node);
+                self.check_expr_assignable(
+                    param,
+                    arg,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "argument_type_mismatch",
+                        format!("built-in '{name}' argument has wrong type"),
+                        &["insert_explicit_cast", "replace_call_argument"],
+                    ),
+                );
+            }
+            for arg in args.iter().skip(params.len()) {
+                self.infer_expr(arg, locals, node);
+            }
+            return ret;
+        }
+        if let Some(ty) = builtin_call_type(name) {
+            for arg in args {
+                self.infer_expr(arg, locals, node);
+            }
+            return ty;
+        }
+        // An indirect call through a local (lang.4): `f(x)` where `f`
+        // is a function value. Locals shadow constructors/capsules/
+        // functions, matching the interpreter's dispatch order. In
+        // method form only a local that holds a function takes the call:
+        // after `let first: Option[i64] = xs.first()`, `ys.first()` is
+        // still the method.
+        let local = locals
+            .get(name)
+            .filter(|ty| !method || ty.function_parts().is_some())
+            .cloned();
+        if let Some(local_ty) = local {
+            let Some((params, ret, _effects)) = local_ty.function_parts() else {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "not_callable",
+                        node,
+                        format!("'{name}' is not a function value"),
+                    )
+                    .with_types(&Type::Named("Fn".to_string()), &local_ty)
+                    .suggest("bind_a_function_value"),
+                );
+                for arg in args {
+                    self.infer_expr(arg, locals, node);
+                }
+                return Type::Unknown;
+            };
+            if args.len() != params.len() {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "fn_value_arity",
+                        node,
+                        format!("'{name}' expects {} argument(s)", params.len()),
+                    )
+                    .suggest("fix_call_arguments"),
+                );
+            }
+            let binders = local_ty.function_binders().unwrap_or_default();
+            let type_params = binders
+                .iter()
+                .map(|(param, _)| param.clone())
+                .collect::<Vec<_>>();
+            let found_types = args
+                .iter()
+                .map(|arg| self.infer_expr(arg, locals, node))
+                .collect::<Vec<_>>();
+            let mut bindings = HashMap::new();
+            for (param_ty, found) in params.iter().zip(&found_types) {
+                unify_type_params(param_ty, found, &type_params, &mut bindings);
+            }
+            for (param, bounds) in &binders {
+                let Some(found) = bindings.get(param) else {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "unresolved_fn_binder",
+                            node,
+                            format!(
+                                "cannot infer function-value binder '{param}' for call to '{name}'"
+                            ),
+                        )
+                        .suggest("pass_typed_function_argument"),
+                    );
+                    continue;
+                };
+                for bound in bounds {
+                    if is_known_trait(self.program, bound)
+                        && !type_satisfies_trait(
+                            found,
+                            bound,
+                            locals,
+                            self.program,
+                            &mut BTreeSet::new(),
+                        )
+                    {
+                        self.diagnostics.push(
+                                    Diagnostic::new(
+                                        "trait_bound_not_satisfied",
+                                        node,
+                                        format!(
+                                            "type '{}' does not satisfy {bound} required by function value '{name}'",
+                                            found.to_human()
+                                        ),
+                                    )
+                                    .with_types(&Type::Named(bound.clone()), found)
+                                    .suggest("pass_value_satisfying_bound"),
+                                );
+                    }
+                }
+            }
+            for ((param_ty, arg), found) in params.iter().zip(args.iter()).zip(&found_types) {
+                let expected = substitute_type_params(param_ty, &type_params, &bindings);
+                self.check_expr_assignable(
+                    &expected,
+                    arg,
+                    found,
+                    node,
+                    TypeDiagnostic::new(
+                        "fn_value_arg_type",
+                        format!("argument to function value '{name}' has wrong type"),
+                        &["insert_explicit_cast", "replace_call_argument"],
+                    ),
+                );
+            }
+            return substitute_type_params(ret, &type_params, &bindings);
+        }
+        // A payload-carrying enum variant constructor, `Shape::Circle(r)`.
+        if let Some((enum_name, variant_name)) = name.split_once("::") {
+            let Some(decl) = self.program.enums().find(|e| e.name == enum_name) else {
+                self.diagnostics.push(
+                    Diagnostic::new("unknown_enum", node, format!("unknown enum '{enum_name}'"))
+                        .suggest("declare_the_enum"),
+                );
+                for arg in args {
+                    self.infer_expr(arg, locals, node);
+                }
+                return Type::Unknown;
+            };
+            let Some(variant) = decl.variants.iter().find(|v| v.name == variant_name) else {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "unknown_enum_variant",
+                        node,
+                        format!("enum '{enum_name}' has no variant '{variant_name}'"),
+                    )
+                    .suggest("choose_a_declared_variant"),
+                );
+                for arg in args {
+                    self.infer_expr(arg, locals, node);
+                }
+                return Type::Unknown;
+            };
+            match &variant.payload {
+                // `Shape::Rect(w, h)`: one value for each part held.
+                Some(payload_ty) if args.len() != 1 && payload_ty.tuple_parts().is_some() => {
+                    let parts = payload_ty.tuple_parts().unwrap_or_default();
+                    if args.len() != parts.len() {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "variant_arity",
+                                node,
+                                format!(
+                                    "variant '{variant_name}' holds {} values, {}, not {}",
+                                    parts.len(),
+                                    payload_ty.to_human(),
+                                    args.len()
+                                ),
+                            )
+                            .suggest("fix_variant_arguments"),
+                        );
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let found = self.infer_expr(arg, locals, node);
+                        let Some(part) = parts.get(index) else {
+                            continue;
+                        };
+                        self.check_expr_assignable(
+                            part,
+                            arg,
+                            &found,
+                            node,
+                            TypeDiagnostic::new(
+                                "variant_payload_type",
+                                format!(
+                                    "variant '{variant_name}' value {} has wrong type",
+                                    index + 1
+                                ),
+                                &["insert_explicit_cast", "replace_variant_argument"],
+                            ),
+                        );
+                    }
+                }
+                Some(payload_ty) => {
+                    if args.len() != 1 {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "variant_arity",
+                                node,
+                                format!("variant '{variant_name}' takes one payload argument"),
+                            )
+                            .suggest("fix_variant_arguments"),
+                        );
+                    }
+                    if let Some(arg) = args.first() {
+                        let found = self.infer_expr(arg, locals, node);
+                        self.check_expr_assignable(
+                            payload_ty,
+                            arg,
+                            &found,
+                            node,
+                            TypeDiagnostic::new(
+                                "variant_payload_type",
+                                format!("variant '{variant_name}' payload has wrong type"),
+                                &["insert_explicit_cast", "replace_variant_argument"],
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    if !args.is_empty() {
+                        self.diagnostics.push(
+                            Diagnostic::new(
+                                "variant_arity",
+                                node,
+                                format!("variant '{variant_name}' takes no payload"),
+                            )
+                            .suggest("remove_variant_arguments"),
+                        );
+                        for arg in args {
+                            self.infer_expr(arg, locals, node);
+                        }
+                    }
+                }
+            }
+            return Type::Named(enum_name.to_string());
+        }
+        if name == crate::ast::TUPLE {
+            let found = args
+                .iter()
+                .map(|arg| self.infer_expr(arg, locals, node))
+                .collect::<Vec<_>>();
+            self.refuse_borrowed_parts("this tuple", &found, node);
+            return Type::tuple(found);
+        }
+        if let Some(struct_decl) = self.type_env.structs.get(name).copied() {
+            let generic = !struct_decl.type_params.is_empty();
+            let mut inferred = Vec::new();
+            let fields = if generic {
+                inferred = args
+                    .iter()
+                    .map(|arg| self.infer_expr(arg, locals, node))
+                    .collect();
+                self.refuse_borrowed_parts(&format!("this '{name}'"), &inferred, node);
+                self.constructed_type(name, &inferred)
+                    .and_then(|ty| self.struct_of(&ty))
+                    .map(|decl| decl.fields.clone())
+                    .unwrap_or_default()
+            } else {
+                struct_decl.fields.clone()
+            };
+            if fields.len() != args.len() {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "constructor_arity",
+                        node,
+                        format!("constructor '{name}' expects {} arguments", fields.len()),
+                    )
+                    .suggest("fix_constructor_arguments"),
+                );
+            }
+            for (index, (field, arg)) in fields.iter().zip(args.iter()).enumerate() {
+                let found = match inferred.get(index) {
+                    Some(found) => found.clone(),
+                    None => self.infer_expr(arg, locals, node),
+                };
+                self.check_expr_assignable(
+                    &field.ty,
+                    arg,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "constructor_type_mismatch",
+                        format!("constructor field '{}' has wrong type", field.name),
+                        &["insert_explicit_cast", "replace_constructor_argument"],
+                    ),
+                );
+            }
+            if generic {
+                return self
+                    .constructed_type(name, &inferred)
+                    .unwrap_or(Type::Unknown);
+            }
+            return Type::Named(name.to_string());
+        }
+        // A capsule invocation, `to_fahrenheit(c)`: check the arguments
+        // against the capsule's typed inputs and yield its output type.
+        if let Some(capsule) = self.program.capsules().find(|c| c.name == name) {
+            if args.len() != capsule.inputs.len() {
+                self.diagnostics.push(
+                    Diagnostic::new(
+                        "capsule_call_arity",
+                        node,
+                        format!(
+                            "capsule '{name}' expects {} argument(s)",
+                            capsule.inputs.len()
+                        ),
+                    )
+                    .suggest("fix_capsule_arguments"),
+                );
+            }
+            for (input, arg) in capsule.inputs.iter().zip(args.iter()) {
+                let found = self.infer_expr(arg, locals, node);
+                self.check_expr_assignable(
+                    &input.ty,
+                    arg,
+                    &found,
+                    node,
+                    TypeDiagnostic::new(
+                        "capsule_arg_type",
+                        format!("capsule '{name}' input '{}' has wrong type", input.name),
+                        &["insert_explicit_cast", "replace_capsule_argument"],
+                    ),
+                );
+            }
+            // A single typed output is the call's type; otherwise it is
+            // opaque at the boundary for now.
+            return match capsule.outputs.as_slice() {
+                [single] => single.ty.clone(),
+                _ => Type::Unknown,
+            };
+        }
+        if method && !self.declares_function(name) {
+            if let Some(ty) = self.infer_builtin_method(name, args, labels, locals, node) {
+                return ty;
+            }
+            if let Some(ty) = self.infer_trait_method_form(name, args, locals, node) {
+                return ty;
+            }
+        }
+        // A method call whose name is both a function and a trait's
+        // method would mean one thing for one receiver and another for
+        // the next; the call says which instead.
+        if method && self.declares_function(name) {
+            let traits = self.program.traits_requiring(name);
+            if !traits.is_empty() {
+                let qualified = traits
+                    .iter()
+                    .map(|trait_name| format!("{trait_name}::{name}(...)"))
+                    .collect::<Vec<_>>()
+                    .join(" or ");
+                self.diagnostics.push(
+                            Diagnostic::new(
+                                "ambiguous_method",
+                                node,
+                                format!(
+                                    "'{name}' is both a function and a method of {}; call {name}(...) or {qualified} to choose",
+                                    traits.join(" and ")
+                                ),
+                            )
+                            .suggest("qualify_trait_method"),
+                        );
+                // Checking it as either call would report the other's
+                // mismatches as if they were the mistake.
+                for arg in args {
+                    self.infer_expr(arg, locals, node);
+                }
+                return Type::Unknown;
+            }
+        }
+        let Some(function) = self.type_env.functions.get(name) else {
+            // In method form the receiver's type is known first, so a
+            // `.len()` meant as `.len` can be named for what it is.
+            let (message, rest) = match args.split_first() {
+                Some((receiver, rest)) if method => {
+                    let receiver_ty = self.infer_expr(receiver, locals, node);
+                    let receiver_ty =
+                        self.normalize_associated_type_projections(&receiver_ty, locals);
+                    let message = if self.has_property(&receiver_ty, name) {
+                        format!(
+                                    "unknown function '{name}': `.{name}` is a property of {}, read without parentheses",
+                                    receiver_ty.to_human()
+                                )
+                    } else {
+                        format!(
+                            "unknown function '{name}', called as a method{}",
+                            self.did_you_mean(name, Some(&receiver_ty))
+                        )
+                    };
+                    (message, rest)
+                }
+                _ => (
+                    format!("unknown function '{name}'{}", self.did_you_mean(name, None)),
+                    args,
+                ),
+            };
+            self.diagnostics.push(
+                Diagnostic::new("unknown_function", node, message)
+                    .suggest("add_function_declaration"),
+            );
+            for arg in rest {
+                self.infer_expr(arg, locals, node);
+            }
+            return Type::Unknown;
+        };
+        let params = function.params.clone();
+        let ret = function.ret.clone();
+        let type_params = function.type_params.clone();
+        let type_bounds = function.type_bounds.clone();
+        // A built-in is named as its caller wrote it: `sort`, not
+        // `vec_sort`, for `xs.sort()`.
+        let builtin = self.table_builtin(name);
+        let spoken = if method { method_spelling(name) } else { name };
+        if params.len() != args.len() {
+            let message = match builtin {
+                Some(_) if method => format!(
+                    "'{spoken}' takes {} argument(s) after its receiver, not {}",
+                    params.len().saturating_sub(1),
+                    args.len().saturating_sub(1)
+                ),
+                Some(_) => format!(
+                    "'{spoken}' takes {} argument(s), not {}",
+                    params.len(),
+                    args.len()
+                ),
+                None => format!("function '{name}' expects {} arguments", params.len()),
+            };
+            self.diagnostics
+                .push(Diagnostic::new("call_arity", node, message).suggest("fix_call_arguments"));
+        }
+        // Infer all argument types once, then — for a generic callee
+        // (lang.4) — bind its type parameters by structural unification
+        // and check against the substituted signature. For monomorphic
+        // callees the substitution is the identity.
+        let found_types: Vec<Type> = args
+            .iter()
+            .map(|arg| self.infer_expr(arg, locals, node))
+            .collect();
+        let mut bindings: HashMap<String, Type> = HashMap::new();
+        if !type_params.is_empty() {
+            for (param, found) in params.iter().zip(found_types.iter()) {
+                unify_type_params(&param.ty, found, &type_params, &mut bindings);
+            }
+        }
+        // An argument of unknown type has been reported already, or
+        // cannot be judged; either way it is not a second mistake.
+        let argument_unknown = found_types.contains(&Type::Unknown);
+        for bound in &type_bounds {
+            let Some(found) = bindings.get(&bound.type_param) else {
+                if !argument_unknown {
+                    self.diagnostics.push(
+                        Diagnostic::new(
+                            "unresolved_trait_bound",
+                            node,
+                            format!(
+                                "cannot infer bounded type parameter '{}' for function '{spoken}'",
+                                bound.type_param
+                            ),
+                        )
+                        .suggest("add_typed_argument"),
+                    );
+                }
+                continue;
+            };
+            for trait_name in &bound.traits {
+                if is_known_trait(self.program, trait_name)
+                    && !type_satisfies_trait(
+                        found,
+                        trait_name,
+                        locals,
+                        self.program,
+                        &mut BTreeSet::new(),
+                    )
+                {
+                    let message = match crate::builtins::bound_admits(trait_name) {
+                        Some(admits) => format!(
+                            "'{spoken}' takes {admits}, not {}",
+                            describe_value_type(found)
+                        ),
+                        None => format!(
+                            "type '{}' does not satisfy {} required by function '{name}'",
+                            found.to_human(),
+                            trait_name
+                        ),
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::new("trait_bound_not_satisfied", node, message)
+                            .with_types(&Type::Named(trait_name.clone()), found)
+                            .suggest("pass_eq_value"),
+                    );
+                }
+            }
+        }
+        let mut first_reported = false;
+        if let (Some(builtin), Some(first)) = (builtin, args.first()) {
+            if builtin.mutates {
+                first_reported = self.check_changed_argument(spoken, first, locals, node);
+            }
+        }
+        for (index, ((param, arg), found)) in params
+            .iter()
+            .zip(args.iter())
+            .zip(found_types.iter())
+            .enumerate()
+        {
+            if first_reported && index == 0 {
+                continue;
+            }
+            if param.lent == Lent::Change && self.check_changed_argument(spoken, arg, locals, node)
+            {
+                continue;
+            }
+            let expected = substitute_type_params(&param.ty, &type_params, &bindings);
+            // A built-in is lent a list in whatever form the caller
+            // holds it: a fixed array where it reads a slice, and an
+            // owned list or array where it changes one in place.
+            let expected = match builtin {
+                Some(builtin) => lent_form(expected, found, builtin.mutates && index == 0),
+                None => expected,
+            };
+            self.check_expr_assignable(
+                &expected,
+                arg,
+                found,
+                node,
+                TypeDiagnostic::new(
+                    "argument_type_mismatch",
+                    match builtin {
+                        Some(_) => format!("'{spoken}' argument '{}' has wrong type", param.name),
+                        None => format!("argument '{}' has wrong type", param.name),
+                    },
+                    &["insert_explicit_cast", "replace_call_argument"],
+                ),
+            );
+        }
+        let substituted = substitute_type_params(&ret, &type_params, &bindings);
+        self.normalize_associated_type_projections(&substituted, locals)
     }
 
     fn infer_trait_const(
@@ -5057,13 +5078,7 @@ impl<'a> Checker<'a> {
         self.diagnostics.truncate(reported);
         let receiver_ty = self.normalize_associated_type_projections(&receiver_ty, locals);
         let builtin = builtin_method_name(&receiver_ty, name)?;
-        let call = Expr::Call {
-            name: builtin,
-            args: args.to_vec(),
-            method: true,
-            labels: labels.to_vec(),
-        };
-        Some(self.infer_expr(&call, locals, node))
+        Some(self.infer_call(&builtin, args, true, labels, locals, node))
     }
 
     /// A method call whose name reaches nothing else, read as the trait
@@ -5821,6 +5836,13 @@ impl<'a> Checker<'a> {
         node: &str,
         diagnostic: TypeDiagnostic<'_>,
     ) -> bool {
+        if self.expr_types.is_some() {
+            let locals = LocalTypeEnv::default();
+            let wanted = self.normalize_associated_type_projections(expected, &locals);
+            if let Some(types) = &mut self.expr_types {
+                types.wanted.insert(address(expr), wanted);
+            }
+        }
         if let Expr::Array(items) = expr {
             if let Some(verdict) = self.check_array_literal_against(expected, items, found, node) {
                 return verdict;
@@ -6050,6 +6072,20 @@ impl<'a> Checker<'a> {
     }
 
     fn check_safety_function(&mut self, function: &FunctionDecl) {
+        // Variables are known by name here, so a name an inner block uses
+        // again is given its own first.
+        let Some(own) = crate::settle::with_own_names(self.program, function) else {
+            return self.check_safety_of(function);
+        };
+        let before = self.diagnostics.len();
+        self.check_safety_of(&own);
+        for found in &mut self.diagnostics[before..] {
+            found.node = crate::settle::as_written(&found.node);
+            found.message = crate::settle::as_written(&found.message);
+        }
+    }
+
+    fn check_safety_of(&mut self, function: &FunctionDecl) {
         let mut env = OwnershipEnv::for_function(function);
         let projection_locals = LocalTypeEnv::for_function(function);
         for binding in env.bindings.values_mut() {
@@ -7866,6 +7902,73 @@ impl<'a> Checker<'a> {
         !fits
     }
 
+    /// `push` puts into a list what the list holds, and `map_set` into a map
+    /// a key and a value of its types.
+    fn check_container_change(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        locals: &LocalTypeEnv,
+        node: &str,
+    ) {
+        let (spoken, words): (&str, &[&str]) = match name {
+            "push" => ("push", &["item"]),
+            _ => ("set", &["key", "value"]),
+        };
+        let found = args
+            .iter()
+            .map(|arg| self.infer_expr(arg, locals, node))
+            .collect::<Vec<_>>();
+        if args.len() != words.len() + 1 {
+            self.diagnostics.push(
+                Diagnostic::new(
+                    "call_arity",
+                    node,
+                    format!(
+                        "'{spoken}' takes the {} to change and {}, not {} argument(s)",
+                        if name == "push" { "list" } else { "map" },
+                        match words {
+                            [one] => format!("one {one}"),
+                            _ => words.join(" and a "),
+                        }
+                        .replace("key and", "a key and"),
+                        args.len()
+                    ),
+                )
+                .suggest("fix_call_arguments"),
+            );
+            return;
+        }
+        let container = self.normalize_associated_type_projections(&found[0], locals);
+        let held = match &container {
+            Type::Generic { name: kind, args }
+                if (kind == "Vec" && name == "push") || (kind == "Map" && name == "map_set") =>
+            {
+                args.clone()
+            }
+            // Said by `check_changed_argument`.
+            _ => return,
+        };
+        for (((held, word), arg), found) in held.iter().zip(words).zip(&args[1..]).zip(&found[1..])
+        {
+            self.check_expr_assignable(
+                held,
+                arg,
+                found,
+                node,
+                TypeDiagnostic::new(
+                    "argument_type_mismatch",
+                    format!(
+                        "'{spoken}' was given {} as the {word} of a {}",
+                        describe_value_type(found),
+                        container.to_human()
+                    ),
+                    &["replace_call_argument", "insert_explicit_cast"],
+                ),
+            );
+        }
+    }
+
     /// What an unknown name may have been meant as, as the end of a message:
     /// the name another language uses for something here, or the nearest name
     /// this call could have reached.
@@ -8020,11 +8123,15 @@ impl<'a> Checker<'a> {
                         .collect::<Vec<_>>();
                     self.constructed_type(name, &found).unwrap_or(Type::Unknown)
                 } else {
-                    self.type_env
-                        .functions
-                        .get(name)
-                        .map(|function| function.ret.clone())
-                        .unwrap_or(Type::Unknown)
+                    let Some(function) = self.type_env.functions.get(name) else {
+                        return Type::Unknown;
+                    };
+                    let mut bindings = HashMap::new();
+                    for (param, arg) in function.params.iter().zip(args) {
+                        let found = self.safety_expr_type(arg, env);
+                        unify_type_params(&param.ty, &found, &function.type_params, &mut bindings);
+                    }
+                    substitute_type_params(&function.ret, &function.type_params, &bindings)
                 }
             }
             Expr::Cast { ty, .. } => ty.clone(),
@@ -8742,12 +8849,31 @@ fn unify_list_element(current: &Type, found: &Type) -> Option<Type> {
     None
 }
 
+/// Whether a type is another one, but for the untyped literals in it, which
+/// take the types there: a list of `1` and `2` is a list of `i64` where one is
+/// wanted.
+fn fills_in(expected: &Type, found: &Type) -> bool {
+    match (expected, found) {
+        (
+            Type::Generic { name, args },
+            Type::Generic {
+                name: found_name,
+                args: found_args,
+            },
+        ) if name == found_name && args.len() == found_args.len() => args
+            .iter()
+            .zip(found_args)
+            .all(|(expected, found)| fills_in(expected, found)),
+        _ => expected == found || (found.is_literal() && is_assignable(expected, found)),
+    }
+}
+
 fn is_assignable(expected: &Type, found: &Type) -> bool {
     if expected == found || *expected == Type::Unknown || *found == Type::Unknown {
         return true;
     }
     if matches!(found, Type::Primitive(name) if name == "$int")
-        && (expected.is_integer() || expected.is_float())
+        && (expected.is_integer() || expected.is_float() || is_float_literal(expected))
     {
         return true;
     }
@@ -8781,7 +8907,7 @@ fn is_assignable(expected: &Type, found: &Type) -> bool {
     {
         if name == "Vec" {
             if let [found_elem] = args.as_slice() {
-                return expected_elem.as_ref() == found_elem;
+                return fills_in(expected_elem, found_elem);
             }
         }
     }
@@ -8985,7 +9111,7 @@ fn is_const_expr(expr: &Expr) -> bool {
 /// parameters to the first concrete type found in its position. Mismatches are
 /// not reported here — they surface in the assignability check against the
 /// substituted signature.
-fn unify_type_params(
+pub(crate) fn unify_type_params(
     param: &Type,
     found: &Type,
     type_params: &[String],
@@ -8996,9 +9122,12 @@ fn unify_type_params(
         (Type::Named(name), _) if type_params.contains(name) && !matches!(found, Type::Unknown) => {
             // The first argument names the type, except that an untyped
             // literal gives way to a later argument that has one: in
-            // `max(0, count)` the `0` is whatever `count` is.
+            // `max(0, count)` the `0` is whatever `count` is, and in
+            // `max(3, 2.5)` the `3` is a float.
             match bindings.get(name) {
-                Some(bound) if !bound.is_literal() || found.is_literal() => {}
+                Some(bound) if !bound.is_literal() => {}
+                Some(bound)
+                    if found.is_literal() && (bound == found || is_float_literal(bound)) => {}
                 _ => {
                     bindings.insert(name.clone(), found.clone());
                 }
@@ -9513,7 +9642,10 @@ fn builtin_call_type(name: &str) -> Option<Type> {
             args: vec![Type::Primitive("u8".to_string())],
         }),
         "str_len" => Some(Type::Primitive("usize".to_string())),
-        "str_find" => Some(Type::Unknown),
+        "str_find" => Some(Type::Generic {
+            name: "Option".to_string(),
+            args: vec![Type::Primitive("usize".to_string())],
+        }),
         "str_contains" => Some(Type::Bool),
         // Everyday text (lang.5): typed fully by `string_builtin_signature`.
         "str_trim" | "str_replace" | "str_to_upper" | "str_to_lower" | "vec_join" => {
@@ -9960,13 +10092,21 @@ fn type_satisfies_trait(
 }
 
 fn numeric_operands_compatible(left: &Type, right: &Type) -> bool {
-    left == right || is_assignable(left, right) || is_assignable(right, left)
+    left == right
+        || is_assignable(left, right)
+        || is_assignable(right, left)
+        // `0.5 * 2`: neither has a type yet, and both can be floats.
+        || (left.is_literal() && right.is_literal())
+}
+
+/// Whether a type is an untyped fraction's.
+fn is_float_literal(ty: &Type) -> bool {
+    matches!(ty, Type::Primitive(name) if name == "$float")
 }
 
 fn arithmetic_result(left: &Type, right: &Type) -> Type {
-    if matches!(left, Type::Primitive(name) if name == "$float")
-        && matches!(right, Type::Primitive(name) if name == "$float")
-    {
+    let float = is_float_literal;
+    if left.is_literal() && right.is_literal() && (float(left) || float(right)) {
         return Type::Primitive("$float".to_string());
     }
     if matches!(left, Type::Primitive(name) if name == "$float") {

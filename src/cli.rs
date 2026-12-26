@@ -1354,7 +1354,14 @@ fn cmd_api(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_build(args: &[String]) -> Result<(), String> {
-    let project = required_arg(args, 0, "build <project> --backend c|zig [--out <dir>]")?;
+    let project = required_arg(
+        args,
+        0,
+        "build <project> --backend c|zig [--out <dir>], or build <file.fgx> --exe [--out <path>]",
+    )?;
+    if args.iter().any(|arg| arg == "--exe") {
+        return cmd_build_program(project, args);
+    }
     if args.iter().any(|arg| arg == "--native") {
         return cmd_build_native(project, args);
     }
@@ -1421,6 +1428,55 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     for file in artifacts.metadata_files {
         println!("metadata {}", file.display());
     }
+    Ok(())
+}
+
+/// `fgx build app.fgx --exe`: the program as an executable of its own.
+fn cmd_build_program(file: &str, args: &[String]) -> Result<(), String> {
+    if Path::new(file).is_dir() {
+        return Err(format!(
+            "{file} is a folder; --exe takes the file that has `main`, and follows its imports"
+        ));
+    }
+    let linked = read_linked(file, args)?;
+    let diagnostics = linked.check();
+    if !diagnostics.is_empty() {
+        return Err(format!(
+            "program has diagnostics and was not built:\n{}",
+            diagnostics_to_lines(&diagnostics)
+        ));
+    }
+    let out = match option_value(args, "--out") {
+        Some(out) => PathBuf::from(out),
+        None => {
+            let name = Path::new(file).file_stem().unwrap_or_default();
+            Path::new("build").join(name)
+        }
+    };
+    let out = match cfg!(windows) && out.extension().is_none() {
+        true => out.with_extension("exe"),
+        false => out,
+    };
+    match option_value(args, "--emit") {
+        None => {}
+        Some("c") => {
+            let source = crate::program::write_c(&linked.program, &out)?;
+            println!("wrote {}", source.display());
+            return Ok(());
+        }
+        Some(other) => {
+            return Err(format!(
+                "unknown --emit kind '{other}'; with --exe it is `c`, the C the program is built from"
+            ));
+        }
+    }
+    let built = crate::program::build(&linked.program, &out)?;
+    println!(
+        "built {} ({} KB) with {}",
+        out.display(),
+        built.bytes.div_ceil(1024),
+        built.compiler
+    );
     Ok(())
 }
 
@@ -3802,6 +3858,7 @@ Commands:\n\
   fgx compress <file> [--emit] [--json]\n\
   fgx codebook build|check|measure|stats|encode|decode [project|input] [--codebook <file>] [--previous <file>] [--out <file>] [--budget <n>] [--cryptic] [--force-codebook] [--json]\n\
   fgx token-report <file> [--json]\n\
+  fgx build <file> --exe [--out <path>] [--emit c]\n\
   fgx build <project> --native [--emit obj|shared] [--out <dir>] [--json]\n\
   fgx edit-bench <file> [--edits <n>] [--json]\n\
   fgx capsule-tokens <file> [--json]\n\
